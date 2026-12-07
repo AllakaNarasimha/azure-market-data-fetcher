@@ -134,6 +134,70 @@ class QuoteCacheManager:
         return pd.read_parquet(file_path, engine=self.ENGINE)
 
 
+class IndiaVixCacheManager:
+    """India VIX snapshots, one Parquet file per day.
+
+    Every option-chain response carries the same `indiavixData`, so callers collect one row
+    per underlying during a run and persist them together in a single write.
+    """
+
+    ENGINE = "pyarrow"
+    KEYS = ["source", "via_symbol", "fetched_at"]
+
+    def __init__(self, cache_dir: Optional[Path] = None):
+        self.cache_dir = Path(cache_dir or _local_cache_root("market_data_cache")) / "india_vix"
+        self._blob_sync = BlobSync()
+
+    def _file_path(self, day: date_cls) -> Path:
+        return self.cache_dir / f"year={day.year}" / f"month={day.month:02d}" / f"day={day.day:02d}" / "part-0.parquet"
+
+    @staticmethod
+    def _blob_name(day: date_cls) -> str:
+        return f"india_vix/year={day.year}/month={day.month:02d}/day={day.day:02d}/part-0.parquet"
+
+    @staticmethod
+    def extract(response: dict, via_symbol: str, source: str, fetched_at: datetime) -> Optional[dict]:
+        """Pull the `indiavixData` block out of an option-chain response as a flat row."""
+        data = response.get("data", {}) if isinstance(response, dict) else {}
+        vix = data.get("indiavixData")
+        if not vix:
+            return None
+        fields = dict(vix) if isinstance(vix, dict) else {"ltp": vix}
+        return {**fields, "via_symbol": via_symbol, "source": source, "fetched_at": fetched_at}
+
+    def save_rows(self, rows: list[dict], day: Optional[date_cls] = None) -> int:
+        """Persist all collected rows in one read-modify-write. Returns rows in the day file."""
+        if not rows:
+            return 0
+        day = day or datetime.now().date()
+        df = pd.DataFrame(rows)
+
+        if not BlobUtils.is_running_locally():
+            with self._blob_sync.open_parquet(str(self.cache_dir)) as lake:
+                lake.upsert(self._blob_name(day), df, keys=self.KEYS)
+            return len(df)
+
+        file_path = self._file_path(day)
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        self._blob_sync.download_if_missing(str(file_path), self._blob_name(day))
+        if file_path.exists():
+            df = pd.concat([pd.read_parquet(file_path, engine=self.ENGINE), df], ignore_index=True)
+            df = df.drop_duplicates(subset=self.KEYS, keep="last")
+        pq.write_table(pa.Table.from_pandas(df, preserve_index=False), file_path)
+        self._blob_sync.upload(str(file_path), self._blob_name(day))
+        return len(df)
+
+    def load(self, day: date_cls) -> pd.DataFrame:
+        if not BlobUtils.is_running_locally():
+            with self._blob_sync.open_parquet(str(self.cache_dir)) as lake:
+                df = lake.read(self._blob_name(day), missing_ok=True)
+            return df if df is not None else pd.DataFrame()
+
+        file_path = self._file_path(day)
+        self._blob_sync.download_if_missing(str(file_path), self._blob_name(day))
+        return pd.read_parquet(file_path, engine=self.ENGINE) if file_path.exists() else pd.DataFrame()
+
+
 class OptionChainCacheManager:
     """Appends option-chain snapshots, one Parquet file per underlying/day.
 
@@ -148,6 +212,7 @@ class OptionChainCacheManager:
     def __init__(self, cache_dir: Optional[Path] = None):
         self.cache_dir = Path(cache_dir or _local_cache_root("market_data_cache")) / "option_chain"
         self._blob_sync = BlobSync()
+        self._expiries_saved: set[tuple[str, str]] = set()
 
     def _partition_path(self, underlying: str, day: date_cls) -> Path:
         return (
@@ -167,6 +232,84 @@ class OptionChainCacheManager:
     def _expiry_blob_name(self, underlying: str) -> str:
         return f"option_chain/underlying={_fs_symbol(underlying)}/expiries.parquet"
 
+    @staticmethod
+    def _chain_frame(
+        data: dict,
+        underlying: str,
+        source: str,
+        expiry_timestamp: str,
+        fetched_at: datetime,
+        batch_second: Optional[int],
+    ) -> Optional[pd.DataFrame]:
+        """Build the per-contract frame: flattened greeks plus chain-level call_oi/put_oi/pcr/india_vix."""
+        rows = data.get("optionsChain", [])
+        if not rows:
+            return None
+
+        # Fyers nests delta/gamma/theta/vega/iv under "greeks"; lift them into plain columns.
+        flat_rows = [
+            {**{k: v for k, v in row.items() if k != "greeks"}, **(row.get("greeks") or {})} for row in rows
+        ]
+        df = pd.DataFrame(flat_rows)
+        df["underlying"] = underlying
+        df["source"] = source
+        df["expiry_timestamp"] = expiry_timestamp
+        df["fetched_at"] = fetched_at
+        # Record the scheduler-assigned batch second on each row so downstream
+        # consumers (reports) can see which batch/second produced the snapshot.
+        df["batch_second"] = batch_second
+
+        call_oi = data.get("callOi")
+        put_oi = data.get("putOi")
+        df["call_oi"] = call_oi
+        df["put_oi"] = put_oi
+        df["pcr"] = (put_oi / call_oi) if call_oi and put_oi is not None else None
+        return df
+
+    def _merge_expiries(self, expiry_data: list, existing: Optional[pd.DataFrame], today: str) -> pd.DataFrame:
+        """Union new expiries into the stored ones (keyed by epoch `expiry`) instead of overwriting."""
+        new = pd.DataFrame(expiry_data)
+        if existing is not None and not existing.empty:
+            new = pd.concat([existing, new], ignore_index=True).drop_duplicates(subset=["expiry"], keep="last")
+        new = new.reset_index(drop=True)
+        new["updated_on"] = today
+        return new
+
+    def _save_expiries(self, underlying: str, expiry_data: list) -> None:
+        """Expiries rarely change, so write at most once per day per underlying."""
+        today = date_cls.today().isoformat()
+        if (underlying, today) in self._expiries_saved:
+            return
+
+        if not BlobUtils.is_running_locally():
+            with self._blob_sync.open_parquet(str(self.cache_dir)) as lake:
+                existing = lake.read(self._expiry_blob_name(underlying), missing_ok=True)
+                if not self._written_today(existing, today):
+                    lake.write(
+                        self._expiry_blob_name(underlying),
+                        self._merge_expiries(expiry_data, existing, today),
+                        mode="overwrite",
+                    )
+        else:
+            expiry_path = self._expiry_path(underlying)
+            expiry_path.parent.mkdir(parents=True, exist_ok=True)
+            self._blob_sync.download_if_missing(str(expiry_path), self._expiry_blob_name(underlying))
+            existing = pd.read_parquet(expiry_path, engine=self.ENGINE) if expiry_path.exists() else None
+            if not self._written_today(existing, today):
+                merged = self._merge_expiries(expiry_data, existing, today)
+                pq.write_table(pa.Table.from_pandas(merged, preserve_index=False), expiry_path)
+                self._blob_sync.upload(str(expiry_path), self._expiry_blob_name(underlying))
+        self._expiries_saved.add((underlying, today))
+
+    @staticmethod
+    def _written_today(existing: Optional[pd.DataFrame], today: str) -> bool:
+        return (
+            existing is not None
+            and not existing.empty
+            and "updated_on" in existing.columns
+            and (existing["updated_on"] == today).all()
+        )
+
     def save_fyers_response(
         self,
         underlying: str,
@@ -178,19 +321,10 @@ class OptionChainCacheManager:
     ) -> int:
         """Flatten and persist a Fyers `optionchain()` response. Returns rows saved."""
         data = response.get("data", {}) if isinstance(response, dict) else {}
-        rows = data.get("optionsChain", [])
-        if not rows:
-            return 0
-
         fetched_at = fetched_at or datetime.now()
-        df = pd.DataFrame(rows)
-        df["underlying"] = underlying
-        df["source"] = source
-        df["expiry_timestamp"] = expiry_timestamp
-        df["fetched_at"] = fetched_at
-        # Record the scheduler-assigned batch second on each row so downstream
-        # consumers (reports) can see which batch/second produced the snapshot.
-        df["batch_second"] = batch_second
+        df = self._chain_frame(data, underlying, source, expiry_timestamp, fetched_at, batch_second)
+        if df is None:
+            return 0
 
         if not BlobUtils.is_running_locally():
             with self._blob_sync.open_parquet(str(self.cache_dir)) as lake:
@@ -199,13 +333,9 @@ class OptionChainCacheManager:
                     df,
                     keys=["symbol", "source", "expiry_timestamp", "fetched_at"],
                 )
-                expiry_data = data.get("expiryData", [])
-                if expiry_data:
-                    lake.write(
-                        self._expiry_blob_name(underlying),
-                        pd.DataFrame(expiry_data),
-                        mode="overwrite",
-                    )
+            expiry_data = data.get("expiryData", [])
+            if expiry_data:
+                self._save_expiries(underlying, expiry_data)
             return len(df)
 
         partition = self._partition_path(underlying, fetched_at.date())
@@ -229,13 +359,7 @@ class OptionChainCacheManager:
 
         expiry_data = data.get("expiryData", [])
         if expiry_data:
-            expiry_path = self._expiry_path(underlying)
-            expiry_path.parent.mkdir(parents=True, exist_ok=True)
-            pq.write_table(
-                pa.Table.from_pandas(pd.DataFrame(expiry_data), preserve_index=False),
-                expiry_path,
-            )
-            self._blob_sync.upload(str(expiry_path), self._expiry_blob_name(underlying))
+            self._save_expiries(underlying, expiry_data)
 
         return len(df)
 
@@ -259,14 +383,8 @@ class OptionChainCacheManager:
         expiry_data = None
         for response, expiry_timestamp in responses:
             data = response.get("data", {}) if isinstance(response, dict) else {}
-            rows = data.get("optionsChain", [])
-            if rows:
-                df = pd.DataFrame(rows)
-                df["underlying"] = underlying
-                df["source"] = source
-                df["expiry_timestamp"] = expiry_timestamp
-                df["fetched_at"] = fetched_at
-                df["batch_second"] = batch_second
+            df = self._chain_frame(data, underlying, source, expiry_timestamp, fetched_at, batch_second)
+            if df is not None:
                 frames.append(df)
             if data.get("expiryData"):
                 expiry_data = data["expiryData"]
@@ -282,44 +400,27 @@ class OptionChainCacheManager:
                         df,
                         keys=["symbol", "source", "expiry_timestamp", "fetched_at"],
                     )
-                    if expiry_data:
-                        lake.write(
-                            self._expiry_blob_name(underlying),
-                            pd.DataFrame(expiry_data),
-                            mode="overwrite",
-                        )
-                return len(df)
+                saved_rows = len(df)
+            else:
+                partition = self._partition_path(underlying, fetched_at.date())
+                partition.mkdir(parents=True, exist_ok=True)
+                file_path = partition / "part-0.parquet"
+                blob_name = self._blob_name(underlying, fetched_at.date())
+                self._blob_sync.download_if_missing(str(file_path), blob_name)
 
-            partition = self._partition_path(underlying, fetched_at.date())
-            partition.mkdir(parents=True, exist_ok=True)
-            file_path = partition / "part-0.parquet"
-            blob_name = self._blob_name(underlying, fetched_at.date())
-            self._blob_sync.download_if_missing(str(file_path), blob_name)
+                if file_path.exists():
+                    existing = pd.read_parquet(file_path, engine=self.ENGINE)
+                    df = pd.concat([existing, df], ignore_index=True)
+                    df = df.drop_duplicates(
+                        subset=["symbol", "source", "expiry_timestamp", "fetched_at"], keep="last"
+                    )
 
-            if file_path.exists():
-                existing = pd.read_parquet(file_path, engine=self.ENGINE)
-                df = pd.concat([existing, df], ignore_index=True)
-                df = df.drop_duplicates(
-                    subset=["symbol", "source", "expiry_timestamp", "fetched_at"], keep="last"
-                )
-
-            pq.write_table(pa.Table.from_pandas(df, preserve_index=False), file_path)
-            self._blob_sync.upload(str(file_path), blob_name)
-            saved_rows = len(df)
-
-        if expiry_data and not BlobUtils.is_running_locally():
-            with self._blob_sync.open_parquet(str(self.cache_dir)) as lake:
-                lake.write(self._expiry_blob_name(underlying), pd.DataFrame(expiry_data), mode="overwrite")
-            return saved_rows
+                pq.write_table(pa.Table.from_pandas(df, preserve_index=False), file_path)
+                self._blob_sync.upload(str(file_path), blob_name)
+                saved_rows = len(df)
 
         if expiry_data:
-            expiry_path = self._expiry_path(underlying)
-            expiry_path.parent.mkdir(parents=True, exist_ok=True)
-            pq.write_table(
-                pa.Table.from_pandas(pd.DataFrame(expiry_data), preserve_index=False),
-                expiry_path,
-            )
-            self._blob_sync.upload(str(expiry_path), self._expiry_blob_name(underlying))
+            self._save_expiries(underlying, expiry_data)
 
         return saved_rows
 

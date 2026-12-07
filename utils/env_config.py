@@ -62,6 +62,14 @@ class EnvConfig:
         raw = cls.env("OPTION_CHAIN_SYMBOLS", "") or ""
         return [s.strip() for s in raw.split(",") if s.strip()]
 
+    DEFAULT_OPTION_CHAIN_EXPIRY_COUNT = 3
+
+    @classmethod
+    def option_chain_expiry_count(cls) -> int:
+        """Nearest expiries to fetch per symbol; unset or invalid falls back to the default."""
+        raw = (cls.env("OPTION_CHAIN_EXPIRY_COUNT", "") or "").strip()
+        return int(raw) if raw.isdigit() and int(raw) > 0 else cls.DEFAULT_OPTION_CHAIN_EXPIRY_COUNT
+
     @classmethod
     def watchlist_symbols(cls) -> List[str]:
         raw = cls.env("WATCHLIST_SYMBOLS", "SBIN") or "SBIN"
