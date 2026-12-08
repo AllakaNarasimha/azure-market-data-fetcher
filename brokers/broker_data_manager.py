@@ -666,7 +666,8 @@ class FyersDataManager(IDataManager):
         """
         timestamp = expiries or ""
         return self._optionchain(
-            {"symbol": instrument.symbol, "strikecount": strikecount, "timestamp": timestamp}, "option chain"
+            {"symbol": instrument.symbol, "strikecount": strikecount, "timestamp": timestamp, "greeks": "1"},
+            "option chain",
         )
 
     @_log_broker_call("Fyers")
