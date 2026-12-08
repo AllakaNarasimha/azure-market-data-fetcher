@@ -7,7 +7,7 @@ import pytz
 import brokers.broker_data_manager as bdm
 from utils.blob_utils import BlobUtils
 from utils.market_times import MarketTimes
-from storage.market_data_cache import OptionChainCacheManager
+from storage.market_data_cache import IndiaVixCacheManager, OptionChainCacheManager
 from utils.env_config import EnvConfig
 from utils.shared_cache import EXPIRIES_CACHE
 from schedulers.market_calendar import MarketCalendar
@@ -15,11 +15,16 @@ from schedulers.scheduler_utils import build_scheduler_context, is_market_open, 
 
 
 class LiveScheduler:
-    def __init__(self, strikecount: int = 10, weeks: int = 6, months: int = 3, max_concurrency: int = 5):
+    def __init__(
+        self, strikecount: int = 10, weeks: int = 6, months: int = 3, max_concurrency: int = 5,
+        max_expiries: int | None = None,
+    ):
         self.strikecount = strikecount
         self.weeks = weeks
         self.months = months
         self.max_concurrency = max_concurrency
+        # Each expiry is one API call per symbol per run, so this caps the daily call budget.
+        self.max_expiries = max_expiries if max_expiries is not None else EnvConfig.option_chain_expiry_count()
 
     @staticmethod
     def _can_collect() -> bool:
@@ -54,13 +59,17 @@ class LiveScheduler:
         ctx = build_scheduler_context(now, MarketCalendar.is_holiday, BlobUtils.is_running_locally())
 
         chain_cache = OptionChainCacheManager(cache_dir=ctx.test_cache_root if ctx.use_test_cache else None)
+        vix_cache = IndiaVixCacheManager(cache_dir=ctx.test_cache_root if ctx.use_test_cache else None)
         if ctx.use_test_cache:
             logging.info("[LiveScheduler] TEST_MODE: writing cache to %s", ctx.test_cache_root)
 
-        asyncio.run(self._run_async(target_symbols, chain_cache, batch_second))
+        asyncio.run(self._run_async(target_symbols, chain_cache, batch_second, vix_cache))
 
-    async def _run_async(self, symbols: list[str], chain_cache, batch_second: int | None = None) -> None:
+    async def _run_async(
+        self, symbols: list[str], chain_cache, batch_second: int | None = None, vix_cache=None
+    ) -> None:
         semaphore = asyncio.Semaphore(self.max_concurrency)
+        vix_rows: list[dict] = []
 
         async def _process_symbol(symbol: str) -> None:
             async with semaphore:
@@ -83,7 +92,8 @@ class LiveScheduler:
                         return
                     try:
                         await asyncio.to_thread(
-                            self._fetch_option_chain_range, manager, broker_name, instrument, chain_cache, batch_second
+                            self._fetch_option_chain_range, manager, broker_name, instrument, chain_cache, batch_second,
+                            vix_rows,
                         )
                     except Exception as ex:
                         # A single broker/symbol failure must not cancel the rest of
@@ -93,6 +103,14 @@ class LiveScheduler:
 
         await asyncio.gather(*(_process_symbol(symbol) for symbol in symbols))
 
+        # Every symbol's chain repeats the same India VIX, so persist the collected rows once per run.
+        if vix_cache is not None and vix_rows:
+            try:
+                await asyncio.to_thread(vix_cache.save_rows, vix_rows)
+                logging.info(f"[LiveScheduler] India VIX cached ({len(vix_rows)} rows)")
+            except Exception as ex:
+                logging.exception(f"[LiveScheduler] failed to save India VIX: {ex!r}")
+
     @staticmethod
     def _expiries_for(manager, broker_name: str, instrument) -> list:
         if broker_name == "fyers":
@@ -101,7 +119,10 @@ class LiveScheduler:
             return bdm.ExpiryResolver.classify_dates(manager.get_expiry_dates(instrument))
         return []
 
-    def _fetch_option_chain_range(self, manager, broker_name, instrument, chain_cache, batch_second: int | None = None) -> None:
+    def _fetch_option_chain_range(
+        self, manager, broker_name, instrument, chain_cache, batch_second: int | None = None,
+        vix_rows: list | None = None,
+    ) -> None:
         today = datetime.now().strftime("%Y-%m-%d")
         cache_key = (broker_name, instrument.symbol, today)
         expiries = EXPIRIES_CACHE.get(cache_key)
@@ -120,6 +141,8 @@ class LiveScheduler:
         expiry_list = []
         try:
             expiry_list = bdm.ExpiryResolver.resolve_range(expiries, weeks=self.weeks, months=self.months)
+            if self.max_expiries:
+                expiry_list = expiry_list[: self.max_expiries]
         except Exception as ex:
             # Malformed/unexpected expiry entries (missing keys, wrong shape, etc.)
             # must not abort the whole batch's asyncio.gather - log and skip this symbol.
@@ -142,6 +165,13 @@ class LiveScheduler:
                 logging.exception(f"[LiveScheduler] {instrument.symbol} ({broker_name}) option chain fetch failed for expiry {expiry_ts}: {ex!r}")
 
         if responses:
+            if vix_rows is not None:
+                # One VIX row per symbol: the value is identical across that symbol's expiries.
+                for chain, _ in responses:
+                    row = IndiaVixCacheManager.extract(chain, instrument.symbol, broker_name, datetime.now())
+                    if row:
+                        vix_rows.append(row)
+                        break
             try:
                 rows = chain_cache.save_fyers_responses_batch(
                     instrument.symbol, responses, source=broker_name, fetched_at=None, batch_second=batch_second
