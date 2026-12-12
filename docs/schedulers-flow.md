@@ -8,7 +8,7 @@ In `TEST_MODE` each job runs once at app start (`run_on_startup`). Whether the r
 | Job | UTC | IST | Duration (hh:mm) | Frequency | When it stops |
 |---|---|---|---|---|---|
 | `daily_job` | 03:00-03:40 | 08:30-09:10 | 00:40 | Every 10 min (5 fires/day) | Each run stops at the 480s time budget and the next fire resumes; once all symbols are done, later fires exit immediately |
-| `option_chain_fetcher` (timer window) | 03:00-10:59 | 08:30-16:29 | 07:59 | Every minute (fires at seconds 0..N-1, one symbol batch per second) | Each fire ends after its batch |
+| `option_chain_fetcher` (timer window) | 03:00-10:59 | 08:30-16:29 | 07:59 | Every minute (fires at second 0; the function runs all symbol batches itself, one second apart) | Each fire ends after its last batch |
 | `option_chain_fetcher` (actually collects) | 03:45-10:30 | 09:15-16:00 | 06:45 | Same as above | Skips outside market hours and holidays |
 | `daily_market_backup` | 11:30 | 17:00 | 00:00 (single fire) | Once per day | Ends after backup and container delete; reruns the same day only skip already-finished steps |
 

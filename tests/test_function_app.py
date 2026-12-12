@@ -1060,6 +1060,7 @@ def test_test_mode_option_chain_fetcher_runs_every_batch_once(monkeypatch):
         past_due = False
         schedule_status = None
 
+    monkeypatch.setattr(fa.time, "sleep", lambda _: None)
     chain_fn = {f.get_function_name(): f for f in fa.app.get_functions()}["option_chain_fetcher"].get_user_function()
     chain_fn(FakeTimer())
 
@@ -1087,14 +1088,41 @@ def test_option_chain_fetcher_batches_symbols(monkeypatch):
         past_due = False
         schedule_status = None
 
+    monkeypatch.setattr(fa.time, "sleep", lambda _: None)
     chain_fn = {f.get_function_name(): f for f in fa.app.get_functions()}["option_chain_fetcher"].get_user_function()
     chain_fn(FakeTimer())
 
-    assert len(calls) == 1
-    batch_symbols, batch_second = calls[0]
-    assert 0 <= batch_second < 60
-    assert 0 < len(batch_symbols) <= fa.PARALLEL_BATCH_SIZE
-    assert all(s in symbols for s in batch_symbols)
+    assert len(calls) == 60
+    assert [batch_second for _, batch_second in calls] == list(range(60))
+    assert [s for batch, _ in calls for s in batch] == symbols
+
+
+def test_option_chain_fetcher_spaces_batches_one_second_apart(monkeypatch):
+    symbols = [f"NSE:SYM{i}-EQ" for i in range(12)]
+    fa = setupDependencies(monkeypatch, minutes=5, test_mode=False, symbols=",".join(symbols))
+    monkeypatch.setattr(fa, "PARALLEL_BATCH_SIZE", 5)
+
+    class RecordingScheduler:
+        def run(self, symbols=None, batch_second=None):
+            starts.append(clock[0])
+            clock[0] += 3.0 if batch_second == 0 else 0.2
+
+    monkeypatch.setattr(fa, "LiveScheduler", RecordingScheduler)
+    clock = [0.0]
+    starts = []
+    monkeypatch.setattr(fa.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(fa.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+
+    class FakeTimer:
+        past_due = False
+        schedule_status = None
+
+    chain_fn = {f.get_function_name(): f for f in fa.app.get_functions()}["option_chain_fetcher"].get_user_function()
+    chain_fn(FakeTimer())
+
+    assert len(starts) == 3
+    assert starts[1] - starts[0] >= 1.0
+    assert starts[2] - starts[1] >= 1.0
 
 
 @pytest.mark.parametrize("backup_succeeds", [False, True])

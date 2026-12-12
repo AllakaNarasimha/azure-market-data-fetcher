@@ -58,7 +58,5 @@ def calculate_dynamic_option_chain_cron(
 ) -> Optional[str]:
     if symbol_count == 0:
         return None
-    required_seconds = __import__("math").ceil(symbol_count / batch_size)
-    end_second = required_seconds - 1
-    seconds_field = "0" if end_second == 0 else f"0-{end_second}"
-    return f"{seconds_field} * {hour_field} * * {weekday_field}"
+    # Fires once per minute; the function paces its own batches.
+    return f"0 * {hour_field} * * {weekday_field}"

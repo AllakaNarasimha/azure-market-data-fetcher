@@ -1,6 +1,7 @@
 import logging
 import fnmatch
 import math
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import azure.functions as func
@@ -132,6 +133,8 @@ if ENABLE_BACKGROUND_TRIGGERS:
                 logging.exception(f"[test_mode_backup] DailyScheduler.run_backup() failed: {ex!r}")
 
 
+OPTION_CHAIN_BATCH_SPACING_SECONDS = 1.0
+
 if ENABLE_BACKGROUND_TRIGGERS:
     if DYNAMIC_OPTION_CHAIN_CRON:
         @app.schedule(
@@ -142,29 +145,20 @@ if ENABLE_BACKGROUND_TRIGGERS:
         )
         def option_chain_fetcher(chainTimer: func.TimerRequest) -> None:
             logging.info("[option_chain_fetcher] triggered")
-            if TEST_MODE and not USE_PROD_SCHEDULE:
-                # One-shot run: fetch every batch once instead of only the batch for the current second.
-                target_seconds = list(range(math.ceil(len(OPTION_CHAIN_SYMBOLS) / PARALLEL_BATCH_SIZE)))
-            else:
-                now = datetime.now(IST_TZ)
-                current_second = now.second
-                target_seconds = [current_second]
-
-                # Catch up on any seconds missed within the same minute (e.g. cold start delay).
-                if chainTimer.past_due and chainTimer.schedule_status and chainTimer.schedule_status.last:
-                    try:
-                        last_run = datetime.fromisoformat(str(chainTimer.schedule_status.last))
-                        if last_run.minute == now.minute and last_run.second < current_second:
-                            target_seconds = list(range(last_run.second + 1, current_second + 1))
-                            logging.warning(f"[LiveScheduler] Timer past due; catching up seconds {target_seconds}")
-                    except Exception:
-                        logging.exception("[LiveScheduler] Failed parsing schedule_status.last")
-
-            for sec in target_seconds:
+            # One timer fire per minute runs every batch itself, so a late function start cannot skip a batch.
+            batch_count = math.ceil(len(OPTION_CHAIN_SYMBOLS) / PARALLEL_BATCH_SIZE)
+            last_start = None
+            for sec in range(batch_count):
                 start_idx = sec * PARALLEL_BATCH_SIZE
                 batch_symbols = OPTION_CHAIN_SYMBOLS[start_idx : start_idx + PARALLEL_BATCH_SIZE]
                 if not batch_symbols:
                     continue
+                # Keep batch starts at least one second apart to stay under the Fyers per-second call limit.
+                if last_start is not None:
+                    wait = OPTION_CHAIN_BATCH_SPACING_SECONDS - (time.monotonic() - last_start)
+                    if wait > 0:
+                        time.sleep(wait)
+                last_start = time.monotonic()
                 try:
                     LiveScheduler().run(symbols=batch_symbols, batch_second=sec)
                 except Exception as ex:
