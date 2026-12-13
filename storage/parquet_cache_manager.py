@@ -6,6 +6,7 @@ from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -853,12 +854,14 @@ class ParquetCacheManager:
         directory this writes to always matches exactly what `_load_partition` reads.
         """
         for (year, month), group in df.groupby(["year", "month"]):
-            write_df = group.drop(columns=["symbol", "interval", "year", "month"], errors="ignore")
+            write_df = self._compact_for_storage(
+                group.drop(columns=["symbol", "interval", "year", "month"], errors="ignore")
+            )
             blob_name = self._blob_name(symbol, interval, int(year), int(month))
 
             if not BlobUtils.is_running_locally():
                 with self._blob_sync.open_parquet(self.cache_dir, self.container_name) as lake:
-                    lake.upsert(blob_name, write_df, keys=["timestamp"])
+                    lake.upsert(blob_name, write_df, keys=["_datetime"])
                 continue
 
             partition_path = self._partition_path(symbol, interval, int(year), int(month))
@@ -867,6 +870,51 @@ class ParquetCacheManager:
             file_path = os.path.join(partition_path, "part-0.parquet")
             pq.write_table(table, file_path)
             self._blob_sync.upload(file_path, blob_name, self.container_name)
+
+    @staticmethod
+    def _compact_for_storage(df: pd.DataFrame) -> pd.DataFrame:
+        """Drop the epoch `timestamp` (kept as `_datetime`) and narrow OHLCV dtypes."""
+        out = df.drop(columns=["timestamp"], errors="ignore")
+        for col in ["open", "high", "low", "close"]:
+            if col in out.columns:
+                out[col] = out[col].astype("float32")
+        if "volume" in out.columns:
+            volume = out["volume"]
+            # Keep 64-bit when a value would overflow int32 (e.g. daily volume sums).
+            if volume.abs().max() <= np.iinfo("int32").max:
+                out["volume"] = volume.astype("int32")
+            else:
+                out["volume"] = volume.astype("int64")
+        return out
+
+    @staticmethod
+    def _restore_from_storage(df: pd.DataFrame) -> pd.DataFrame:
+        """Rebuild epoch-second `timestamp` from `_datetime` and widen OHLCV dtypes."""
+        if df is None or df.empty:
+            return pd.DataFrame() if df is None else df
+
+        df = df.copy()
+        if "_datetime" in df.columns:
+            local = pd.to_datetime(df["_datetime"])
+            epoch = (
+                local.dt.tz_localize(CacheConstants.MARKET_TIMEZONE).dt.tz_convert("UTC")
+                - pd.Timestamp(0, tz="UTC")
+            ) // pd.Timedelta(seconds=1)
+            if "timestamp" in df.columns:
+                # Legacy rows keep their original timestamp.
+                df["timestamp"] = df["timestamp"].where(df["timestamp"].notna(), epoch)
+            else:
+                df["timestamp"] = epoch
+            df = df.drop(columns=["_datetime"])
+
+        for col in ["open", "high", "low", "close"]:
+            if col in df.columns:
+                df[col] = df[col].astype("float64").round(2)
+        if "volume" in df.columns:
+            df["volume"] = df["volume"].astype("int64")
+        if "timestamp" in df.columns:
+            df = df.dropna(subset=["timestamp"]).astype({"timestamp": "int64"})
+        return df.drop_duplicates(subset=["timestamp"], keep="last").reset_index(drop=True)
 
     def _load_partition(
         self,
@@ -879,7 +927,7 @@ class ParquetCacheManager:
             try:
                 with self._blob_sync.open_parquet(self.cache_dir, self.container_name) as lake:
                     df = lake.read(self._blob_name(symbol, interval, year, month), missing_ok=True)
-                return df if df is not None else pd.DataFrame()
+                return self._restore_from_storage(df) if df is not None else pd.DataFrame()
             except Exception as exc:
                 logger.warning("[PARQUET] Failed to read remote partition for %s/%s %04d-%02d: %s", symbol, interval, year, month, exc)
                 return pd.DataFrame()
@@ -892,7 +940,9 @@ class ParquetCacheManager:
             return pd.DataFrame()
 
         try:
-            return pd.read_parquet(partition_path, engine=CacheConstants.ENGINE)
+            return self._restore_from_storage(
+                pd.read_parquet(partition_path, engine=CacheConstants.ENGINE)
+            )
         except Exception as exc:
             logger.warning("[PARQUET] Failed to read partition %s: %s", partition_path, exc)
             return pd.DataFrame()
