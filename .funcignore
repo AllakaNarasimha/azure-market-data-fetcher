@@ -23,6 +23,8 @@ market-data-cache/
 market_data_cache/
 # Manual, standalone dev utilities - not imported by function_app.py's triggers.
 scripts/
+# Local runner that imports function_app to execute timer jobs on a dev machine - not needed on Azure.
+local_runner/
 docs/
 
 # Local Azure SDK stub (must never be deployed)
