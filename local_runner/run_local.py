@@ -8,8 +8,13 @@ verify here is what gets deployed.
     python local_runner/run_local.py chain            # one option-chain minute (all batches)
     python local_runner/run_local.py all              # daily, then chain
     python local_runner/run_local.py backup           # daily_market_backup
+    python local_runner/run_local.py history          # 3 years of 1-minute candles, watchlist
+    python local_runner/run_local.py history --symbols NSE:SBIN-EQ --years 1
+    python local_runner/run_local.py option-chain-data                  # candles, expiry dates, contract lists, contract candles
+    python local_runner/run_local.py option-chain-data --config my.json # same, settings from a HistoryOptionDataConfig JSON
+    python local_runner/run_local.py status           # what is already downloaded (no broker calls)
 
-Defaults to TEST_MODE=true, so data lands in test_mode_data/market_data_cache.
+Defaults to TEST_MODE=true; response data goes under results/ (see README).
 Pass --prod to run without TEST_MODE. Any variable already set in the shell wins over
 local.settings.json.
 """
@@ -32,6 +37,31 @@ try:  # use the OS certificate store when a corporate proxy re-signs HTTPS
 except ImportError:
     pass
 
+from brokers.broker_authenticate import BrokerAuth  # noqa: E402
+from brokers.broker_data_manager import InstrumentResolver  # noqa: E402
+from history_option_data import HistoryOptionDataConfig, HistoryOptionDataFetcher, OptionDataStore  # noqa: E402
+from history_option_data.storage import catalog  # noqa: E402
+from local_runner import request_logger  # noqa: E402
+from local_runner.candle_history import LocalCandleHistory  # noqa: E402
+from utils.env_config import EnvConfig  # noqa: E402
+
+HISTORY_YEARS = 3.0
+# Everything this runner produces lives under results/; local_runner/ itself is code only.
+RESULTS_ROOT = ROOT / "results"
+REQUEST_LOG = RESULTS_ROOT / "logs" / "http_requests.log"
+# results/ layout, so the folders can be managed separately:
+#   local_runner/  underlying candle download (this runner only)
+#   contracts/     option-chain data of expired contracts (see history_option_data/storage/layout.py)
+#   logs/          http_requests.log, authenticate.log, Fyers SDK logs
+#   tests/         response data of TEST_MODE runs (daily/chain/all/backup)
+#   other/         response data of --prod runs
+# tests/ and other/ are routed by the app through LOCAL_RESULTS_DIR (set in _init_local_env).
+HISTORY_CACHE_DIR = RESULTS_ROOT / "local_runner" / "history"
+OPTION_DATA_DIR = RESULTS_ROOT / "contracts" / "expiry-data"
+CATALOG_FILE = RESULTS_ROOT / "catalog.json"
+TEST_MODE_CACHE_DIR = RESULTS_ROOT / "tests" / "market_data_cache"
+NORMAL_CACHE_DIR = RESULTS_ROOT / "other" / "market_data_cache"
+
 
 def load_local_settings() -> None:
     """Load local.settings.json (which may contain // comment lines) into os.environ."""
@@ -41,16 +71,120 @@ def load_local_settings() -> None:
         os.environ.setdefault(key, str(value))
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("job", choices=["daily", "chain", "all", "backup"])
-    parser.add_argument("--prod", action="store_true", help="run without TEST_MODE")
-    args = parser.parse_args()
+def _to_fyers_symbol(symbol: str) -> str:
+    """Plain watchlist names ('SBIN', 'NIFTY') -> Fyers symbols, as the app's InstrumentResolver names them."""
+    return InstrumentResolver.INDEX_SYMBOLS.get(symbol.upper()) or (symbol if ":" in symbol else f"NSE:{symbol}-EQ")
 
+
+def _watchlist(symbols: list[str] | None) -> list[str]:
+    return symbols or EnvConfig.watchlist_symbols()
+
+
+def _log_request_count(calls_before) -> None:
+    calls = request_logger.count_requests(REQUEST_LOG) - calls_before
+    logging.info("HTTP requests this run: %d %s (log: %s)", sum(calls.values()), dict(calls), REQUEST_LOG)
+
+
+def download_history(symbols: list[str] | None = None, years: float = HISTORY_YEARS, cache_dir: str | None = None) -> bool:
+    """Download 1-minute candles for the last `years` years into the local candle cache. True if all symbols succeeded."""
+    symbols = _watchlist(symbols)
+    calls_before = request_logger.count_requests(REQUEST_LOG)
+    failed = LocalCandleHistory(cache_dir or HISTORY_CACHE_DIR).sync(symbols, years)
+    logging.info("Done. %d ok, %d failed%s", len(symbols) - len(failed), len(failed), f": {failed}" if failed else "")
+    _log_request_count(calls_before)
+    return not failed
+
+
+def download_option_chain_data(config: HistoryOptionDataConfig) -> bool:
+    """Run HistoryOptionDataFetcher with the local pieces plugged in: real Fyers client, local candle cache."""
+    fetcher = HistoryOptionDataFetcher(
+        BrokerAuth().get_fyers_client(),
+        underlying_candles=LocalCandleHistory(HISTORY_CACHE_DIR),
+        symbol_resolver=_to_fyers_symbol,
+    )
+    calls_before = request_logger.count_requests(REQUEST_LOG)
+    result = fetcher.get_option_chain_data(config)
+    _log_request_count(calls_before)
+    return result.ok
+
+
+def build_option_data_config(args) -> HistoryOptionDataConfig:
+    """From --config (a HistoryOptionDataConfig JSON) when given, otherwise from the command-line options."""
+    if args.config:
+        values = json.loads(Path(args.config).read_text(encoding="utf-8"))
+        values.setdefault("output_dir", str(OPTION_DATA_DIR))
+        values.setdefault("symbols", _watchlist(None))
+        return HistoryOptionDataConfig.from_dict(values)
+    return HistoryOptionDataConfig(
+        symbols=tuple(_watchlist(args.symbols)), years=args.years, output_dir=str(OPTION_DATA_DIR),
+        latest_expiries=args.latest_expiries, expiry_batch_size=args.batch_size, fetch_underlying=not args.skip_underlying,
+    )
+
+
+def show_catalog(symbols: list[str] | None = None) -> None:
+    """Print what is already downloaded per symbol and write it to results/catalog.json."""
+    store = OptionDataStore(OPTION_DATA_DIR)
+    report = {}
+    for symbol in (_to_fyers_symbol(s) for s in _watchlist(symbols)):
+        candles = catalog.candle_coverage(HISTORY_CACHE_DIR, symbol)
+        dates = catalog.expiry_dates_coverage(store, symbol)
+        contracts = catalog.contract_coverage(store, symbol)
+        report[symbol] = {"candles": candles, "expiry_dates": dates, "contracts": contracts}
+        logging.info("=== %s ===", symbol)
+        logging.info(
+            "  candles        : %s .. %s, %d days, %d months, %d rows",
+            candles["first"], candles["last"], candles["days"], candles["months"], candles["rows"],
+        )
+        logging.info("  expiry dates   : %s .. %s, %d options, %d futures", dates["from"], dates["to"], dates["options"], dates["futures"])
+        logging.info(
+            "  contract data  : %d expiries listed, history complete %d / partial %d / missing %d; contracts ok %d, no data %d, of %d",
+            contracts["expiries_listed"], contracts["history_complete"], contracts["history_partial"], contracts["history_missing"],
+            contracts["contracts_ok"], contracts["contracts_no_data"], contracts["contracts_total"],
+        )
+    CATALOG_FILE.write_text(json.dumps(report, indent=1), encoding="utf-8")
+    logging.info("Catalog written to %s", CATALOG_FILE)
+
+
+def _init_local_env() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     load_local_settings()
     os.environ.pop("WEBSITE_SITE_NAME", None)  # guarantees the local code path (no blob upload)
+    os.environ["LOCAL_RESULTS_DIR"] = str(RESULTS_ROOT)
+    request_logger.install(REQUEST_LOG)  # local runs only; the deployed app never imports this
+
+
+def run_stock_history_only() -> bool:
+    """Run only the stock candle history for the last HISTORY_YEARS years (no option chain, no backup).
+
+    Sets up the local environment itself, so it can be called from a Python shell or another script.
+    """
+    _init_local_env()
+    return download_history()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("job", choices=["daily", "chain", "all", "backup", "history", "option-chain-data", "status"])
+    parser.add_argument("--prod", action="store_true", help="run without TEST_MODE")
+    parser.add_argument("--symbols", nargs="+", help="history/option-chain-data/status: symbols; defaults to the watchlist")
+    parser.add_argument("--years", type=float, default=HISTORY_YEARS, help="history/option-chain-data: how far back to go")
+    parser.add_argument("--batch-size", type=int, default=None, help="option-chain-data: expiries per batch for contract candles; batches repeat until all are done")
+    parser.add_argument("--latest-expiries", type=int, default=None, help="option-chain-data: contract candles for the latest N expiries only")
+    parser.add_argument("--skip-underlying", action="store_true", help="option-chain-data: skip the underlying candles step")
+    parser.add_argument("--config", default=None, help="option-chain-data: JSON file with a HistoryOptionDataConfig (replaces the options above)")
+    parser.add_argument("--cache-dir", default=None, help="history: output folder, defaults to results/local_runner/history")
+    args = parser.parse_args()
+
+    _init_local_env()
     os.environ["TEST_MODE"] = "false" if args.prod else "true"
+
+    if args.job == "history":
+        return 0 if download_history(args.symbols, args.years, args.cache_dir) else 1
+    if args.job == "status":
+        show_catalog(args.symbols)
+        return 0
+    if args.job == "option-chain-data":
+        return 0 if download_option_chain_data(build_option_data_config(args)) else 1
 
     # Import after the environment is ready: app_settings reads it at import time.
     import function_app
@@ -69,6 +203,7 @@ def main() -> int:
             continue
         logging.info("=== running %s ===", name)
         trigger._function.get_user_function()(None)  # the timer argument is unused by these jobs
+    logging.info("Response data folder: %s", NORMAL_CACHE_DIR if args.prod else TEST_MODE_CACHE_DIR)
     return 0
 
 

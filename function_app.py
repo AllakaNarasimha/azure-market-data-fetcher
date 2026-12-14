@@ -2,7 +2,7 @@ import logging
 import fnmatch
 import math
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta, timezone
 from pathlib import Path
 import azure.functions as func
 
@@ -12,7 +12,6 @@ from storage.market_data_storage_client import MarketDataStorageClient
 from schedulers.live_scheduler import LiveScheduler
 from schedulers.daily_scheduler import DailyScheduler
 from app_settings import (
-    IST_TZ,
     TEST_MODE,
     USE_PROD_SCHEDULE,
     OPTION_CHAIN_SYMBOLS,

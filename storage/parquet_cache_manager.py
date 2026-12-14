@@ -12,7 +12,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from utils.blob_utils import BlobUtils, BlobSync
-from utils.cache_utils import is_test_blob_path
+from utils.cache_utils import is_test_blob_path, local_results_subdir
 
 from utils.market_times import MarketTimes
 
@@ -22,7 +22,8 @@ logger = logging.getLogger(__name__)
 def _local_cache_root(subdir: str) -> str:
     """Repo-relative locally; writable temp dir in Azure (synced via BlobSync)."""
     if BlobUtils.is_running_locally():
-        return subdir
+        results_dir = local_results_subdir("other")
+        return str(results_dir / subdir) if results_dir else subdir
     return str(Path(tempfile.gettempdir()) / subdir)
 
 

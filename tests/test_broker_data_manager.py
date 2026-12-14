@@ -36,3 +36,41 @@ def test_resolve_fetches_fyers_master_when_fyers_is_not_preferred(monkeypatch):
 
     assert instrument.symbol == "NSE:SBIN-EQ"
     assert calls == ["NSE:SBIN-EQ"]
+
+
+def _fyers_with_history(replies):
+    calls = []
+
+    class Client:
+        def history(self, params):
+            calls.append((params["range_from"], params["range_to"]))
+            return replies(len(calls))
+
+    manager = bdm.FyersDataManager(auth=object())
+    manager._client = Client()
+    return manager, calls
+
+
+def test_fyers_history_is_split_into_100_day_calls_and_merged():
+    manager, calls = _fyers_with_history(lambda n: {"s": "ok", "candles": [[n, 1, 1, 1, 1, 1]]})
+
+    response = manager.get_historical_data(bdm.Instrument("NSE:SBIN-EQ"), "1", "EQUITY", "2026-01-01", "2026-12-31")
+
+    assert calls == [
+        ("2026-01-01", "2026-04-10"),
+        ("2026-04-11", "2026-07-19"),
+        ("2026-07-20", "2026-10-27"),
+        ("2026-10-28", "2026-12-31"),
+    ]
+    assert [c[0] for c in response["candles"]] == [1, 2, 3, 4]
+
+
+def test_fyers_history_returns_the_first_error_instead_of_partial_data():
+    error = {"s": "error", "code": -50, "message": "bad"}
+    manager, calls = _fyers_with_history(lambda n: error if n == 2 else {"s": "ok", "candles": [[n, 1, 1, 1, 1, 1]]})
+
+    response = manager.get_historical_data(bdm.Instrument("NSE:SBIN-EQ"), "1", "EQUITY", "2026-01-01", "2026-12-31")
+
+    assert response == error
+    assert len(calls) == 2
+

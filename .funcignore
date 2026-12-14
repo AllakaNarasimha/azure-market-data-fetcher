@@ -25,6 +25,8 @@ market_data_cache/
 scripts/
 # Local runner that imports function_app to execute timer jobs on a dev machine - not needed on Azure.
 local_runner/
+# Output folder for local runs (results/local_runner, ...) - never deployed.
+results/
 docs/
 
 # Local Azure SDK stub (must never be deployed)

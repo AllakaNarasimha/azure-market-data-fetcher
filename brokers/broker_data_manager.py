@@ -14,6 +14,7 @@ import requests
 
 from brokers.broker_authenticate import BrokerAuth
 from utils.blob_utils import BlobSync, BlobUtils
+from utils.date_windows import split_date_range
 from utils.env_config import EnvConfig
 
 logger = logging.getLogger(__name__)
@@ -592,6 +593,7 @@ class DhanDataManager(IDataManager):
 class FyersDataManager(IDataManager):
     OPTION_CHAIN_ATTEMPTS = 3
     RETRY_BACKOFF_SECONDS = 1.0
+    MAX_HISTORY_DAYS = 100  # calendar days allowed per Fyers history request
 
     def __init__(self, auth: Optional[BrokerAuth] = None):
         self._auth = auth or BrokerAuth()
@@ -638,6 +640,25 @@ class FyersDataManager(IDataManager):
     def get_historical_data(
         self, instrument: Instrument, period: str, otype: str, start: int, end: int
     ) -> list[tuple]:
+        """Fyers allows at most MAX_HISTORY_DAYS per history call: fetch in windows and merge the candles.
+
+        The first error reply is returned as is, so a partly fetched range is never reported as complete.
+        """
+        windows = split_date_range(start, end, self.MAX_HISTORY_DAYS)
+        if len(windows) == 1:
+            return self._history_window(instrument, period, *windows[0])
+        merged: Optional[dict] = None
+        for window_start, window_end in windows:
+            response = self._history_window(instrument, period, window_start, window_end)
+            if _fyers_error(response) is not None:
+                return response
+            if merged is None:
+                merged = {**response, "candles": list(response.get("candles") or [])}
+            else:
+                merged["candles"].extend(response.get("candles") or [])
+        return merged
+
+    def _history_window(self, instrument: Instrument, period: str, start, end) -> dict:
         response = self._get_client().history(
             {
                 "symbol": instrument.symbol,

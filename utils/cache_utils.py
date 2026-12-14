@@ -10,6 +10,21 @@ from utils.env_config import EnvConfig
 
 TEST_CACHE_DIRNAME = "test_mode_data"
 MARKET_CACHE_DIRNAME = "market_data_cache"
+RESULTS_DIR_ENV = "LOCAL_RESULTS_DIR"
+
+
+def local_results_subdir(kind: str) -> Optional[Path]:
+    """`<LOCAL_RESULTS_DIR>/<kind>` when the local runner sets the variable, else None (default layout)."""
+    root = os.environ.get(RESULTS_DIR_ENV)
+    return Path(root) / kind if root else None
+
+
+def local_log_dir() -> Path:
+    """Folder for log files of local runs: `<results>/logs`, defaulting to `results/` in the repo root."""
+    root = os.environ.get(RESULTS_DIR_ENV) or Path(__file__).resolve().parents[1] / "results"
+    log_dir = Path(root) / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    return log_dir
 
 
 def is_test_cache_path(local_path: str) -> bool:
@@ -46,7 +61,8 @@ def should_use_test_cache(test_mode: bool, now: Optional[datetime] = None, is_ho
         parent = canonical.parent if canonical.parent != Path("") else Path(".")
 
         if is_local:
-            test_cache_root = str(parent / TEST_CACHE_DIRNAME / MARKET_CACHE_DIRNAME)
+            results_dir = local_results_subdir("tests")
+            test_cache_root = str(results_dir / MARKET_CACHE_DIRNAME) if results_dir else str(parent / TEST_CACHE_DIRNAME / MARKET_CACHE_DIRNAME)
         else:
             # Use a writable temp dir on non-local hosts but keep the same
             # sibling structure semantics under the temp dir.

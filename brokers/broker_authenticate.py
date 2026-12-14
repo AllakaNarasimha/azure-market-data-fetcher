@@ -20,6 +20,7 @@ from dhanhq import DhanContext, DhanLogin, dhanhq
 from fyers_apiv3 import fyersModel
 
 from utils.blob_utils import BlobSync, BlobUtils
+from utils.cache_utils import local_log_dir
 from utils.env_config import EnvConfig
 
 logger = logging.getLogger(__name__)
@@ -508,9 +509,10 @@ class BrokerAuth:
         token = parts[1] if len(parts) > 1 else parts[0]
         # fyers_apiv3 writes fyersApi.log/fyersRequests.log relative to CWD when
         # log_path is falsy; /home/site/wwwroot is read-only in Azure, so point
-        # it at a writable temp directory instead.
+        # it at a writable temp directory there and at results/logs locally.
+        log_dir = local_log_dir() if BlobUtils.is_running_locally() else tempfile.gettempdir()
         client = fyersModel.FyersModel(
-            token=token, is_async=False, client_id=cfg.app_id, log_path=tempfile.gettempdir()
+            token=token, is_async=False, client_id=cfg.app_id, log_path=str(log_dir)
         )
         return client
 
@@ -536,7 +538,7 @@ class BrokerAuth:
 def main() -> None:
     handlers: list[logging.Handler] = [logging.StreamHandler()]
     if BlobUtils.is_running_locally():
-        handlers.append(logging.FileHandler(Path(__file__).parent / "authenticate.log", encoding="utf-8"))
+        handlers.append(logging.FileHandler(local_log_dir() / "authenticate.log", encoding="utf-8"))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", handlers=handlers)
 
     try:

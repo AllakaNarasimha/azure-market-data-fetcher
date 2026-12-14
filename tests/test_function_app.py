@@ -17,8 +17,9 @@ import schedulers.daily_scheduler as daily_scheduler_module
 import schedulers.live_scheduler as live_scheduler_module
 from schedulers.scheduler_utils import build_scheduler_context, is_market_open
 from schedulers.market_calendar import MarketCalendar
+from storage.parquet_cache_manager import _local_cache_root
 from utils.market_times import MarketTimes
-from utils.cache_utils import is_test_blob_path, test_blob_name as build_test_blob_name
+from utils.cache_utils import is_test_blob_path, should_use_test_cache, test_blob_name as build_test_blob_name
 from utils.env_config import EnvConfig
 from utils.shared_cache import EXPIRIES_CACHE
 
@@ -1378,6 +1379,16 @@ def test_forced_backup_is_skipped_without_id_or_in_test_mode(monkeypatch, env):
 
     assert run() is True
     assert ran == []
+
+
+def test_local_results_dir_routes_test_and_normal_caches(monkeypatch, tmp_path):
+    monkeypatch.delenv("WEBSITE_SITE_NAME", raising=False)
+    monkeypatch.setenv("LOCAL_RESULTS_DIR", str(tmp_path))
+
+    _, test_root = should_use_test_cache(True, is_local=True)
+
+    assert test_root == str(tmp_path / "tests" / "market_data_cache")
+    assert _local_cache_root("market_data_cache") == str(tmp_path / "other" / "market_data_cache")
 
 
 def test_active_test_session_uses_test_cache_during_market_hours(monkeypatch, market_session):
