@@ -4,6 +4,7 @@ from pathlib import Path
 from history_option_data.storage.layout import MANIFEST_NAME, candle_file_name, read_json, write_json
 
 OK, NO_DATA = "ok", "no_data"
+DATA_VERSION = 2  # 2: candles carry implied_volatility and the greeks
 
 
 class ExpiryManifest:
@@ -12,6 +13,8 @@ class ExpiryManifest:
     Contracts that failed are not recorded, so the next run asks for them again. The manifest starts empty when
     the requested date range changes, because the saved candles then no longer match it. An 'ok' contract whose
     parquet file is gone counts as not done, and 'no_data' counts as not done when `retry_no_data` is set.
+    A manifest written for an older DATA_VERSION keeps only its 'no_data' entries, so the 'ok' contracts are
+    downloaded again in the current format.
     """
 
     def __init__(self, folder: Path, symbol: str, expiry: str, range_from: str, range_to: str, retry_no_data: bool = False):
@@ -20,9 +23,12 @@ class ExpiryManifest:
         self._retry_no_data = retry_no_data
         saved = read_json(self.path) or {}
         same_range = saved.get("range_from") == range_from and saved.get("range_to") == range_to
+        contracts = saved.get("contracts", {}) if same_range else {}
+        if saved.get("data_version") != DATA_VERSION:
+            contracts = {name: entry for name, entry in contracts.items() if entry["status"] == NO_DATA}
         self.data = {
             "symbol": symbol, "expiry": expiry, "range_from": range_from, "range_to": range_to,
-            "contracts": saved.get("contracts", {}) if same_range else {},
+            "data_version": DATA_VERSION, "contracts": contracts,
         }
 
     @property

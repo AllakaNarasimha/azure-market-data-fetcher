@@ -48,7 +48,10 @@ Layout under `results/contracts/expiry-data/` (`symbol=<SYMBOL>/year=YYYY/month=
 | Which expiry dates are saved, from when to when? | `expiry-dates/<symbol>.json` (`from`, `to`) | one small JSON |
 
 Contract candles are saved as `history/<partition>/<contract>.parquet` (IST `datetime`, float32 prices, int32 volume
-and open interest). Contracts Fyers has no data for are recorded as `no_data` and not asked again. A finished expiry is
+and open interest, plus float32 `implied_volatility`, `delta`, `gamma`, `theta` and `vega` as Fyers computes them at each
+candle close). Contracts Fyers has no data for are recorded as `no_data` and not asked again. A manifest saved by an older
+data version (before the Greeks were stored) keeps only its `no_data` entries, so the other contracts are downloaded again.
+A finished expiry is
 skipped without opening any candle file; an interrupted one resumes at the first contract missing in its manifest; failed
 contracts are retried; changing the date range resets that expiry's manifest. A whole 3-year NIFTY run is tens of
 thousands of calls; use `--latest-expiries N` to bound it, or `--batch-size N` to run it expiry batch by batch.

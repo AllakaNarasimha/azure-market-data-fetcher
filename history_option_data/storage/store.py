@@ -10,6 +10,9 @@ from history_option_data.storage.layout import (
 from history_option_data.models.manifest import ExpiryManifest
 
 
+FLOAT_COLUMNS = ("open", "high", "low", "close", "implied_volatility", "delta", "gamma", "theta", "vega")
+
+
 class OptionDataStore:
     def __init__(self, output_dir):
         self.root = Path(output_dir)
@@ -55,11 +58,11 @@ class OptionDataStore:
         return (read_json(self.history_folder(symbol, expiry) / MANIFEST_NAME) or {}).get("contracts", {})
 
     def save_candles(self, symbol: str, expiry: str, contract: str, response: dict) -> tuple[int, str, str]:
-        """Write a Fyers candle response as parquet (IST datetime, float32 prices, int32 volume/OI); returns (rows, first, last)."""
+        """Write a Fyers candle response as parquet (IST datetime, float32 prices and greeks, int32 volume/OI); returns (rows, first, last)."""
         frame = pd.DataFrame(response["candles"], columns=response["columns"])
         stamps = pd.to_datetime(frame.pop("timestamp"), unit="s", utc=True).dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
         frame.insert(0, "datetime", stamps)
-        types = {c: "float32" for c in ("open", "high", "low", "close")} | {c: "int32" for c in ("volume", "open_interest") if c in frame}
+        types = {c: "float32" for c in FLOAT_COLUMNS if c in frame} | {c: "int32" for c in ("volume", "open_interest") if c in frame}
         file = self.history_folder(symbol, expiry) / candle_file_name(contract)
         file.parent.mkdir(parents=True, exist_ok=True)
         frame.astype(types).to_parquet(file, index=False)

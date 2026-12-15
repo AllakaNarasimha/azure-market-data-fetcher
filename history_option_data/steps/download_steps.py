@@ -10,6 +10,7 @@ from history_option_data.storage.store import OptionDataStore
 from utils.date_windows import split_date_range
 
 log = logging.getLogger(__name__)
+OPTION_SUFFIXES = ("CE", "PE")
 
 
 class DownloadStep(Protocol):
@@ -167,9 +168,10 @@ class ContractCandlesStep(PerSymbolStep):
         return failed
 
     def _download_contract(self, manifest, symbol: str, expiry: str, contract: str, start: str, end: str) -> bool:
-        response = self._api.fno_historical_data(
-            {"symbol": contract, "resolution": "1", "date_format": "1", "range_from": start, "range_to": end, "include_oi": 1}
-        )
+        request = {"symbol": contract, "resolution": "1", "date_format": "1", "range_from": start, "range_to": end, "include_oi": 1}
+        if contract.endswith(OPTION_SUFFIXES):
+            request["include_greeks"] = 1  # Fyers rejects the flag for futures
+        response = self._api.fno_historical_data(request)
         status = response.get("s")
         if status == "ok" and response.get("candles"):
             manifest.record(contract, OK, *self._store.save_candles(symbol, expiry, contract, response))

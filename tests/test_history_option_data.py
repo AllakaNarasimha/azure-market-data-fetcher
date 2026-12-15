@@ -1,5 +1,7 @@
+import json
 from datetime import date
 
+import pandas as pd
 import pytest
 
 from history_option_data import HistoryOptionDataConfig, HistoryOptionDataFetcher, OptionDataStore
@@ -63,6 +65,29 @@ def test_partition_folders_and_manifest_resume_and_reset(tmp_path):
 
     assert manifest.ExpiryManifest(tmp_path, "S", "e", "2026-08-31", "2026-12-08").is_complete(["A", "B"])
     assert not manifest.ExpiryManifest(tmp_path, "S", "e", "2026-09-01", "2026-12-08").is_done("A")
+
+
+def test_greeks_are_requested_and_stored_and_contracts_saved_without_them_are_downloaded_again(tmp_path):
+    requests = []
+    greeks = {**CANDLES, "columns": CANDLES["columns"] + ["implied_volatility", "delta", "gamma", "theta", "vega"],
+              "candles": [row + [14.4, 0.5, 0.0003, -4.2, 1.4] for row in CANDLES["candles"]]}
+    api = FakeFyers()
+    api.history_underlying_symbols = lambda data: {"s": "ok", "data": {"contracts": {"futures": ["NSE:NFUT"], "options": ["NSE:ACE", "NSE:BPE"]}}}
+    api.fno_historical_data = lambda data: requests.append(data) or (greeks if data["symbol"] == "NSE:ACE" else {"s": "no_data"})
+    make_fetcher(api).get_option_chain_data(make_config(tmp_path))
+    store = OptionDataStore(tmp_path)
+
+    saved = pd.read_parquet(next(store.history_folder(SYMBOL, "2026-12-08").glob("*.parquet")))
+    assert {r["symbol"]: r.get("include_greeks") for r in requests} == {"NSE:NFUT": None, "NSE:ACE": 1, "NSE:BPE": 1}
+    assert str(saved["delta"].dtype) == str(saved["implied_volatility"].dtype) == "float32"
+
+    manifest_path = store.history_folder(SYMBOL, "2026-12-08") / layout.MANIFEST_NAME
+    old = json.loads(manifest_path.read_text())
+    del old["data_version"]
+    manifest_path.write_text(json.dumps(old))
+    requests.clear()
+    make_fetcher(api).get_option_chain_data(make_config(tmp_path))
+    assert [r["symbol"] for r in requests] == ["NSE:ACE"]  # the 'no_data' contracts are not asked again
 
 
 def test_windows_and_ranges():
