@@ -41,6 +41,7 @@ from brokers.broker_authenticate import BrokerAuth  # noqa: E402
 from brokers.broker_data_manager import InstrumentResolver  # noqa: E402
 from history_option_data import HistoryOptionDataConfig, HistoryOptionDataFetcher, OptionDataStore  # noqa: E402
 from history_option_data.storage import catalog  # noqa: E402
+from history_option_data.storage.lot_size import LotSizeStore  # noqa: E402
 from local_runner import request_logger  # noqa: E402
 from local_runner.candle_history import LocalCandleHistory  # noqa: E402
 from utils.env_config import EnvConfig  # noqa: E402
@@ -52,12 +53,14 @@ REQUEST_LOG = RESULTS_ROOT / "logs" / "http_requests.log"
 # results/ layout, so the folders can be managed separately:
 #   local_runner/  underlying candle download (this runner only)
 #   contracts/     option-chain data of expired contracts (see history_option_data/storage/layout.py)
+#   lot-sizes/     lot size per underlying and expiry, one parquet file per symbol (fetched once)
 #   logs/          http_requests.log, authenticate.log, Fyers SDK logs
 #   tests/         response data of TEST_MODE runs (daily/chain/all/backup)
 #   other/         response data of --prod runs
 # tests/ and other/ are routed by the app through LOCAL_RESULTS_DIR (set in _init_local_env).
 HISTORY_CACHE_DIR = RESULTS_ROOT / "local_runner" / "history"
 OPTION_DATA_DIR = RESULTS_ROOT / "contracts" / "expiry-data"
+LOT_SIZE_DIR = RESULTS_ROOT / "lot-sizes"
 CATALOG_FILE = RESULTS_ROOT / "catalog.json"
 TEST_MODE_CACHE_DIR = RESULTS_ROOT / "tests" / "market_data_cache"
 NORMAL_CACHE_DIR = RESULTS_ROOT / "other" / "market_data_cache"
@@ -103,6 +106,10 @@ def download_option_chain_data(config: HistoryOptionDataConfig) -> bool:
         symbol_resolver=_to_fyers_symbol,
     )
     calls_before = request_logger.count_requests(REQUEST_LOG)
+    lot_sizes = LotSizeStore(LOT_SIZE_DIR)
+    for symbol in config.symbols:
+        if not lot_sizes.ensure(_to_fyers_symbol(symbol)):
+            logging.warning("Lot size of %s could not be saved; the viewer shows it without lot size", symbol)
     result = fetcher.get_option_chain_data(config)
     _log_request_count(calls_before)
     return result.ok

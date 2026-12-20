@@ -17,6 +17,7 @@ import schedulers.daily_scheduler as daily_scheduler_module
 import schedulers.live_scheduler as live_scheduler_module
 from schedulers.scheduler_utils import build_scheduler_context, is_market_open
 from schedulers.market_calendar import MarketCalendar
+from app_settings import IST_TZ
 from storage.parquet_cache_manager import _local_cache_root
 from utils.market_times import MarketTimes
 from utils.cache_utils import is_test_blob_path, should_use_test_cache, test_blob_name as build_test_blob_name
@@ -75,7 +76,7 @@ def test_test_mode_window_resets_on_reload(monkeypatch):
     fa = setupDependencies(monkeypatch, minutes=1)
 
     # Assert: startup window exists and includes 'now'
-    ist_now = datetime.now(fa.IST_TZ)
+    ist_now = datetime.now(IST_TZ)
     # Use EnvConfig-backed test-mode window state (keeps tests independent
     # of module-level implementation details).
     assert EnvConfig._TEST_MODE_START is not None
@@ -97,7 +98,7 @@ def test_test_mode_window_resets_on_reload(monkeypatch):
     importlib.reload(fa2)
 
     # Assert: after reload the TEST_MODE window is reset into the future
-    now2 = datetime.now(fa2.IST_TZ)
+    now2 = datetime.now(IST_TZ)
     assert EnvConfig._TEST_MODE_START is not None
     assert EnvConfig.get_test_mode_expiry() is not None
     assert now2 <= EnvConfig.get_test_mode_expiry()

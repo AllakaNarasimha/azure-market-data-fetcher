@@ -74,3 +74,12 @@ def test_fyers_history_returns_the_first_error_instead_of_partial_data():
     assert response == error
     assert len(calls) == 2
 
+
+def test_fyers_history_reports_ok_when_only_the_first_window_has_no_data():
+    manager, _ = _fyers_with_history(lambda n: {"s": "no_data", "candles": []} if n == 1 else {"s": "ok", "candles": [[n, 1, 1, 1, 1, 1]]})
+
+    response = manager.get_historical_data(bdm.Instrument("NSE:SBIN-EQ"), "1", "EQUITY", "2026-01-01", "2026-12-31")
+
+    assert response["s"] == "ok"
+    assert [c[0] for c in response["candles"]] == [2, 3, 4]
+

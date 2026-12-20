@@ -12,6 +12,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from utils.blob_utils import BlobSync, BlobUtils
+from utils.parquet_options import PARQUET_COMPRESSION
 from storage.parquet_cache_manager import _local_cache_root
 
 # =====================================================================
@@ -104,7 +105,7 @@ class QuoteCacheManager:
             df = pd.concat([existing, df], ignore_index=True)
             df = df.drop_duplicates(subset=["symbol", "source", "fetched_at"], keep="last")
 
-        pq.write_table(pa.Table.from_pandas(df, preserve_index=False), file_path)
+        pq.write_table(pa.Table.from_pandas(df, preserve_index=False), file_path, compression=PARQUET_COMPRESSION)
         self._blob_sync.upload(str(file_path), blob_name)
 
     def save_fyers_response(self, response: dict, source: str = "fyers", fetched_at: Optional[datetime] = None) -> int:
@@ -183,7 +184,7 @@ class IndiaVixCacheManager:
         if file_path.exists():
             df = pd.concat([pd.read_parquet(file_path, engine=self.ENGINE), df], ignore_index=True)
             df = df.drop_duplicates(subset=self.KEYS, keep="last")
-        pq.write_table(pa.Table.from_pandas(df, preserve_index=False), file_path)
+        pq.write_table(pa.Table.from_pandas(df, preserve_index=False), file_path, compression=PARQUET_COMPRESSION)
         self._blob_sync.upload(str(file_path), self._blob_name(day))
         return len(df)
 
@@ -297,7 +298,7 @@ class OptionChainCacheManager:
             existing = pd.read_parquet(expiry_path, engine=self.ENGINE) if expiry_path.exists() else None
             if not self._written_today(existing, today):
                 merged = self._merge_expiries(expiry_data, existing, today)
-                pq.write_table(pa.Table.from_pandas(merged, preserve_index=False), expiry_path)
+                pq.write_table(pa.Table.from_pandas(merged, preserve_index=False), expiry_path, compression=PARQUET_COMPRESSION)
                 self._blob_sync.upload(str(expiry_path), self._expiry_blob_name(underlying))
         self._expiries_saved.add((underlying, today))
 
@@ -351,7 +352,7 @@ class OptionChainCacheManager:
                 subset=["symbol", "source", "expiry_timestamp", "fetched_at"], keep="last"
             )
 
-        pq.write_table(pa.Table.from_pandas(df, preserve_index=False), file_path)
+        pq.write_table(pa.Table.from_pandas(df, preserve_index=False), file_path, compression=PARQUET_COMPRESSION)
         self._blob_sync.upload(str(file_path), blob_name)
 
         # Metadata file intentionally not written or uploaded (batch_second
@@ -415,7 +416,7 @@ class OptionChainCacheManager:
                         subset=["symbol", "source", "expiry_timestamp", "fetched_at"], keep="last"
                     )
 
-                pq.write_table(pa.Table.from_pandas(df, preserve_index=False), file_path)
+                pq.write_table(pa.Table.from_pandas(df, preserve_index=False), file_path, compression=PARQUET_COMPRESSION)
                 self._blob_sync.upload(str(file_path), blob_name)
                 saved_rows = len(df)
 

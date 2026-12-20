@@ -272,6 +272,7 @@ class FyersSymbolMaster:
     COL_STRIKE = 15
     COL_OPTION_TYPE = 16
     COL_EXPIRY = 8
+    COL_LOT_SIZE = 3
 
     # Class-level (not per-instance): InstrumentResolver creates a fresh
     # FyersSymbolMaster() per symbol, so this must be shared to avoid
@@ -310,6 +311,12 @@ class FyersSymbolMaster:
         if matched.empty:
             return None
         return str(matched.iloc[0][self.COL_SYMBOL])
+
+    def get_lot_size(self, underlying: str) -> Optional[int]:
+        """Current F&O lot size of `underlying` (e.g. NIFTY), or None when it has no F&O contracts."""
+        df = self._load(self.FO_URL, "nse_fo", time.strftime("%Y-%m-%d"))
+        matched = df[df[self.COL_UNDERLYING].astype(str).str.upper() == underlying.upper()]
+        return None if matched.empty else int(matched.iloc[0][self.COL_LOT_SIZE])
 
 
 @dataclass
@@ -656,6 +663,8 @@ class FyersDataManager(IDataManager):
                 merged = {**response, "candles": list(response.get("candles") or [])}
             else:
                 merged["candles"].extend(response.get("candles") or [])
+        if merged["candles"] and merged.get("s") == "no_data":
+            merged["s"] = "ok"  # window 1 had no candles but a later one did
         return merged
 
     def _history_window(self, instrument: Instrument, period: str, start, end) -> dict:

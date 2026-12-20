@@ -8,6 +8,7 @@ from history_option_data.storage.layout import (
     CONTRACTS_FILE, MANIFEST_NAME, candle_file_name, expiry_folder, read_json, saved_expiries, write_json,
 )
 from history_option_data.models.manifest import ExpiryManifest
+from utils.parquet_options import PARQUET_COMPRESSION
 
 
 FLOAT_COLUMNS = ("open", "high", "low", "close", "implied_volatility", "delta", "gamma", "theta", "vega")
@@ -65,5 +66,5 @@ class OptionDataStore:
         types = {c: "float32" for c in FLOAT_COLUMNS if c in frame} | {c: "int32" for c in ("volume", "open_interest") if c in frame}
         file = self.history_folder(symbol, expiry) / candle_file_name(contract)
         file.parent.mkdir(parents=True, exist_ok=True)
-        frame.astype(types).to_parquet(file, index=False)
+        frame.astype(types).to_parquet(file, index=False, compression=PARQUET_COMPRESSION)
         return len(frame), stamps.min().isoformat(), stamps.max().isoformat()

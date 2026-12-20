@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Option chain</title>
+<style>
+  body { font: 14px/1.5 Segoe UI, Arial, sans-serif; margin: 0; background: #f4f5f7; color: #222; display: grid; place-items: center; height: 100vh; }
+  .box { background: #fff; padding: 24px 32px; border: 1px solid #ddd; border-radius: 6px; max-width: 580px; }
+  code { background: #eee; padding: 2px 6px; }
+  .muted { color: #888; }
+  #help { display: none; }
+</style>
+</head>
+<body>
+<div class="box">
+  <h3>Option chain viewer</h3>
+  <p id="status">Checking the local service...</p>
+  <div id="help">
+    <p>The service did not start by itself. Do one of these:</p>
+    <ul>
+      <li>Run <code>local_runner\register_option_chain_protocol.cmd</code> once, then reload this page. The browser then starts the service for you after one confirmation.</li>
+      <li>Or double-click <code>local_runner\start_option_chain.cmd</code>. This page opens the viewer as soon as the service answers.</li>
+    </ul>
+  </div>
+  <p class="muted">Service address: <span id="address"></span></p>
+</div>
+<script>
+const PORT = 8765;
+const url = `http://127.0.0.1:${PORT}/`;
+const WAIT_BEFORE_HELP_MS = 15000;
+const $ = id => document.getElementById(id);
+$("address").textContent = url;
+
+// A no-cors request is enough to tell that the service is up, and needs no CORS header on the server.
+async function isUp() {
+  try { await fetch(`${url}api/symbols`, { mode: "no-cors" }); return true; }
+  catch { return false; }
+}
+
+async function waitForService() {
+  const startedAt = Date.now();
+  while (!(await isUp())) {
+    if (Date.now() - startedAt > WAIT_BEFORE_HELP_MS) $("help").style.display = "block";
+    await new Promise(resolve => setTimeout(resolve, 1500));
+  }
+  location.replace(url);
+}
+
+(async () => {
+  if (await isUp()) return location.replace(url);
+  $("status").textContent = "Starting the local service...";
+  // Needs register_option_chain_protocol.cmd to have run once; without it nothing happens and the help shows.
+  location.href = "optionchain://start";
+  await waitForService();
+})();
+</script>
+</body>
+</html>

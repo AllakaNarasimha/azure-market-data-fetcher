@@ -15,6 +15,7 @@ from utils.blob_utils import BlobUtils, BlobSync
 from utils.cache_utils import is_test_blob_path, local_results_subdir
 
 from utils.market_times import MarketTimes
+from utils.parquet_options import PARQUET_COMPRESSION
 
 logger = logging.getLogger(__name__)
 
@@ -212,6 +213,7 @@ class CacheRegistry:
                     self.registry_path,
                     engine=CacheConstants.ENGINE,
                     index=False,
+                    compression=PARQUET_COMPRESSION,
                 )
                 self._blob_sync.upload(self.registry_path, self.BLOB_NAME, self.container_name)
 
@@ -869,7 +871,7 @@ class ParquetCacheManager:
             os.makedirs(partition_path, exist_ok=True)
             table = pa.Table.from_pandas(write_df, preserve_index=False)
             file_path = os.path.join(partition_path, "part-0.parquet")
-            pq.write_table(table, file_path)
+            pq.write_table(table, file_path, compression=PARQUET_COMPRESSION)
             self._blob_sync.upload(file_path, blob_name, self.container_name)
 
     @staticmethod

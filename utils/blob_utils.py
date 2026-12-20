@@ -23,6 +23,7 @@ from azure.storage.blob import BlobPrefix, BlobServiceClient, ContainerClient
 
 from utils.cache_utils import is_test_blob_path, test_blob_name
 from utils.env_config import EnvConfig
+from utils.parquet_options import PARQUET_COMPRESSION
 
 logger = logging.getLogger(__name__)
 
@@ -198,7 +199,7 @@ class BlobSync:
 
     def _write_parquet_locally(self, local_path: str, dataframe: Any) -> None:
         Path(local_path).parent.mkdir(parents=True, exist_ok=True)
-        dataframe.to_parquet(local_path, index=False)
+        dataframe.to_parquet(local_path, index=False, compression=PARQUET_COMPRESSION)
 
     def _download_parquet_via_data_lake(self, container_name: str, blob_name: str, local_path: str) -> bool:
         try:
@@ -521,7 +522,7 @@ class _ParquetBlobBackend:
         if mode != "overwrite":
             raise ValueError("Use upsert for merged writes")
         out = io.BytesIO()
-        data.to_parquet(out, index=False)
+        data.to_parquet(out, index=False, compression=PARQUET_COMPRESSION)
         BlobUtils.upload_creating_container(self._container, self._blob_name(path), out.getvalue(), overwrite=True)
 
     def upsert(self, path: str, data: Any, *, keys: list[str]) -> None:

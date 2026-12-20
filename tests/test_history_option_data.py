@@ -2,6 +2,7 @@ import json
 from datetime import date
 
 import pandas as pd
+import pyarrow.parquet as pq
 import pytest
 
 from history_option_data import HistoryOptionDataConfig, HistoryOptionDataFetcher, OptionDataStore
@@ -78,6 +79,7 @@ def test_greeks_are_requested_and_stored_and_contracts_saved_without_them_are_do
     store = OptionDataStore(tmp_path)
 
     saved = pd.read_parquet(next(store.history_folder(SYMBOL, "2026-12-08").glob("*.parquet")))
+    assert pq.ParquetFile(next(store.history_folder(SYMBOL, "2026-12-08").glob("*.parquet"))).metadata.row_group(0).column(0).compression == "ZSTD"
     assert {r["symbol"]: r.get("include_greeks") for r in requests} == {"NSE:NFUT": None, "NSE:ACE": 1, "NSE:BPE": 1}
     assert str(saved["delta"].dtype) == str(saved["implied_volatility"].dtype) == "float32"
 

@@ -2,6 +2,7 @@ from datetime import datetime
 from types import SimpleNamespace
 
 import pandas as pd
+import pyarrow.parquet as pq
 import pytest
 
 from storage.market_data_cache import IndiaVixCacheManager, OptionChainCacheManager
@@ -50,6 +51,14 @@ def test_chain_rows_carry_flattened_greeks_and_chain_totals(cache):
     assert set(df["put_oi"]) == {150}
     assert set(df["pcr"]) == {1.5}
     assert "india_vix" not in df.columns
+
+
+def test_option_chain_files_are_written_with_zstd_compression(cache, tmp_path):
+    cache.save_fyers_response("NSE:SBIN-EQ", _response([]), fetched_at=datetime(2026, 9, 1, 10, 0, 0))
+
+    files = list(tmp_path.rglob("*.parquet"))
+    assert files
+    assert {pq.ParquetFile(f).metadata.row_group(0).column(0).compression for f in files} == {"ZSTD"}
 
 
 def test_india_vix_rows_are_saved_in_one_write(tmp_path, monkeypatch):

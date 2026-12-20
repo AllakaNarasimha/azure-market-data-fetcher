@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Option chain</title>
+<style>
+  body { font: 13px/1.4 Segoe UI, Arial, sans-serif; margin: 0; color: #222; background: #f4f5f7; }
+  header { background: #fff; padding: 10px 16px; border-bottom: 1px solid #ddd; display: flex; gap: 14px; align-items: end; flex-wrap: wrap; }
+  label { display: flex; flex-direction: column; font-size: 11px; color: #666; gap: 2px; }
+  select, button { font-size: 13px; padding: 4px 8px; }
+  select { min-width: 120px; }
+  main { padding: 12px 16px; overflow: auto; height: calc(100vh - 66px); }
+  table { border-collapse: collapse; background: #fff; }
+  th, td { padding: 3px 8px; text-align: right; border-bottom: 1px solid #eee; white-space: nowrap; }
+  th { position: sticky; top: 0; background: #fafafa; border-bottom: 2px solid #ccc; }
+  td.strike, th.strike { text-align: center; font-weight: 600; background: #fafafa; }
+  tr.atm td.strike { background: #ffe9a8; }
+  td.itm { background: #fff8e1; }
+  td.oi { background-image: linear-gradient(var(--c), var(--c)); background-repeat: no-repeat; background-size: var(--w) 100%; }
+  td.call { --c: #cfe8d5; } td.put { --c: #f4cccc; }
+  .up { color: #0a8a3a; } .down { color: #c62828; } .muted { color: #999; }
+  #summary { margin: 0 0 10px; color: #444; }
+  #message { color: #c62828; padding: 10px 0; }
+  .busy { opacity: .5; }
+</style>
+</head>
+<body>
+<header>
+  <label>Symbol <select id="symbol"></select></label>
+  <label>Expiry <select id="expiry"></select></label>
+  <label>Day <select id="day"></select></label>
+  <label>Time <select id="time"></select></label>
+  <button id="prev" title="Previous (Left arrow)">&lt;</button>
+  <button id="next" title="Next (Right arrow)">&gt;</button>
+  <label>Step (min) <input type="number" id="interval" min="1" max="390" value="1" style="width: 60px"></label>
+  <label>Strikes each side <select id="each"><option>5</option><option selected>10</option><option>20</option><option value="0">All</option></select></label>
+  <label>Greeks <input type="checkbox" id="greeks"></label>
+</header>
+<main>
+  <div id="message"></div>
+  <div id="chain"></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let ticket = 0;
+
+async function api(path, params = {}) {
+  const response = await fetch(`/api/${path}?${new URLSearchParams(params)}`);
+  const body = await response.json();
+  if (!response.ok) throw new Error(body.error);
+  return body;
+}
+function fill(select, values, keep) {
+  select.innerHTML = values.map(v => `<option>${v}</option>`).join("");
+  select.value = values.includes(keep) ? keep : values[values.length - 1] ?? "";
+}
+function fail(error) { $("message").textContent = error.message; $("chain").innerHTML = ""; }
+
+// Each loader fills one dropdown and then loads the next one down the chain.
+async function loadSymbols() { fill($("symbol"), await api("symbols"), $("symbol").value); await loadExpiries(); }
+async function loadExpiries() { fill($("expiry"), await api("expiries", { symbol: $("symbol").value }), $("expiry").value); await loadDays(); }
+async function loadDays() {
+  $("message").textContent = "";
+  try { fill($("day"), await api("days", { symbol: $("symbol").value, expiry: $("expiry").value }), $("day").value); }
+  catch (error) { return fail(error); }
+  await loadTimes();
+}
+async function loadTimes(keep = $("time").value) {
+  const times = await api("minutes", { symbol: $("symbol").value, expiry: $("expiry").value, day: $("day").value });
+  fill($("time"), times, typeof keep === "function" ? keep(times) : keep);
+  await loadChain();
+}
+async function loadChain() {
+  const mine = ++ticket;
+  $("chain").classList.add("busy");
+  try {
+    const chain = await api("chain", {
+      symbol: $("symbol").value, expiry: $("expiry").value, at: `${$("day").value} ${$("time").value}`,
+      each: $("each").value, greeks: $("greeks").checked ? "1" : "0",
+    });
+    if (mine === ticket) { $("message").textContent = ""; draw(chain); }
+  } catch (error) { if (mine === ticket) fail(error); }
+  finally { if (mine === ticket) $("chain").classList.remove("busy"); }
+}
+const toMinutes = time => Number(time.slice(0, 2)) * 60 + Number(time.slice(3, 5));
+// Moves `direction` (1 or -1) by the step size to the nearest listed minute, or to the first/last one at the edge.
+// Pressing again at the edge moves to the first minute of the next day (or the last minute of the previous day).
+function step(direction) {
+  const select = $("time"), minutes = [...select.options].map(option => toMinutes(option.value));
+  const interval = Math.max(1, Math.floor(Number($("interval").value)) || 1);
+  const target = toMinutes(select.value) + direction * interval;
+  let next = direction > 0 ? minutes.findIndex(m => m >= target) : minutes.findLastIndex(m => m <= target);
+  if (next < 0) next = direction > 0 ? minutes.length - 1 : 0;
+  if (next !== select.selectedIndex) { select.selectedIndex = next; loadChain(); }
+  else stepDay(direction);
+}
+function stepDay(direction) {
+  const day = $("day"), index = day.selectedIndex + direction;
+  if (index < 0 || index >= day.options.length) return;
+  day.selectedIndex = index;
+  loadTimes(direction > 0 ? times => times[0] : times => times[times.length - 1]).catch(fail);
+}
+
+const num = (v, digits = 2) => v == null ? '<span class="muted">-</span>' : Number(v).toLocaleString("en-IN", { maximumFractionDigits: digits });
+const FORMATS = {
+  int: v => num(v, 0), price: v => num(v, 2), percent: v => num(v, 2), decimal: v => num(v, 4),
+};
+function cell(row, column) {
+  const value = row[column.key], body = (FORMATS[column.format] || num)(value);
+  if (column.side === "strike") return `<td class="strike">${body}</td>`;
+  const side = column.side === "call" ? "ce" : "pe", itm = row[`${column.side}_itm`];
+  if (column.key.endsWith("_change")) {
+    const tone = value > 0 ? "up" : value < 0 ? "down" : "";
+    return `<td class="${itm ? "itm" : ""}"><span class="${tone}">${body}</span></td>`;
+  }
+  if (column.key.endsWith("_oi")) return `<td class="oi ${column.side}" style="--w:${row[side + "_oi_bar"]}%">${body}</td>`;
+  const stale = column.key.endsWith("_ltp") && row[side + "_stale"] ? ' title="no candle this minute; last known price"' : "";
+  return `<td class="${itm ? "itm" : ""}"${stale}>${body}${stale ? "*" : ""}</td>`;
+}
+function draw(chain) {
+  const head = chain.columns.map(c => `<th class="${c.side === "strike" ? "strike" : ""}">${c.label}</th>`).join("");
+  const body = chain.rows.map(row =>
+    `<tr class="${row.is_atm ? "atm" : ""}">${chain.columns.map(c => cell(row, c)).join("")}</tr>`).join("");
+  const s = chain.summary;
+  $("chain").innerHTML = `<p id="summary"><b>${chain.symbol}</b> expiry ${chain.expiry} at ${chain.at.replace("T", " ")}
+    &nbsp;|&nbsp; Spot ${num(chain.spot)} &nbsp; ATM ${chain.atm_strike} &nbsp; Lot size ${chain.lot_size ?? "-"}${chain.lot_size_is_today_value ? ' <span class="muted">(today\'s value, may differ for this expiry)</span>' : ""}
+    &nbsp;|&nbsp; Call OI ${num(s.call_oi, 0)} &nbsp; Put OI ${num(s.put_oi, 0)} &nbsp; PCR ${s.pcr == null ? "-" : s.pcr.toFixed(2)} &nbsp; Max pain ${s.max_pain ?? "-"}
+    &nbsp;|&nbsp; <span class="muted">Volume and OI are quantity (contracts x lot size); * = last known price</span></p>
+    <table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+}
+
+$("symbol").onchange = loadExpiries;
+$("expiry").onchange = loadDays;
+$("day").onchange = () => loadTimes();
+$("time").onchange = $("each").onchange = $("greeks").onchange = loadChain;
+$("prev").onclick = () => step(-1);
+$("next").onclick = () => step(1);
+document.onkeydown = e => {
+  if (e.target.tagName === "SELECT" || e.target.tagName === "INPUT" && e.target.type === "number") return;
+  if (e.key === "ArrowLeft") step(-1);
+  if (e.key === "ArrowRight") step(1);
+};
+loadSymbols().catch(fail);
+</script>
+</body>
+</html>

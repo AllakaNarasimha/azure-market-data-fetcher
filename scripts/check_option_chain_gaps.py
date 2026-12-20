@@ -33,6 +33,7 @@ import pandas as pd  # noqa: E402
 
 from storage.market_data_cache import OptionChainCacheManager  # noqa: E402
 from utils.market_times import MarketTimes  # noqa: E402
+from utils.parquet_options import PARQUET_COMPRESSION  # noqa: E402
 
 
 def discover_underlyings() -> list[str]:
@@ -116,7 +117,7 @@ def save_report(manager: OptionChainCacheManager, report: pd.DataFrame, day: dat
         report = pd.concat([pd.read_parquet(file_path), report], ignore_index=True).drop_duplicates(
             subset=keys, keep="last"
         )
-    pq.write_table(pa.Table.from_pandas(report, preserve_index=False), file_path)
+    pq.write_table(pa.Table.from_pandas(report, preserve_index=False), file_path, compression=PARQUET_COMPRESSION)
     blob_sync.upload(str(file_path), blob_name)
     return blob_name
 

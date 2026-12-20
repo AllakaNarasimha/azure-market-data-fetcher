@@ -1,0 +1,15 @@
+{
+  "_note": "Lot size in force for contracts expiring on or after from_expiry. Filled from NSE circulars (NSE/FAOP/64625, 67372, 70616); the Nifty 2024-04-26 and Banknifty 2024-12-26 and 2025-07-31 start dates are approximate and must be checked against the circulars. Underlyings not listed fall back to today's Fyers F&O master.",
+  "NIFTY": [
+    {"from_expiry": "2000-01-01", "lot_size": 50},
+    {"from_expiry": "2024-04-26", "lot_size": 25},
+    {"from_expiry": "2025-01-02", "lot_size": 75},
+    {"from_expiry": "2026-01-06", "lot_size": 65}
+  ],
+  "BANKNIFTY": [
+    {"from_expiry": "2000-01-01", "lot_size": 15},
+    {"from_expiry": "2024-12-26", "lot_size": 30},
+    {"from_expiry": "2025-07-31", "lot_size": 35},
+    {"from_expiry": "2026-01-27", "lot_size": 30}
+  ]
+}
