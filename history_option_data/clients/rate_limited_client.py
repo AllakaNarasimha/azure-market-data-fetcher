@@ -1,17 +1,19 @@
 import time
 from typing import Callable
 
+from history_option_data.clients.call_rate_limiter import CallRateLimiter
 from history_option_data.models.config import HistoryOptionDataConfig
 from history_option_data.clients.interfaces import FyersOptionDataApi
 
 
 class RateLimitedFyersClient:
-    """Wraps a Fyers client: pauses between calls and waits out the rate-limit code instead of failing."""
+    """Wraps a Fyers client: keeps under the per-second and per-minute call limits and waits out the rate-limit code instead of failing."""
 
     def __init__(self, client: FyersOptionDataApi, config: HistoryOptionDataConfig, sleep: Callable[[float], None] = time.sleep):
         self._client = client
         self._config = config
         self._sleep = sleep
+        self._limiter = CallRateLimiter(config.max_calls_per_second, config.max_calls_per_minute, sleep=sleep)
 
     def expiry_dates(self, data: dict) -> dict:
         return self._call(self._client.expiry_dates, data)
@@ -26,6 +28,7 @@ class RateLimitedFyersClient:
         config = self._config
         for _ in range(max(1, config.rate_limit_retries)):
             self._sleep(config.call_interval_seconds)
+            self._limiter.acquire()
             response = call(data)
             if response.get("code") != config.rate_limit_code:
                 return response

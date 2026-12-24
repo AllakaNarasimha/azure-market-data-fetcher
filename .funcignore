@@ -125,4 +125,7 @@ master-deploy.yml
 dev-template.yml
 prod-template.yml
 
+# ignore powershell scripts
+*.ps1
+
 # End of file

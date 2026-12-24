@@ -1,4 +1,5 @@
 import logging
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import date
 from typing import Protocol, Sequence
 
@@ -133,6 +134,8 @@ class ContractCandlesStep(PerSymbolStep):
         expiries = self._store.expiries_with_contracts(symbol)
         if not expiries:
             raise RuntimeError("no contract lists saved, the contracts step has to run first")
+        expiries = [e for e in expiries if self._config.from_month is None or e[:7] >= self._config.from_month]
+        expiries = [e for e in expiries if self._config.to_month is None or e[:7] <= self._config.to_month]
         return expiries[-self._config.latest_expiries:] if self._config.latest_expiries else expiries
 
     def _pending_expiries(self, symbol: str) -> list[str]:
@@ -159,25 +162,51 @@ class ContractCandlesStep(PerSymbolStep):
         if manifest.is_complete(names):
             return 0
         failed = 0
-        try:
-            for contract in (name for name in names if not manifest.is_done(name)):
-                failed += not self._download_contract(manifest, symbol, expiry, contract, start, end)
-        finally:
-            manifest.save()  # progress survives an interrupted run
+        with ThreadPoolExecutor(max_workers=self._config.parallel_calls) as pool:
+            try:
+                for contract, outcome in self._fetch_in_parallel(pool, symbol, expiry, [n for n in names if not manifest.is_done(n)], start, end):
+                    if outcome is None:
+                        failed += 1
+                    elif outcome == NO_DATA:
+                        manifest.record(contract, NO_DATA)
+                    else:
+                        manifest.record(contract, OK, *outcome)
+            finally:
+                pool.shutdown(wait=True, cancel_futures=True)
+                manifest.save()  # progress survives an interrupted run
         log.info("%s %s: %d of %d contracts recorded", symbol, expiry, len(manifest.contracts), len(names))
         return failed
 
-    def _download_contract(self, manifest, symbol: str, expiry: str, contract: str, start: str, end: str) -> bool:
+    def _fetch_in_parallel(self, pool, symbol: str, expiry: str, contracts: list[str], start: str, end: str):
+        """Yields (contract, outcome) as calls finish, with only a few calls queued ahead so an interrupt stops quickly."""
+        queued: set = set()
+        remaining = iter(contracts)
+        limit = self._config.parallel_calls * 2
+        while True:
+            while len(queued) < limit:
+                contract = next(remaining, None)
+                if contract is None:
+                    break
+                queued.add(pool.submit(self._download_contract, symbol, expiry, contract, start, end))
+            if not queued:
+                return
+            done, queued = wait(queued, return_when=FIRST_COMPLETED)
+            for future in done:
+                yield future.result()
+
+    def _download_contract(self, symbol: str, expiry: str, contract: str, start: str, end: str):
+        """Fetches and saves one contract. Returns (contract, stats of the saved file | NO_DATA | None when it failed).
+
+        It touches no shared state except its own file, so several can run at once; the caller records the outcome.
+        """
         request = {"symbol": contract, "resolution": "1", "date_format": "1", "range_from": start, "range_to": end, "include_oi": 1}
         if contract.endswith(OPTION_SUFFIXES):
             request["include_greeks"] = 1  # Fyers rejects the flag for futures
         response = self._api.fno_historical_data(request)
         status = response.get("s")
         if status == "ok" and response.get("candles"):
-            manifest.record(contract, OK, *self._store.save_candles(symbol, expiry, contract, response))
-        elif status in ("no_data", "ok"):  # an ok reply without candles holds no data either
-            manifest.record(contract, NO_DATA)
-        else:
-            log.error("%s: %s", contract, response)
-            return False
-        return True
+            return contract, self._store.save_candles(symbol, expiry, contract, response)
+        if status in ("no_data", "ok"):  # an ok reply without candles holds no data either
+            return contract, NO_DATA
+        log.error("%s: %s", contract, response)
+        return contract, None

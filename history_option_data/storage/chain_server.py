@@ -8,12 +8,16 @@ purpose, because the reader shares one DuckDB connection and one in-memory day c
 """
 import argparse
 import json
+import sys
 import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import parse_qs, unquote, urlparse
+
+if __name__ == "__main__":  # run as a plain file (for example from the editor), the repo root is not on the path yet
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from history_option_data.storage.duckdb_reader import OptionDataReader
 from history_option_data.storage.lot_size import fyers_lot_size, lot_size_is_today_value

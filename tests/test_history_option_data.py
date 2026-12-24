@@ -6,9 +6,10 @@ import pyarrow.parquet as pq
 import pytest
 
 from history_option_data import HistoryOptionDataConfig, HistoryOptionDataFetcher, OptionDataStore
+from history_option_data.clients.call_rate_limiter import CallRateLimiter
 from history_option_data.models import manifest
 from history_option_data.steps.download_steps import ContractCandlesStep
-from history_option_data.storage import layout
+from history_option_data.storage import catalog, layout
 from history_option_data.steps.date_ranges import contract_history_range, expiry_window, missing_expiry_ranges
 
 TODAY = date(2026, 12, 14)
@@ -46,7 +47,37 @@ def make_fetcher(api):
 
 
 def make_config(tmp_path, **overrides):
+    # The call caps are off here: the tests use a no-op sleep, which would make a real-clock limiter spin.
+    overrides = {"max_calls_per_second": None, "max_calls_per_minute": None, **overrides}
     return HistoryOptionDataConfig(symbols=(SYMBOL,), years=0.5, output_dir=str(tmp_path), fetch_underlying=False, **overrides)
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def test_limiter_makes_the_next_call_wait_for_the_next_second_and_the_next_minute():
+    clock = FakeClock()
+    limiter = CallRateLimiter(max_per_second=3, max_per_minute=5, clock=lambda: clock.now, sleep=clock.sleep)
+    stamps = []
+    for _ in range(7):
+        limiter.acquire()
+        stamps.append(round(clock.now, 6))
+
+    assert stamps == [0, 0, 0, 1, 1, 60, 60]
+
+
+def test_limiter_with_no_caps_never_waits():
+    clock = FakeClock()
+    limiter = CallRateLimiter(None, None, clock=lambda: clock.now, sleep=clock.sleep)
+    for _ in range(1000):
+        limiter.acquire()
+
+    assert clock.now == 0
 
 
 def test_config_round_trips_through_a_plain_dict_and_ignores_unknown_keys():
@@ -90,6 +121,21 @@ def test_greeks_are_requested_and_stored_and_contracts_saved_without_them_are_do
     requests.clear()
     make_fetcher(api).get_option_chain_data(make_config(tmp_path))
     assert [r["symbol"] for r in requests] == ["NSE:ACE"]  # the 'no_data' contracts are not asked again
+
+
+def test_greeks_coverage_counts_contracts_with_and_without_greeks_and_skips_futures(tmp_path):
+    store = OptionDataStore(tmp_path)
+    store.save_contracts(SYMBOL, "2026-12-08", {"futures": ["NSE:NFUT"], "options": ["NSE:ACE", "NSE:BPE", "NSE:CPE", "NSE:DPE"]})
+    greeks = {**CANDLES, "columns": CANDLES["columns"] + ["implied_volatility", "delta", "gamma", "theta", "vega"],
+              "candles": [row + [14.4, 0.5, 0.0003, -4.2, 1.4] for row in CANDLES["candles"]]}
+    store.save_candles(SYMBOL, "2026-12-08", "NSE:ACE", greeks)
+    store.save_candles(SYMBOL, "2026-12-08", "NSE:BPE", CANDLES)
+    (store.history_folder(SYMBOL, "2026-12-08") / layout.MANIFEST_NAME).write_text(
+        json.dumps({"contracts": {"NSE:CPE": {"status": "no_data"}}}))
+
+    [row] = catalog.greeks_coverage(store, SYMBOL)
+
+    assert (row["options"], row["with_greeks"], row["without_greeks"], row["no_data"], row["not_downloaded"]) == (4, 1, 1, 1, 1)
 
 
 def test_windows_and_ranges():
@@ -165,6 +211,36 @@ def test_batches_download_oldest_expiries_first_until_everything_is_done(tmp_pat
     assert len(expiries) == 4
     assert api.calls.count(("candles", "NSE:A")) == 4
     assert all(store.expiry_manifest(SYMBOL, e, *contract_history_range(e, 100)).is_complete(["NSE:A"]) for e in expiries[:3])
+
+
+def test_only_expiries_inside_the_month_period_are_downloaded(tmp_path):
+    api = FakeFyers()
+    store = OptionDataStore(tmp_path)
+    for expiry in ("2026-09-29", "2026-10-06", "2026-10-13", "2026-11-03"):
+        store.save_contracts(SYMBOL, expiry, {"options": ["NSE:A"], "futures": []})
+
+    result = make_fetcher(api).get_option_chain_data(make_config(tmp_path, from_month="2026-10", to_month="2026-10"))
+
+    assert result.ok
+    assert api.calls.count(("candles", "NSE:A")) == 2
+    done = [e for e in store.expiries_with_contracts(SYMBOL) if store.recorded_contracts(SYMBOL, e)]
+    assert done == ["2026-10-06", "2026-10-13"]
+
+
+def test_parallel_calls_record_every_contract_and_count_failures(tmp_path):
+    api = FakeFyers()
+    api.failing = {"NSE:B"}
+    store = OptionDataStore(tmp_path)
+    for expiry in ("2026-10-06", "2026-10-13"):
+        store.save_contracts(SYMBOL, expiry, {"options": [f"NSE:A", "NSE:B", "NSE:C", "NSE:D"], "futures": []})
+
+    result = make_fetcher(api).get_option_chain_data(make_config(tmp_path, parallel_calls=4))
+
+    assert not result.ok
+    start, end = contract_history_range("2026-10-06", 100)
+    manifest_ = store.expiry_manifest(SYMBOL, "2026-10-06", start, end)
+    assert set(manifest_.contracts) == {"NSE:A", "NSE:C", "NSE:D"}
+    assert manifest_.contracts["NSE:A"]["status"] == "ok" and manifest_.contracts["NSE:C"]["status"] == "no_data"
 
 
 def test_a_missing_candle_file_is_downloaded_again_and_a_stale_contract_list_is_refreshed(tmp_path):

@@ -13,6 +13,8 @@ verify here is what gets deployed.
     python local_runner/run_local.py option-chain-data                  # candles, expiry dates, contract lists, contract candles
     python local_runner/run_local.py option-chain-data --config my.json # same, settings from a HistoryOptionDataConfig JSON
     python local_runner/run_local.py status           # what is already downloaded (no broker calls)
+    python local_runner/run_local.py greeks-report --from-month 2024-01 --to-month 2024-03  # what a download of that period would do (no broker calls)
+    python local_runner/run_local.py option-chain-data --from-month 2024-01 --to-month 2024-03  # download only that period
 
 Defaults to TEST_MODE=true; response data goes under results/ (see README).
 Pass --prod to run without TEST_MODE. Any variable already set in the shell wins over
@@ -25,6 +27,8 @@ import os
 import re
 import sys
 from pathlib import Path
+
+import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 os.chdir(ROOT)  # cache paths and local.settings.json are relative to the repo root
@@ -62,6 +66,7 @@ HISTORY_CACHE_DIR = RESULTS_ROOT / "local_runner" / "history"
 OPTION_DATA_DIR = RESULTS_ROOT / "contracts" / "expiry-data"
 LOT_SIZE_DIR = RESULTS_ROOT / "lot-sizes"
 CATALOG_FILE = RESULTS_ROOT / "catalog.json"
+GREEKS_REPORT_FILE = RESULTS_ROOT / "greeks_report.csv"
 TEST_MODE_CACHE_DIR = RESULTS_ROOT / "tests" / "market_data_cache"
 NORMAL_CACHE_DIR = RESULTS_ROOT / "other" / "market_data_cache"
 
@@ -107,11 +112,14 @@ def download_option_chain_data(config: HistoryOptionDataConfig) -> bool:
     )
     calls_before = request_logger.count_requests(REQUEST_LOG)
     lot_sizes = LotSizeStore(LOT_SIZE_DIR)
+    logging.info("Plan for this run (from the files saved so far):")
+    show_greeks_report(config.symbols, config.from_month, config.to_month)
     for symbol in config.symbols:
         if not lot_sizes.ensure(_to_fyers_symbol(symbol)):
             logging.warning("Lot size of %s could not be saved; the viewer shows it without lot size", symbol)
     result = fetcher.get_option_chain_data(config)
     _log_request_count(calls_before)
+    show_greeks_report(config.symbols, config.from_month, config.to_month)  # the status after this run
     return result.ok
 
 
@@ -124,7 +132,8 @@ def build_option_data_config(args) -> HistoryOptionDataConfig:
         return HistoryOptionDataConfig.from_dict(values)
     return HistoryOptionDataConfig(
         symbols=tuple(_watchlist(args.symbols)), years=args.years, output_dir=str(OPTION_DATA_DIR),
-        latest_expiries=args.latest_expiries, expiry_batch_size=args.batch_size, fetch_underlying=not args.skip_underlying,
+        latest_expiries=args.latest_expiries, from_month=args.from_month, to_month=args.to_month,
+        expiry_batch_size=args.batch_size, parallel_calls=args.parallel_calls, fetch_underlying=not args.skip_underlying,
     )
 
 
@@ -152,6 +161,38 @@ def show_catalog(symbols: list[str] | None = None) -> None:
     logging.info("Catalog written to %s", CATALOG_FILE)
 
 
+def show_greeks_report(symbols: list[str] | None = None, from_month: str | None = None, to_month: str | None = None) -> None:
+    """Print, per expiry month, what a download would do and write the per-expiry detail to results/greeks_report.csv.
+
+    Always built from the saved files, so it cannot go stale. A month is downloaded when it has contracts without greeks or not
+    downloaded yet and lies inside [from_month, to_month]; otherwise it is skipped.
+    """
+    store = OptionDataStore(OPTION_DATA_DIR)
+    rows = []
+    for symbol in (_to_fyers_symbol(s) for s in _watchlist(symbols)):
+        rows.extend(catalog.greeks_coverage(store, symbol))
+    report = pd.DataFrame(rows)
+    if report.empty:
+        logging.warning("No contract lists saved under %s", OPTION_DATA_DIR)
+        return
+    in_period = (report["month"] >= (from_month or "")) & (report["month"] <= (to_month or "9999-99"))
+    todo = (report["without_greeks"] + report["not_downloaded"]) > 0
+    report["action"] = "skip: outside period"
+    report.loc[in_period & todo, "action"] = "download"
+    report.loc[in_period & ~todo, "action"] = "skip: complete"
+    report.to_csv(GREEKS_REPORT_FILE, index=False)
+    counts = ["options", "with_greeks", "without_greeks", "no_data", "not_downloaded"]
+    months = report.groupby(["symbol", "month", "action"], as_index=False)[counts].sum()
+    for symbol, frame in months.groupby("symbol"):
+        logging.info("=== %s: greeks by expiry month (contracts) ===", symbol)
+        for row in frame.itertuples():
+            logging.info(
+                "  %s  with %5d  without %5d  not downloaded %5d  no data %5d  -> %s",
+                row.month, row.with_greeks, row.without_greeks, row.not_downloaded, row.no_data, row.action,
+            )
+    logging.info("Greeks report written to %s", GREEKS_REPORT_FILE)
+
+
 def _init_local_env() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     load_local_settings()
@@ -171,12 +212,15 @@ def run_stock_history_only() -> bool:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("job", choices=["daily", "chain", "all", "backup", "history", "option-chain-data", "status"])
+    parser.add_argument("job", choices=["daily", "chain", "all", "backup", "history", "option-chain-data", "status", "greeks-report"])
     parser.add_argument("--prod", action="store_true", help="run without TEST_MODE")
     parser.add_argument("--symbols", nargs="+", help="history/option-chain-data/status: symbols; defaults to the watchlist")
     parser.add_argument("--years", type=float, default=HISTORY_YEARS, help="history/option-chain-data: how far back to go")
     parser.add_argument("--batch-size", type=int, default=None, help="option-chain-data: expiries per batch for contract candles; batches repeat until all are done")
     parser.add_argument("--latest-expiries", type=int, default=None, help="option-chain-data: contract candles for the latest N expiries only")
+    parser.add_argument("--from-month", default=None, help="option-chain-data/greeks-report: only expiries from this month (YYYY-MM)")
+    parser.add_argument("--to-month", default=None, help="option-chain-data/greeks-report: only expiries up to this month (YYYY-MM)")
+    parser.add_argument("--parallel-calls", type=int, default=1, help="option-chain-data: contract candle calls made at once (the per-second and per-minute caps still apply)")
     parser.add_argument("--skip-underlying", action="store_true", help="option-chain-data: skip the underlying candles step")
     parser.add_argument("--config", default=None, help="option-chain-data: JSON file with a HistoryOptionDataConfig (replaces the options above)")
     parser.add_argument("--cache-dir", default=None, help="history: output folder, defaults to results/local_runner/history")
@@ -189,6 +233,9 @@ def main() -> int:
         return 0 if download_history(args.symbols, args.years, args.cache_dir) else 1
     if args.job == "status":
         show_catalog(args.symbols)
+        return 0
+    if args.job == "greeks-report":
+        show_greeks_report(args.symbols, args.from_month, args.to_month)
         return 0
     if args.job == "option-chain-data":
         return 0 if download_option_chain_data(build_option_data_config(args)) else 1

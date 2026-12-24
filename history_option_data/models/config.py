@@ -13,12 +13,17 @@ class HistoryOptionDataConfig:
     years: float = 3.0
     output_dir: str = "results/contracts/expiry-data"
     latest_expiries: int | None = None  # keep only the latest N expiries per symbol when downloading contract candles
+    from_month: str | None = None  # contract candles only for expiries in this month (YYYY-MM) or later
+    to_month: str | None = None  # ... and in this month or earlier
     fetch_underlying: bool = True
     expiry_batch_size: int | None = None  # expiries per batch of contract candles (oldest first); batches repeat until done
     retry_no_data: bool = False  # ask again for contracts recorded as no_data (normally final for expired contracts)
     expiry_dates_window_days: int = 365  # widest expiry-dates range per call; longer ranges become separate windows
     contract_history_days: int = 100  # candles per contract: this many days up to its expiry, in one call
-    call_interval_seconds: float = 0.25  # pause between broker calls to stay under the rate limit
+    call_interval_seconds: float = 0.25  # pause before each broker call (per worker); the caps below are the hard limit
+    parallel_calls: int = 1  # contract candle calls made at the same time; 1 = one after another. The caps below still apply across all of them
+    max_calls_per_second: int | None = 5  # hard cap on broker calls in any one second; None = no cap
+    max_calls_per_minute: int | None = 200  # hard cap in any one minute; None = no cap. Fyers documents 10/500 for Prime but answered with rate-limit errors at about 250 per minute
     rate_limit_code: int = -360
     rate_limit_retries: int = 5
     rate_limit_wait_seconds: float = 30
@@ -27,6 +32,8 @@ class HistoryOptionDataConfig:
         # A batch size below 1 would make the batch loop spin without downloading anything.
         if self.expiry_batch_size is not None and self.expiry_batch_size < 1:
             raise ValueError(f"expiry_batch_size must be at least 1, got {self.expiry_batch_size}")
+        if self.parallel_calls < 1:
+            raise ValueError(f"parallel_calls must be at least 1, got {self.parallel_calls}")
 
     @classmethod
     def from_dict(cls, values: dict) -> "HistoryOptionDataConfig":
