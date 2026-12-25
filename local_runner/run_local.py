@@ -16,7 +16,7 @@ verify here is what gets deployed.
     python local_runner/run_local.py greeks-report --from-month 2024-01 --to-month 2024-03  # what a download of that period would do (no broker calls)
     python local_runner/run_local.py option-chain-data --from-month 2024-01 --to-month 2024-03  # download only that period
 
-Defaults to TEST_MODE=true; response data goes under results/ (see README).
+Defaults to TEST_MODE=true; local output goes under the user's OneDrive `oidata/results/` folder.
 Pass --prod to run without TEST_MODE. Any variable already set in the shell wins over
 local.settings.json.
 """
@@ -48,13 +48,15 @@ from history_option_data.storage import catalog  # noqa: E402
 from history_option_data.storage.lot_size import LotSizeStore  # noqa: E402
 from local_runner import request_logger  # noqa: E402
 from local_runner.candle_history import LocalCandleHistory  # noqa: E402
+from utils.cache_utils import RESULTS_DIR_ENV  # noqa: E402
 from utils.env_config import EnvConfig  # noqa: E402
 
 HISTORY_YEARS = 3.0
-# Everything this runner produces lives under results/; local_runner/ itself is code only.
-RESULTS_ROOT = ROOT / "results"
+# Keep local downloads and reports in the user's OneDrive-synced folder.
+DEFAULT_RESULTS_ROOT = Path.home() / "OneDrive - AVEVA Solutions Limited" / "oidata" / "results"
+RESULTS_ROOT = Path(os.environ.get(RESULTS_DIR_ENV) or DEFAULT_RESULTS_ROOT)
 REQUEST_LOG = RESULTS_ROOT / "logs" / "http_requests.log"
-# results/ layout, so the folders can be managed separately:
+# Output layout, so the folders can be managed separately:
 #   local_runner/  underlying candle download (this runner only)
 #   contracts/     option-chain data of expired contracts (see history_option_data/storage/layout.py)
 #   lot-sizes/     lot size per underlying and expiry, one parquet file per symbol (fetched once)
@@ -69,6 +71,21 @@ CATALOG_FILE = RESULTS_ROOT / "catalog.json"
 GREEKS_REPORT_FILE = RESULTS_ROOT / "greeks_report.csv"
 TEST_MODE_CACHE_DIR = RESULTS_ROOT / "tests" / "market_data_cache"
 NORMAL_CACHE_DIR = RESULTS_ROOT / "other" / "market_data_cache"
+
+
+def _configure_results_paths() -> None:
+    global RESULTS_ROOT, REQUEST_LOG, HISTORY_CACHE_DIR, OPTION_DATA_DIR, LOT_SIZE_DIR
+    global CATALOG_FILE, GREEKS_REPORT_FILE, TEST_MODE_CACHE_DIR, NORMAL_CACHE_DIR
+
+    RESULTS_ROOT = Path(os.environ.get(RESULTS_DIR_ENV) or DEFAULT_RESULTS_ROOT)
+    REQUEST_LOG = RESULTS_ROOT / "logs" / "http_requests.log"
+    HISTORY_CACHE_DIR = RESULTS_ROOT / "local_runner" / "history"
+    OPTION_DATA_DIR = RESULTS_ROOT / "contracts" / "expiry-data"
+    LOT_SIZE_DIR = RESULTS_ROOT / "lot-sizes"
+    CATALOG_FILE = RESULTS_ROOT / "catalog.json"
+    GREEKS_REPORT_FILE = RESULTS_ROOT / "greeks_report.csv"
+    TEST_MODE_CACHE_DIR = RESULTS_ROOT / "tests" / "market_data_cache"
+    NORMAL_CACHE_DIR = RESULTS_ROOT / "other" / "market_data_cache"
 
 
 def load_local_settings() -> None:
@@ -196,7 +213,9 @@ def show_greeks_report(symbols: list[str] | None = None, from_month: str | None 
 def _init_local_env() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     load_local_settings()
+    _configure_results_paths()
     os.environ.pop("WEBSITE_SITE_NAME", None)  # guarantees the local code path (no blob upload)
+    RESULTS_ROOT.mkdir(parents=True, exist_ok=True)
     os.environ["LOCAL_RESULTS_DIR"] = str(RESULTS_ROOT)
     request_logger.install(REQUEST_LOG)  # local runs only; the deployed app never imports this
 
