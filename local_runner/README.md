@@ -1,4 +1,7 @@
-# local_runner
+---
+title: "Local Runner"
+description: "Run the Function App's timer jobs and data fetchers locally, with their local output and storage boundaries."
+---
 
 Runs the function app's timer jobs on your machine against the real Fyers API, so you
 can implement and verify locally, then deploy the unchanged `function_app.py`.
@@ -34,18 +37,19 @@ The Fyers client, the underlying-candle source and the symbol resolver are injec
 ## What is already downloaded (and how skipping works)
 
 ```powershell
-.\.venv\Scripts\python.exe local_runner\run_local.py status [--symbols ...]   # no broker calls; also writes results/catalog.json
+.\.venv\Scripts\python.exe local_runner\run_local.py status [--symbols ...]   # no broker calls; also writes the results catalog
 ```
 
-Layout under `results/contracts/expiry-data/` (`symbol=<SYMBOL>/year=YYYY/month=M/expiry=YYYY-MM-DD/` partitions):
+By default, layout is under `Path.home()/OneDrive - AVEVA Solutions Limited/oidata/results/contracts/expiry-data/`
+(`symbol=<SYMBOL>/year=YYYY/month=M/expiry=YYYY-MM-DD/` partitions):
 
-| Question | Answered from | Cost |
-| --- | --- | --- |
-| Which months / expiries exist? | folder names | no file reads |
-| Is an expiry's contract list fetched? | `all contracts/<partition>/contracts.json` exists | no file reads |
-| Which contracts of an expiry are done? | `history/<partition>/_manifest.json` (ok / no_data, rows, first/last time) | one small JSON |
-| How many days / rows of candles? | the candle parquet files (`_datetime` column only) | reads one column |
-| Which expiry dates are saved, from when to when? | `expiry-dates/<symbol>.json` (`from`, `to`) | one small JSON |
+| Question                            | Data source                                 | Read cost           |
+|-------------------------------------|---------------------------------------------|---------------------|
+| Months and expiries?                | Folder names                                | None                |
+| Is an expiry's contract list saved? | `all contracts/<partition>/contracts.json`  | No file read        |
+| Which contracts are done?           | `history/<partition>/_manifest.json`        | One small JSON file |
+| How many candle days and rows?      | Parquet `_datetime` column                  | One column          |
+| What expiry dates are saved?        | `expiry-dates/<symbol>.json`                | One small JSON file |
 
 Contract candles are saved as `history/<partition>/<contract>.parquet` (IST `datetime`, float32 prices, int32 volume
 and open interest, plus float32 `implied_volatility`, `delta`, `gamma`, `theta` and `vega` as Fyers computes them at each
@@ -86,12 +90,12 @@ flowchart TD
 
 What decides each skip:
 
-| Stage | Cheap check | Call made only when |
-| --- | --- | --- |
-| Underlying candles | candle cache folders (`year=/month=`) and registry | a trading day is not cached |
-| Expiry dates | `from` / `to` in `expiry-dates/<symbol>.json` | the window starts before `from` or ends after `to` (only that part) |
-| Contract lists | `contracts.json` exists and was fetched after the expiry | the file is missing or was fetched too early |
-| Contract candles | `_manifest.json` of the expiry | a listed contract is not in it, or the history range changed |
+| Stage              | Cheap check                                              | Call made only when                                                 |
+|--------------------|----------------------------------------------------------|---------------------------------------------------------------------|
+| Underlying candles | candle cache folders (`year=/month=`) and registry       | a trading day is not cached                                         |
+| Expiry dates       | `from` / `to` in `expiry-dates/<symbol>.json`            | the window starts before `from` or ends after `to` (only that part) |
+| Contract lists     | `contracts.json` exists and was fetched after the expiry | the file is missing or was fetched too early                        |
+| Contract candles   | `_manifest.json` of the expiry                           | a listed contract is not in it, or the history range changed        |
 
 Re-download rules: an `ok` contract whose parquet file is gone is downloaded again; a contract list fetched on or before
 its expiry day is fetched again (lists without a `fetched_on` stamp are treated as final); `no_data` is final unless
@@ -107,8 +111,10 @@ candle window ends today after the 15:30 close, otherwise yesterday, and skips t
 
 - Fetches in windows of at most 100 days (the Fyers per-call cap, enforced in
   `FyersDataManager.get_historical_data`) via the existing `DailyScheduler` history path.
-- Resumable: windows already in the cache are skipped. Output defaults to `results/local_runner/history`
-  (`--cache-dir` to change), laid out as `symbol=<SYMBOL>/interval=1/year=YYYY/month=M/part-0.parquet`.
+- Resumable: windows already in the cache are skipped. Output defaults to
+  `LOCAL_RESULTS_DIR/local_runner/history` (`--cache-dir` to change), laid out as
+  `symbol=<SYMBOL>/interval=1/year=YYYY/month=M/part-0.parquet`. The runner's default
+  `LOCAL_RESULTS_DIR` is the user's OneDrive `oidata/results` folder.
   No blob upload.
 - Every outgoing HTTP request (Fyers, Dhan, master-file downloads) is appended to
   `results/logs/http_requests.log` as `time | METHOD | host/path | status | ms | symbol/range | result[s=... code=... message=...]`;
@@ -118,25 +124,56 @@ candle window ends today after the 15:30 close, otherwise yesterday, and skips t
 
 ## Where the response data goes
 
-| Run | Folder |
-| --- | --- |
-| `history` (bulk candles) | `results/local_runner/history/` |
-| `daily`, `chain`, `all`, `backup` (default TEST_MODE) | `results/tests/market_data_cache/` |
-| same jobs with `--prod` | `results/other/market_data_cache/` |
-| `option-chain-data` | `results/contracts/expiry-data/` |
-| HTTP request log | `results/logs/http_requests.log` |
-| Other local log files (broker authentication, Fyers SDK) | `results/logs/` |
+| Run                                           | Default output under `OneDrive - AVEVA Solutions Limited/oidata/` |
+|-----------------------------------------------|-------------------------------------------------------------------|
+| `history` (bulk candles)                      | `results/local_runner/history/`                                   |
+| `daily`, `chain`, `all`, `backup` (TEST_MODE) | `results/tests/market_data_cache/`                                |
+| Same jobs with `--prod`                       | `results/other/market_data_cache/`                                |
+| `option-chain-data`                           | `results/contracts/expiry-data/`                                  |
+| HTTP request log                              | `results/logs/http_requests.log`                                  |
+| Other local logs                              | `results/logs/`                                                   |
 
-Code stays in `local_runner/*.py`; everything a local run writes goes under `results/`. The runner sets
-`LOCAL_RESULTS_DIR` so the app writes there; without that variable (Azure, tests) the app's own folders are used.
+Code stays in `local_runner/*.py`; everything a local run writes goes under
+`Path.home()/OneDrive - AVEVA Solutions Limited/oidata/results/` by default. The runner sets
+`LOCAL_RESULTS_DIR` from `local.settings.json` (`Values`) or the shell environment, with shell values taking
+precedence. If it is unset, the runner uses the OneDrive folder above. Without the variable (Azure, tests),
+the app's own folders are used.
 
-All are git-ignored and excluded from the Azure deploy. Each run logs the folder it wrote to.
+All are git-ignored and excluded from the Azure deploy. The runner logs the output path for the selected job.
 
 - `run_local.py` imports `function_app` and calls the same functions the Azure timers call.
-- Runs with `TEST_MODE=true` by default (use `--prod` to turn it off). Output goes to
-  `test_mode_data/market_data_cache/...`. Blob upload is off because `WEBSITE_SITE_NAME` is cleared.
+- Runs with `TEST_MODE=true` by default (use `--prod` to turn it off). Local response data uses the
+  `results/tests/market_data_cache/` or `results/other/market_data_cache/` folder under the configured
+  results root, as listed above. Blob upload is off because `WEBSITE_SITE_NAME` is cleared.
 - Settings come from `local.settings.json` (`//` comment lines are fine); variables already set in
   the shell win.
 - `chain` only collects during market hours on a trading day (the `LiveScheduler` check applies
   in test mode too); outside them it logs "Collection window closed" and exits.
 - If a proxy causes SSL certificate errors: `pip install truststore` in the venv.
+
+## Interface
+
+- [run_local.py:main] provides the `daily`, `chain`, `all`, `backup`, `history`, `option-chain-data`, `status`, and `greeks-report` jobs, plus the options documented above.
+- [run_local.py:run_stock_history_only] initializes the local environment and runs the bulk history download without the option-chain or backup jobs.
+- [run_once.py:main] runs one `LiveScheduler` pass and one `DailyScheduler` pass; [run_auth.py:__main__] invokes broker authentication.
+- [candle_history.py:LocalCandleHistory.sync] fetches missing underlying-candle ranges through the existing `DailyScheduler` history path and returns failed symbols.
+- [request_logger.py:install] logs outgoing `requests` calls and [request_logger.py:count_requests] counts the recorded requests.
+
+## Invariants
+
+- [run_local.py:_init_local_env] clears `WEBSITE_SITE_NAME`, sets `LOCAL_RESULTS_DIR`, and installs the HTTP logger before a job runs; this keeps the local runner on its local output path and prevents its `BlobSync` operations from uploading.
+- [run_local.py:main] enables `TEST_MODE` by default; [run_local.py:--prod] disables it for the selected run.
+- [request_logger.py:LOGGED_FIELDS] and [request_logger.py:RESULT_KEYS] limit the logged request details; request headers and bodies are not written.
+- [candle_history.py:LocalCandleHistory.sync] uses the `FyersDataManager.MAX_HISTORY_DAYS` window cap and skips ranges already present in the local candle cache through the scheduler history path.
+
+## Side Effects
+
+- [run_local.py:load_local_settings] reads `local.settings.json` into environment variables without replacing values already set in the shell.
+- [run_auth.py:p] and [run_once.py:load_local_settings] read `local.settings.json` before running their respective entry points.
+- [run_local.py:download_history], [run_local.py:show_catalog], and [run_local.py:show_greeks_report] write local cache/report files under `results/`; [run_local.py:_init_local_env] routes the function app's local-run outputs there.
+- [request_logger.py:install] patches `requests.Session.request` for this process and appends request summaries to `results/logs/http_requests.log`.
+- [run_local.py:download_option_chain_data] uses the configured Fyers client and may make broker API calls; the option-data and lot-size stores write their configured local output.
+
+## Verification
+
+- Run: `pytest` from the repository root (not run during documentation bootstrapping).

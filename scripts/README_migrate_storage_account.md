@@ -1,8 +1,12 @@
-# migrate_storage_account.sh
+---
+title: "Storage Account Migration Runbook"
+description: "Steps for migrating a Function App to a new Azure Storage account."
+ms.topic: how-to
+---
 
 Moves a Function App to a new Azure Storage account (new name and/or region). Azure cannot rename or move a storage account in place, so the script creates a new one, copies the data, repoints the app, and validates each step.
 
-Run it in Azure Cloud Shell (bash). Every phase is idempotent and prints `[ OK ]` / `[FAIL]` lines.
+Run it in Azure Cloud Shell (bash). It prints `[ OK ]` / `[FAIL]` lines for each phase. Deleting the old account is a separate, destructive phase.
 
 ## Prerequisites
 
@@ -12,20 +16,21 @@ Run it in Azure Cloud Shell (bash). Every phase is idempotent and prints `[ OK ]
 
 ## Flags
 
-| Flag | Required | Default | Meaning |
-|---|---|---|---|
-| `-g` | yes | | Resource group |
-| `-a` | yes | | Function App name |
-| `-o` | yes | | Old storage account |
-| `-n` | yes | | New storage account (3-24 lowercase letters/digits, globally unique) |
-| `-l` | no | `centralindia` | Region of the new account (use the Function App's region) |
-| `-s` | no | `dev` | Deployment slot to update as well (`-s ""` for none) |
-| `-c` | no | `broker-tokens candle-cache scheduler-state` | App data containers to copy (space separated) |
-| `--cutover` / `--verify` / `--delete-old` | no | copy phase | Select the phase |
+| Flag                                      | Required | Default                                       | Meaning                                                              |
+|-------------------------------------------|----------|-----------------------------------------------|----------------------------------------------------------------------|
+| `-g`                                      | yes      |                                               | Resource group                                                       |
+| `-a`                                      | yes      |                                               | Function App name                                                    |
+| `-o`                                      | yes      |                                               | Old storage account                                                  |
+| `-n`                                      | yes      |                                               | New storage account (3-24 lowercase letters/digits, globally unique) |
+| `-l`                                      | no       | `centralindia`                                | Region of the new account (use the Function App's region)            |
+| `-s`                                      | no       | `dev`                                         | Deployment slot to update as well (`-s ""` for none)                 |
+| `-c`                                      | no       | `broker-tokens candle-cache scheduler-state`  | App data containers to copy (space separated)                        |
+| `--cutover` / `--verify` / `--delete-old` | no       | copy phase                                    | Select the phase                                                     |
 
 ## Steps
 
 Set the flags once:
+
 ```bash
 F="-g rg-marketdata-dev-eastus -a market-data-func -o marketdata0916 -n nsdailydata -l centralindia"
 ```
@@ -38,7 +43,7 @@ F="-g rg-marketdata-dev-eastus -a market-data-func -o marketdata0916 -n nsdailyd
 4. **Verify**: `./migrate_storage_account.sh $F --verify`
    Checks settings, run-from-package host, app state, function count, and old-account egress.
 5. **Wait 2-3 normal trading days**, confirm the real jobs (for example the Telegram zip) worked.
-6. **Delete old account**: `./migrate_storage_account.sh $F --delete-old` (asks you to type the account name).
+6. **Delete old account**: only after verification and the wait period, run `./migrate_storage_account.sh $F --delete-old`. The script asks you to type the account name but does not enforce the verification or wait-period prerequisites.
 
 ## After the migration
 
@@ -51,5 +56,4 @@ F="-g rg-marketdata-dev-eastus -a market-data-func -o marketdata0916 -n nsdailyd
 - The copy uses a 2-hour read-only SAS and server-side copy, so no data passes through Cloud Shell.
 - Slots are not listed by `az resource list`; the script handles the slot through `-s`.
 - The connection string contains the account key. Don't paste it in chats or commit it.
-- If the deploy fails at "Install Python Dependencies" with a feed 404 on `.whl.metadata`, see the pypi.org fallback in `Pipeline-Templates/build/python.yml`.
-- Agent that guides these steps: `.github/agents/storage-migration.agent.md`.
+- To install directly from PyPI instead of the configured Azure Artifacts feed, set the pipeline's `pythonPackageFeed` parameter to an empty string; see the [Python build template](../pipeline-templates-updates/build/python.yml).
