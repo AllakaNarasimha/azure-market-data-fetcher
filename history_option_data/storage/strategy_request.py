@@ -1,7 +1,43 @@
-"""Validation of the option legs sent by the strategy form."""
+"""Validation of the strategy form: the trading window and the option legs."""
+from dataclasses import dataclass
+from datetime import date, datetime
 from typing import Any
 
 from history_option_data.storage.strike_selector import Leg, StrikeSelector
+
+TIME_FORMAT = "%Y-%m-%d %H:%M"
+
+
+@dataclass(frozen=True)
+class StrategyWindow:
+    """The expiry and the entry and end moments of one trading day."""
+
+    expiry: str
+    expiry_day: date
+    entry: datetime
+    end: datetime
+
+    @classmethod
+    def parse(cls, expiry: Any, day: Any, entry_time: Any, end_time: Any) -> "StrategyWindow":
+        try:
+            expiry_day = date.fromisoformat(expiry)
+            entry = datetime.strptime(f"{day} {entry_time}", TIME_FORMAT)
+            end = datetime.strptime(f"{day} {end_time}", TIME_FORMAT)
+        except (TypeError, ValueError):
+            raise ValueError("Enter valid dates and times") from None
+        if (expiry_day.isoformat() != expiry or entry.strftime(TIME_FORMAT) != f"{day} {entry_time}"
+                or end.strftime(TIME_FORMAT) != f"{day} {end_time}"):
+            raise ValueError("Dates must use YYYY-MM-DD and times must use HH:MM")
+        return cls(expiry, expiry_day, entry, end)
+
+    def check_order(self) -> None:
+        if self.entry.date() > self.expiry_day or self.end < self.entry:
+            raise ValueError("The trading day must not be after expiry and end time must follow entry")
+
+
+def check_entry_price(entry_price: Any) -> None:
+    if entry_price not in ("open", "close"):
+        raise ValueError("Entry price must be open or close")
 
 
 def parse_legs(legs: Any) -> tuple[list[Leg], list[Any]]:

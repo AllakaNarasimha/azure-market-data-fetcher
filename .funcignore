@@ -27,7 +27,8 @@ scripts/
 local_runner/
 # Local option-chain viewer and its DuckDB reader - not needed on Azure (duckdb is not in requirements.txt).
 history_option_data/storage/chain_server.py
-history_option_data/storage/strategy_legs.py
+history_option_data/storage/chain_jobs.py
+history_option_data/storage/strategy_request.py
 history_option_data/storage/chain_viewer.html
 history_option_data/storage/chain_viewer/
 history_option_data/storage/duckdb_reader.py

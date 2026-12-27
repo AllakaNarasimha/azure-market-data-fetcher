@@ -16,8 +16,6 @@ import urllib.error
 import urllib.request
 import webbrowser
 from collections.abc import Iterable
-from concurrent.futures import Future, ThreadPoolExecutor
-from datetime import date, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Callable, Optional
@@ -32,7 +30,8 @@ from history_option_data.storage.download_queue import DownloadQueue, validate_r
 from history_option_data.storage.lot_size import fyers_lot_size, lot_size_is_today_value
 from history_option_data.storage.option_chain_view import DEFAULT_STRIKES_EACH_SIDE, OptionChainView
 from history_option_data.storage.store import OptionDataStore
-from history_option_data.storage.strategy_legs import parse_legs
+from history_option_data.storage.chain_jobs import AvailabilityChecks, SelectorScans
+from history_option_data.storage.strategy_request import StrategyWindow, check_entry_price, parse_legs
 from history_option_data.symbols import to_fyers_symbol
 from schedulers.market_calendar import MarketCalendar
 from utils.env_config import EnvConfig
@@ -58,18 +57,10 @@ class ChainApi:
     ):
         self._reader, self._view, self._store, self._lot_size = reader, view, store, lot_size
         self._lot_size_is_today_value = lot_size_is_today_value
-        self._expiry_discovery = expiry_discovery
         self.queue: DownloadQueue | None = None
         self._queue_snapshot: list[tuple[int, str, int]] | None = None
-        self._availability_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="option-availability")
-        self._availability_future: Future[list[dict]] | None = None
-        self._availability_key: tuple[str, str, str, str, int] | None = None
-        self._discovery_key: tuple[str, str, str] | None = None
-        self._discovery_snapshot: dict | None = None
-        self._selector_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="option-selector")
-        self._selector_futures: dict[str, Future[dict[str, list[str]]]] = {}
-        self._selector_results: dict[str, dict[str, list[str]]] = {}
-        self._selector_dirty: set[str] = set()
+        self._availability = AvailabilityChecks(store, expiry_discovery)
+        self._selectors = SelectorScans(store)
 
     def refresh_if_changed(self) -> None:
         if self.queue is None:
@@ -81,14 +72,9 @@ class ChainApi:
                 (job_id, state) for job_id, state, _ in self._queue_snapshot
             ]
             if previous_states != [(job_id, state) for job_id, state, _ in snapshot]:
-                for future in self._selector_futures.values():
-                    future.cancel()
-                self._selector_futures.clear()
-                self._selector_results.clear()
-                self._selector_dirty.clear()
+                self._selectors.discard_all()
             else:
-                self._selector_dirty.update(self._selector_futures)
-                self._selector_dirty.update(self._selector_results)
+                self._selectors.mark_stale()
             self._queue_snapshot = snapshot
 
     def config(self) -> dict:
@@ -106,57 +92,30 @@ class ChainApi:
             raise ValueError("Invalid availability mode")
         if not greek_strikes_each_side.isascii() or not greek_strikes_each_side.isdecimal():
             raise ValueError("Greek strike count must be a non-negative integer")
-        count = int(greek_strikes_each_side)
         underlying = self._reader.underlying_dir
         if underlying is None:
             raise ValueError("Underlying data directory is not configured")
-        key = (to_fyers_symbol(symbol), start, end, local, count)
-        if self._availability_future is not None and key != self._availability_key:
-            if not self._availability_future.done():
-                return {"state": "pending"}
-            if self._availability_future.exception() is not None:
-                logging.error("An abandoned availability check failed: %s", self._availability_future.exception())
-            self._availability_future = None
-        if self._availability_future is None:
-            self._availability_key = key
-            self._availability_future = self._availability_pool.submit(self._check_availability, underlying, *key)
-        if not self._availability_future.done():
-            return {"state": "pending"}
-        future, self._availability_future = self._availability_future, None
-        return {"state": "complete", "days": future.result()}
-
-    def _check_availability(self, underlying: Path, symbol: str, start: str, end: str, local: str,
-                            count: int) -> list[dict]:
-        if local == "1":
-            discovery = self._discovery_snapshot if self._discovery_key == (symbol, start, end) else None
-            return catalog.trading_day_availability(self._store, underlying, symbol, start, end, discovery=discovery,
-                                                    greek_strikes_each_side=count)
-        if self._expiry_discovery is None:
-            return catalog.trading_day_availability(self._store, underlying, symbol, start, end,
-                                                    greek_strikes_each_side=count)
-        discovery = self._expiry_discovery(symbol, start, end)
-        self._discovery_key, self._discovery_snapshot = (symbol, start, end), discovery
-        return catalog.trading_day_availability(self._store, underlying, symbol, start, end, discovery=discovery,
-                                                greek_strikes_each_side=count)
+        return self._availability.poll(underlying, to_fyers_symbol(symbol), start, end, local, int(greek_strikes_each_side))
 
     def close(self) -> None:
-        self._availability_pool.shutdown(wait=True, cancel_futures=True)
-        self._selector_pool.shutdown(wait=True, cancel_futures=True)
+        self._availability.close()
+        self._selectors.close()
 
     def jobs(self) -> list[dict]:
         if self.queue is None:
             raise ValueError("Download queue is not configured")
         return self.queue.jobs()
 
+    def _saved_symbols(self) -> set[str]:
+        return {unquote(path.name.removeprefix("symbol=")) for path in self._store.history_root.glob("symbol=*")}
+
     def symbols(self) -> list[str]:
         """Symbols with at least one expiry the chain can be drawn for."""
-        found = (unquote(path.name.removeprefix("symbol=")) for path in self._store.history_root.glob("symbol=*"))
-        return _ordered_symbols(symbol for symbol in found if self.expiries(symbol))
+        return _ordered_symbols(symbol for symbol in self._saved_symbols() if self.expiries(symbol))
 
     def download_symbols(self) -> list[str]:
         configured = {to_fyers_symbol(symbol.upper()) for symbol in EnvConfig.watchlist_symbols()}
-        saved = {unquote(path.name.removeprefix("symbol=")) for path in self._store.history_root.glob("symbol=*")}
-        return _ordered_symbols(configured | saved)
+        return _ordered_symbols(configured | self._saved_symbols())
 
     def expiries(self, symbol: str) -> list[str]:
         """Saved expiries that have IV and Greeks, which the chain needs."""
@@ -166,33 +125,9 @@ class ChainApi:
         return [day.isoformat() for day in self._reader.trading_days(symbol, expiry)]
 
     def selector(self, symbol: str) -> dict:
-        if not isinstance(symbol, str) or symbol not in {
-            unquote(path.name.removeprefix("symbol=")) for path in self._store.history_root.glob("symbol=*")
-        }:
+        if not isinstance(symbol, str) or symbol not in self._saved_symbols():
             raise ValueError("Unknown symbol")
-        future = self._selector_futures.get(symbol)
-        if future is not None and future.done():
-            del self._selector_futures[symbol]
-            error = future.exception()
-            if error is not None:
-                self._selector_results.pop(symbol, None)
-                self._selector_dirty.discard(symbol)
-                raise RuntimeError("Failed to scan saved option data") from error
-            self._selector_results[symbol] = future.result()
-            future = None
-        if future is None and (symbol not in self._selector_results or symbol in self._selector_dirty):
-            future = self._selector_pool.submit(catalog.option_day_expiries, self._store, symbol)
-            future.add_done_callback(self._log_selector_error)
-            self._selector_futures[symbol] = future
-            self._selector_dirty.discard(symbol)
-        if symbol not in self._selector_results:
-            return {"state": "pending"}
-        return {"state": "complete", "days": self._selector_results[symbol]}
-
-    @staticmethod
-    def _log_selector_error(future: Future[dict[str, list[str]]]) -> None:
-        if not future.cancelled() and (error := future.exception()) is not None:
-            logging.error("Option expiry scan failed: %s", error)
+        return self._selectors.poll(symbol)
 
     def minutes(self, symbol: str, expiry: str, day: str) -> list[str]:
         return [minute.strftime("%H:%M") for minute in self._reader.chain_minutes(symbol, expiry, day)]
@@ -209,22 +144,13 @@ class ChainApi:
                  entry_price: str, legs: list[dict]) -> dict:
         if not isinstance(symbol, str) or symbol not in self.symbols():
             raise ValueError("Choose a symbol with saved option data")
-        try:
-            expiry_day = date.fromisoformat(expiry)
-            entry = datetime.strptime(f"{day} {entry_time}", "%Y-%m-%d %H:%M")
-            end = datetime.strptime(f"{day} {end_time}", "%Y-%m-%d %H:%M")
-        except (TypeError, ValueError):
-            raise ValueError("Enter valid dates and times") from None
-        if (expiry_day.isoformat() != expiry or entry.strftime("%Y-%m-%d %H:%M") != f"{day} {entry_time}"
-                or end.strftime("%Y-%m-%d %H:%M") != f"{day} {end_time}"):
-            raise ValueError("Dates must use YYYY-MM-DD and times must use HH:MM")
+        window = StrategyWindow.parse(expiry, day, entry_time, end_time)
         if expiry not in self.expiries(symbol):
             raise ValueError("Choose an expiry with saved option data")
-        if entry.date() > expiry_day or end < entry:
-            raise ValueError("The trading day must not be after expiry and end time must follow entry")
-        if entry_price not in ("open", "close"):
-            raise ValueError("Entry price must be open or close")
+        window.check_order()
+        check_entry_price(entry_price)
         positions, conditions = parse_legs(legs)
+        entry, end = window.entry, window.end
         if any(condition is not None for condition in conditions):
             from history_option_data.storage.strategy_conditions import run_conditional_strategy
 

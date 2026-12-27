@@ -171,7 +171,7 @@ yet supported.
 - Expiry dates, contract lists, and manifests are written as local JSON; the shared writer creates parent directories. [store.py:OptionDataStore.save_expiry_dates] [store.py:OptionDataStore.save_contracts] [manifest.py:ExpiryManifest.save] [layout.py:write_json]
 - Lot-size data is saved as local Parquet under `LOCAL_RESULTS_DIR/lot-sizes` or `results/lot-sizes`; the fallback may call the Fyers symbol master. [lot_size.py:default_lot_size_dir] [lot_size.py:LotSizeStore.ensure] [lot_size.py:_master_lot_size]
 - Snapshot methods write local Parquet files. [duckdb_reader.py:OptionDataReader.save_chain_snapshot] [duckdb_reader.py:OptionDataReader.save_day_snapshots]
-- `serve` binds an HTTP server to `127.0.0.1`, can open the browser, and serves the bundled page (`chain_viewer/index.html`, `style.css`, `app.js`, under `/static/`) and JSON routes. Strategy leg validation lives in `strategy_legs.py`. [chain_server.py:serve] [chain_server.py:make_handler] [strategy_legs.py:parse_legs]
+- `serve` binds an HTTP server to `127.0.0.1`, can open the browser, and serves the bundled page (`chain_viewer/index.html`, `style.css`, `app.js`, under `/static/`) and JSON routes. Strategy form validation lives in `strategy_request.py` and the background availability and selector scans in `chain_jobs.py`. [chain_server.py:serve] [chain_server.py:make_handler] [strategy_request.py:StrategyWindow] [strategy_request.py:parse_legs] [chain_jobs.py:AvailabilityChecks] [chain_jobs.py:SelectorScans]
 
 ## R2/S3 and Local Output Boundary
 
