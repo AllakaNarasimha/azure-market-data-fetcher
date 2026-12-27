@@ -6,7 +6,7 @@ from typing import Callable, Sequence
 
 from history_option_data.models.config import HistoryOptionDataConfig
 from history_option_data.clients.rate_limited_client import RateLimitedFyersClient
-from history_option_data.clients.interfaces import FyersOptionDataApi, UnderlyingCandleSource
+from history_option_data.clients.interfaces import ActiveContractSource, FyersOptionDataApi, UnderlyingCandleSource
 from history_option_data.steps.download_steps import (
     ContractCandlesStep, ContractListStep, DownloadStep, ExpiryDatesStep, UnderlyingCandlesStep,
 )
@@ -46,31 +46,53 @@ class HistoryOptionDataFetcher:
         symbol_resolver: Callable[[str], str] = lambda symbol: symbol,
         sleep: Callable[[float], None] = time.sleep,
         today: Callable[[], date] = date.today,
+        on_step: Callable[[str], None] = lambda _: None,
+        active_contracts: ActiveContractSource | None = None,
+        on_expiry_progress: Callable[[str, str, int, int, int], None] = lambda *_: None,
+        on_expiry_plan: Callable[[str, list[dict]], None] = lambda *_: None,
     ):
         self._api = api
         self._underlying = underlying_candles
         self._resolve = symbol_resolver
         self._sleep = sleep
         self._today = today
+        self._on_step = on_step
+        self._active_contracts = active_contracts
+        self._on_expiry_progress = on_expiry_progress
+        self._on_expiry_plan = on_expiry_plan
 
     def get_option_chain_data(self, config: HistoryOptionDataConfig) -> OptionChainDataResult:
         store = OptionDataStore(config.output_dir)
         api = RateLimitedFyersClient(self._api, config, self._sleep)
-        expiry_dates = ExpiryDatesStep(api, store, config, self._today())
+        today = self._today()
+        expiry_dates = ExpiryDatesStep(api, store, config, today, self._active_contracts)
         steps: list[tuple[DownloadStep, Sequence[str]]] = []
         if config.fetch_underlying and self._underlying is not None:
-            steps.append((UnderlyingCandlesStep(self._underlying, config.years), config.symbols))
+            steps.append((UnderlyingCandlesStep(self._underlying, config), config.symbols))
         fyers_symbols = [self._resolve(symbol) for symbol in config.symbols]
         steps += [
             (expiry_dates, fyers_symbols),
             (ContractListStep(api, store, expiry_dates), fyers_symbols),
         ]
-        candles = ContractCandlesStep(api, store, config)
+        candles = ContractCandlesStep(api, store, config, today, self._on_expiry_progress, self._on_expiry_plan)
 
         result = OptionChainDataResult()
         for number, (step, symbols) in enumerate(steps, 1):
+            self._on_step(step.name)
             log.info("##### step %d/%d: %s #####", number, len(steps) + 1, step.name)
             result.failed[step.name] = step.run(symbols)
+            if step is expiry_dates:
+                for symbol in symbols:
+                    if symbol not in result.failed[step.name]:
+                        expiries = expiry_dates.expiries_in_window(symbol)
+                        if config.trading_from is None:
+                            expiries = [e for e in expiries if e < today.isoformat()
+                                        and (config.from_month is None or e[:7] >= config.from_month)
+                                        and (config.to_month is None or e[:7] <= config.to_month)]
+                            if config.latest_expiries:
+                                expiries = expiries[-config.latest_expiries:]
+                        self._on_expiry_plan(symbol, [{"expiry": e, "state": "pending"} for e in expiries])
+        self._on_step(candles.name)
         self._run_in_batches(candles, fyers_symbols, result)
         log.info("Option-chain data: %s", result.summary())
         return result

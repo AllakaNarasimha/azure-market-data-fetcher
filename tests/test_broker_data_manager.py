@@ -1,4 +1,6 @@
 import brokers.broker_data_manager as bdm
+import pandas as pd
+import pytest
 
 
 def test_resolve_fetches_dhan_master_when_dhan_is_not_preferred(monkeypatch):
@@ -82,4 +84,35 @@ def test_fyers_history_reports_ok_when_only_the_first_window_has_no_data():
 
     assert response["s"] == "ok"
     assert [c[0] for c in response["candles"]] == [2, 3, 4]
+
+
+def test_fyers_master_lists_all_contracts_in_the_inclusive_expiry_window(monkeypatch):
+    columns = bdm.FyersSymbolMaster
+    rows = []
+    for underlying, expiry, option_type, ticker in [
+        ("NIFTY", "2026-12-14", "CE", "NSE:FIRSTCE"),
+        ("NIFTY", int(pd.Timestamp("2027-03-23", tz="Asia/Kolkata").timestamp()), "PE", "NSE:LASTPE"),
+        ("NIFTY", "2026-12-29", "XX", "NSE:MONTHFUT"),
+        ("NIFTY", "2027-03-24", "CE", "NSE:OUTSIDECE"),
+        ("SBIN", "2026-12-29", "CE", "NSE:OTHERCE"),
+    ]:
+        row = [""] * 17
+        row[columns.COL_UNDERLYING], row[columns.COL_EXPIRY] = underlying, expiry
+        row[columns.COL_OPTION_TYPE], row[columns.COL_SYMBOL] = option_type, ticker
+        rows.append(row)
+    monkeypatch.setattr(columns, "_load", lambda *args: pd.DataFrame(rows))
+    assert columns().get_contracts("NIFTY", "2026-12-14", "2027-03-23") == {
+        "2026-12-14": {"options": ["NSE:FIRSTCE"], "futures": []},
+        "2026-12-29": {"options": [], "futures": ["NSE:MONTHFUT"]},
+        "2027-03-23": {"options": ["NSE:LASTPE"], "futures": []},
+    }
+
+
+def test_fyers_master_reports_invalid_expiry_instead_of_empty_success(monkeypatch):
+    columns = bdm.FyersSymbolMaster
+    row = [""] * 17
+    row[columns.COL_UNDERLYING], row[columns.COL_EXPIRY] = "NIFTY", "invalid"
+    monkeypatch.setattr(columns, "_load", lambda *args: pd.DataFrame([row]))
+    with pytest.raises(ValueError, match="Invalid expiry date"):
+        columns().get_contracts("NIFTY", "2026-12-14", "2027-03-23")
 

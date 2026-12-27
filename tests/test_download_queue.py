@@ -1,0 +1,690 @@
+import sqlite3
+import os
+import subprocess
+import sys
+import threading
+import time
+from datetime import date, timedelta
+from pathlib import Path
+
+import pytest
+
+from history_option_data.storage.download_queue import DownloadQueue, validate_request
+
+
+def wait_for(predicate):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    pytest.fail("Timed out waiting for queue")
+
+
+def state(queue, job_id):
+    return next(job for job in queue.jobs() if job["id"] == job_id)
+
+
+def test_retry_missing_greeks_setting_persists_with_queued_jobs(tmp_path):
+    root = tmp_path / "store"
+    queue = DownloadQueue(root, tmp_path / "underlying", lambda *args: None, start_worker=False)
+    try:
+        selected = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02", retry_missing_greeks=True,
+                                 force_retry_missing_greeks=True)["id"]
+        queue.control(selected, "pause")
+        default = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+    finally:
+        queue.close()
+    reopened = DownloadQueue(root, tmp_path / "underlying", lambda *args: None, start_worker=False)
+    try:
+        assert state(reopened, selected)["retry_missing_greeks"] == 1
+        assert state(reopened, selected)["force_retry_missing_greeks"] == 1
+        assert reopened.control(selected, "resume")["force_retry_missing_greeks"] == 1
+        assert state(reopened, default)["retry_missing_greeks"] == 0
+        assert state(reopened, default)["force_retry_missing_greeks"] == 0
+    finally:
+        reopened.close()
+
+
+def test_existing_queue_gains_retry_option_without_changing_old_jobs(tmp_path):
+    root = tmp_path / "store"
+    root.mkdir()
+    with sqlite3.connect(root / ".download_queue.sqlite3") as db:
+        db.execute("""CREATE TABLE jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, start TEXT NOT NULL, end TEXT NOT NULL,
+            underlying TEXT NOT NULL, state TEXT NOT NULL, phase TEXT NOT NULL DEFAULT '',
+            calls INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '',
+            created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""")
+        db.execute("INSERT INTO jobs (symbol,start,end,underlying,state,calls) VALUES (?,?,?,?,?,?)",
+                   ("NIFTY", "2020-01-01", "2020-01-02", str((tmp_path / "underlying").resolve()), "paused", 7))
+    queue = DownloadQueue(root, tmp_path / "underlying", lambda *args: None, start_worker=False)
+    try:
+        assert queue.jobs()[0]["retry_missing_greeks"] == 0
+        assert queue.jobs()[0]["force_retry_missing_greeks"] == 0
+        assert queue.jobs()[0]["state"] == "paused"
+        assert queue.jobs()[0]["daily_calls"] == []
+        assert queue.jobs()[0]["unknown_date_calls"] == 7
+    finally:
+        queue.close()
+
+
+def test_local_download_passes_retry_option_to_fetcher(tmp_path, monkeypatch):
+    from local_runner import option_download, run_local
+
+    configurations = []
+
+    class Fetcher:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get_option_chain_data(self, config):
+            configurations.append(config)
+            return type("Result", (), {"ok": True})()
+
+    class Auth:
+        def get_fyers_client(self):
+            return object()
+
+    monkeypatch.setattr(run_local, "_init_local_env", lambda **kwargs: None)
+    monkeypatch.setattr(run_local, "BrokerAuth", Auth)
+    monkeypatch.setattr(option_download, "HistoryOptionDataFetcher", Fetcher)
+    option_download.run_download(
+        {"symbol": "NIFTY", "start": "2020-01-01", "end": "2020-01-02",
+         "retry_missing_greeks": 1, "force_retry_missing_greeks": 1},
+        tmp_path / "store", tmp_path / "underlying", lambda: None, lambda *args: None,
+    )
+    assert configurations[0].retry_missing_greeks is True
+    assert configurations[0].force_retry_missing_greeks is True
+
+
+@pytest.mark.parametrize(("action", "final_state"), [("pause", "paused"), ("terminate", "terminated")])
+def test_daily_call_counts_persist_across_dates_and_interruption(tmp_path, action, final_state):
+    root = tmp_path / "store"
+    underlying = tmp_path / "underlying"
+    queue = DownloadQueue(root, underlying, lambda *args: None, start_worker=False)
+    job_id = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+    try:
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='running', calls=3 WHERE id=?", (job_id,))
+        queue._report(job_id, "expiry dates", 4, call_date="2026-12-26")
+        queue._report(job_id, "contract candles", 4)
+        queue._report(job_id, "contract candles", 5, call_date="2026-12-26")
+        with pytest.raises(ValueError, match="Invalid daily broker-call report"):
+            queue._report(job_id, "contract candles", 7, call_date="2026-12-27")
+        queue.control(job_id, action)
+        queue._report(job_id, "contract candles", 6, call_date="2026-12-27")
+        job = state(queue, job_id)
+        assert job["calls"] == 6
+        assert job["daily_calls"] == [{"day": "2026-12-26", "calls": 2}, {"day": "2026-12-27", "calls": 1}]
+        assert job["unknown_date_calls"] == 3
+        other_id = queue.enqueue("BANKNIFTY", "2020-01-01", "2020-01-02")["id"]
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='running' WHERE id=?", (other_id,))
+        queue._report(other_id, "expiry dates", 1, call_date="2026-12-26")
+        assert state(queue, other_id)["daily_calls"] == [{"day": "2026-12-26", "calls": 1}]
+    finally:
+        queue.close()
+    reopened = DownloadQueue(root, underlying, lambda *args: None, start_worker=False)
+    try:
+        job = state(reopened, job_id)
+        assert job["state"] == final_state
+        assert job["daily_calls"] == [{"day": "2026-12-26", "calls": 2}, {"day": "2026-12-27", "calls": 1}]
+        assert job["unknown_date_calls"] == 3
+        assert state(reopened, other_id)["daily_calls"] == [{"day": "2026-12-26", "calls": 1}]
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize(("utc_time", "expected"), [
+    ("2026-12-26T18:29:00+00:00", "2026-12-26"),
+    ("2026-12-26T18:30:00+00:00", "2026-12-27"),
+])
+def test_broker_call_date_uses_india_time(monkeypatch, utc_time, expected):
+    from datetime import datetime
+    from local_runner import option_download
+
+    class Clock:
+        @staticmethod
+        def now(tz):
+            return datetime.fromisoformat(utc_time).astimezone(tz)
+
+    monkeypatch.setattr(option_download, "datetime", Clock)
+    assert option_download._broker_call_date() == expected
+
+
+def test_local_download_counts_failed_broker_attempts_on_their_execution_dates(tmp_path, monkeypatch):
+    from local_runner import option_download, run_local
+
+    class Client:
+        def expiry_dates(self, data):
+            return {"s": "ok"}
+
+        def history(self, data):
+            raise OSError("broker unavailable")
+
+    class Fetcher:
+        def __init__(self, client, **kwargs):
+            self.client = client
+
+        def get_option_chain_data(self, config):
+            self.client.expiry_dates({})
+            self.client.history({})
+
+    class Auth:
+        def get_fyers_client(self):
+            return Client()
+
+    days = iter(["2026-12-26", "2026-12-27"])
+    reports = []
+    monkeypatch.setattr(run_local, "_init_local_env", lambda **kwargs: None)
+    monkeypatch.setattr(run_local, "BrokerAuth", Auth)
+    monkeypatch.setattr(option_download, "HistoryOptionDataFetcher", Fetcher)
+    monkeypatch.setattr(option_download, "_broker_call_date", lambda: next(days))
+    with pytest.raises(OSError, match="broker unavailable"):
+        option_download.run_download(
+            {"symbol": "NIFTY", "start": "2020-01-01", "end": "2020-01-02", "calls": 3},
+            tmp_path / "store", tmp_path / "underlying", lambda: None,
+            lambda phase, calls, detail=None, call_date=None: reports.append((calls, call_date)),
+        )
+    assert reports == [(4, "2026-12-26"), (5, "2026-12-27")]
+
+
+@pytest.mark.parametrize("retry,force", [(False, True), (True, "true"), ("true", False)])
+def test_invalid_greek_retry_options_are_rejected(tmp_path, retry, force):
+    queue = DownloadQueue(tmp_path / "store", tmp_path / "underlying", lambda *args: None, start_worker=False)
+    try:
+        with pytest.raises(ValueError):
+            queue.enqueue("NIFTY", "2020-01-01", "2020-01-02", retry, force)
+        assert queue.jobs() == []
+    finally:
+        queue.close()
+
+
+def test_pause_resume_and_terminate_preserve_queue_order_and_progress(tmp_path):
+    started = []
+    release = threading.Event()
+
+    def runner(job, store, underlying, check, report):
+        started.append(job["id"])
+        report("contract candles", 3)
+        while not release.wait(0.01):
+            check()
+        check()
+
+    queue = DownloadQueue(tmp_path / "store", tmp_path / "underlying", runner)
+    try:
+        first = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+        second = queue.enqueue("SBIN", "2020-01-01", "2020-01-02")["id"]
+        wait_for(lambda: state(queue, first)["calls"] == 3)
+        queue.control(first, "pause")
+        wait_for(lambda: state(queue, first)["state"] == "paused")
+        wait_for(lambda: state(queue, second)["state"] == "running" and state(queue, second)["calls"] == 3)
+        queue.control(second, "terminate")
+        wait_for(lambda: state(queue, second)["state"] == "terminated")
+        queue.control(first, "resume")
+        wait_for(lambda: state(queue, first)["state"] == "running")
+        release.set()
+        wait_for(lambda: state(queue, first)["state"] == "completed")
+        assert started == [first, second, first]
+        assert state(queue, second)["calls"] == 3
+    finally:
+        queue.close()
+
+
+def test_queue_exposes_current_expiry_progress_and_clears_it_after_pause(tmp_path):
+    started = threading.Event()
+
+    def runner(job, store, underlying, check, report):
+        report("contract candles", 8, {"expiry": "2026-12-29", "processed": 3, "total": 10, "failed": 1})
+        started.set()
+        while True:
+            time.sleep(0.01)
+            check()
+
+    queue = DownloadQueue(tmp_path / "store", tmp_path / "underlying", runner)
+    try:
+        job_id = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+        assert started.wait(5)
+        assert state(queue, job_id)["progress"] == {
+            "expiry": "2026-12-29", "processed": 3, "total": 10, "failed": 1,
+        }
+        queue.control(job_id, "pause")
+        wait_for(lambda: state(queue, job_id)["state"] == "paused")
+        assert state(queue, job_id)["progress"] is None
+    finally:
+        queue.close()
+
+
+def test_queue_tracks_all_planned_expiries_and_preserves_outcomes(tmp_path):
+    ready, finish = threading.Event(), threading.Event()
+
+    def runner(job, store, underlying, check, report):
+        report("expiry dates", 1, {"expiries": [
+            {"expiry": "2026-12-29", "state": "pending"},
+            {"expiry": "2027-01-25", "state": "pending"},
+            {"expiry": "2027-02-23", "state": "pending"},
+        ]})
+        report("contract candles", 2, {"expiry": "2026-12-29", "processed": 1, "total": 2, "failed": 0})
+        ready.set()
+        assert finish.wait(5)
+        report("contract candles", 3, {"expiry": "2026-12-29", "processed": 2, "total": 2, "failed": 0})
+        report("contract candles", 4, {"expiry": "2027-01-25", "processed": 1, "total": 1, "failed": 1})
+        raise RuntimeError("Failed contract")
+
+    queue = DownloadQueue(tmp_path / "store", tmp_path / "underlying", runner)
+    try:
+        job_id = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+        assert ready.wait(5)
+        expiries = state(queue, job_id)["expiries"]
+        assert [(item["expiry"], item["state"]) for item in expiries] == [
+            ("2026-12-29", "running"), ("2027-01-25", "pending"), ("2027-02-23", "pending"),
+        ]
+        finish.set()
+        wait_for(lambda: state(queue, job_id)["state"] == "failed")
+        expiries = state(queue, job_id)["expiries"]
+        assert [item["state"] for item in expiries] == ["processed", "failed", "pending"]
+        assert expiries[1]["failed"] == 1
+    finally:
+        finish.set()
+        queue.close()
+    reopened = DownloadQueue(tmp_path / "store", tmp_path / "underlying", runner, start_worker=False)
+    try:
+        assert [item["state"] for item in state(reopened, job_id)["expiries"]] == ["processed", "failed", "pending"]
+    finally:
+        reopened.close()
+
+
+def test_expiry_plan_preserves_paused_and_unstarted_entries(tmp_path):
+    ready = threading.Event()
+
+    def runner(job, store, underlying, check, report):
+        report("expiry dates", 1, {"expiries": [
+            {"expiry": "2026-12-29", "state": "pending"}, {"expiry": "2027-01-25", "state": "pending"},
+        ]})
+        report("contract candles", 2, {"expiry": "2026-12-29", "processed": 1, "total": 3, "failed": 0})
+        ready.set()
+        while True:
+            time.sleep(0.01)
+            check()
+
+    queue = DownloadQueue(tmp_path / "store", tmp_path / "underlying", runner)
+    try:
+        job_id = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+        assert ready.wait(5)
+        queue.control(job_id, "pause")
+        wait_for(lambda: state(queue, job_id)["state"] == "paused")
+        assert [item["state"] for item in state(queue, job_id)["expiries"]] == ["paused", "pending"]
+    finally:
+        queue.close()
+
+
+def test_restart_recovers_running_jobs_but_preserves_pause_and_termination(tmp_path):
+    root = tmp_path / "store"
+    queue = DownloadQueue(root, tmp_path / "underlying", lambda *args: None, start_worker=False)
+    ids = [queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"] for _ in range(4)]
+    queue.control(ids[1], "pause")
+    queue.control(ids[2], "terminate")
+    queue.close()
+    with sqlite3.connect(root / ".download_queue.sqlite3") as db:
+        db.execute("UPDATE jobs SET state='running' WHERE id=?", (ids[0],))
+        db.execute("UPDATE jobs SET state='pause_requested' WHERE id=?", (ids[3],))
+
+    recovered = DownloadQueue(root, tmp_path / "underlying", lambda *args: None, start_worker=False)
+    try:
+        assert [state(recovered, job_id)["state"] for job_id in ids] == [
+            "queued", "paused", "terminated", "paused",
+        ]
+    finally:
+        recovered.close()
+
+
+def test_abrupt_process_exit_releases_locks_and_recovers_running_job(tmp_path):
+    root, underlying = tmp_path / "store", tmp_path / "underlying"
+    script = """
+import sys, time
+from history_option_data.storage.download_queue import DownloadQueue
+def runner(job, store, underlying, check, report):
+    report("working", 1)
+    while True:
+        time.sleep(0.1)
+q = DownloadQueue(sys.argv[1], sys.argv[2], runner)
+q.enqueue("NIFTY", "2020-01-01", "2020-01-02")
+print("ready", flush=True)
+while True:
+    time.sleep(1)
+"""
+    process = subprocess.Popen(
+        [sys.executable, "-u", "-c", script, str(root), str(underlying)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        assert process.stdout.readline().strip() == "ready"
+
+        def working():
+            with sqlite3.connect(root / ".download_queue.sqlite3") as db:
+                row = db.execute("SELECT state, phase FROM jobs").fetchone()
+                return row == ("running", "working")
+
+        wait_for(working)
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+
+    finished = threading.Event()
+    queue = DownloadQueue(root, underlying, lambda *args: finished.set())
+    try:
+        assert finished.wait(5)
+        wait_for(lambda: queue.jobs()[0]["state"] == "completed")
+    finally:
+        queue.close()
+
+
+def test_only_one_queue_can_own_a_store(tmp_path):
+    queue = DownloadQueue(tmp_path, tmp_path / "underlying", lambda *args: None, start_worker=False)
+    try:
+        with pytest.raises(RuntimeError, match="Another download worker"):
+            DownloadQueue(tmp_path, tmp_path / "other", lambda *args: None, start_worker=False)
+    finally:
+        queue.close()
+
+
+def test_download_locks_stay_outside_results_and_use_resolved_directory_identity(tmp_path, monkeypatch):
+    import tempfile
+    from history_option_data.storage import download_queue
+
+    local = tmp_path / "local-app-data"
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(local))
+    root, underlying = tmp_path / "results", tmp_path / "underlying"
+    queue = DownloadQueue(root, underlying, lambda *args: None, start_worker=False)
+    try:
+        assert not (root / ".option-download.lock").exists()
+        assert not (underlying / ".option-download.lock").exists()
+        assert len(list(local.rglob("*.lock"))) == 2
+        with pytest.raises(RuntimeError, match="Another download worker"):
+            download_queue.acquire_download_locks(root / ".." / root.name)
+        with download_queue.acquire_download_locks(tmp_path / "other"):
+            pass
+    finally:
+        queue.close()
+    with download_queue.acquire_download_locks(root, underlying):
+        pass
+
+
+def test_queues_cannot_write_the_same_underlying_directory(tmp_path):
+    underlying = tmp_path / "underlying"
+    queue = DownloadQueue(tmp_path / "first", underlying, lambda *args: None, start_worker=False)
+    try:
+        with pytest.raises(RuntimeError, match="Another download worker"):
+            DownloadQueue(tmp_path / "second", underlying, lambda *args: None, start_worker=False)
+    finally:
+        queue.close()
+
+
+def test_viewer_locks_block_local_runner_downloads_with_custom_paths(tmp_path, monkeypatch):
+    from history_option_data import HistoryOptionDataConfig
+    from local_runner import run_local
+
+    store, underlying = tmp_path / "custom-store", tmp_path / "custom-underlying"
+    monkeypatch.setattr(run_local, "HISTORY_CACHE_DIR", underlying)
+    queue = DownloadQueue(store, underlying, lambda *args: None, start_worker=False)
+    try:
+        with pytest.raises(RuntimeError, match="Another download worker"):
+            run_local.download_history(["NIFTY"], cache_dir=str(underlying))
+        with pytest.raises(RuntimeError, match="Another download worker"):
+            run_local.download_option_chain_data(HistoryOptionDataConfig(
+                symbols=("NIFTY",), output_dir=str(store), fetch_underlying=False,
+            ))
+        with pytest.raises(RuntimeError, match="Another download worker"):
+            run_local.download_option_chain_data(HistoryOptionDataConfig(
+                symbols=("NIFTY",), output_dir=str(tmp_path / "other-store"),
+            ))
+    finally:
+        queue.close()
+
+
+def test_local_history_locks_custom_cache_until_runner_exits(tmp_path, monkeypatch):
+    from local_runner import run_local
+
+    store, underlying = tmp_path / "store", tmp_path / "custom-underlying"
+
+    class Source:
+        def __init__(self, path):
+            assert Path(path) == underlying
+
+        def sync(self, symbols, years):
+            with pytest.raises(RuntimeError, match="Another download worker"):
+                DownloadQueue(store, underlying, lambda *args: None, start_worker=False)
+            return []
+
+    monkeypatch.setattr(run_local, "LocalCandleHistory", Source)
+    monkeypatch.setattr(run_local.request_logger, "count_requests", lambda path: 0)
+    monkeypatch.setattr(run_local, "_log_request_count", lambda count: None)
+    assert run_local.download_history(["NIFTY"], cache_dir=str(underlying))
+    queue = DownloadQueue(store, underlying, lambda *args: None, start_worker=False)
+    queue.close()
+
+
+def test_local_option_download_locks_custom_store_and_underlying(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from history_option_data import HistoryOptionDataConfig
+    from local_runner import run_local
+
+    store, underlying = tmp_path / "custom-store", tmp_path / "underlying"
+    monkeypatch.setattr(run_local, "HISTORY_CACHE_DIR", underlying)
+    monkeypatch.setattr(run_local, "BrokerAuth", lambda: SimpleNamespace(get_fyers_client=lambda: object()))
+    monkeypatch.setattr(run_local, "LocalCandleHistory", lambda path: object())
+    monkeypatch.setattr(run_local.request_logger, "count_requests", lambda path: 0)
+    monkeypatch.setattr(run_local, "_log_request_count", lambda count: None)
+    monkeypatch.setattr(run_local, "show_greeks_report", lambda *args: None)
+    monkeypatch.setattr(run_local, "LotSizeStore", lambda path: SimpleNamespace(ensure=lambda symbol: True))
+
+    class Fetcher:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get_option_chain_data(self, config):
+            for other_store, other_underlying in ((store, tmp_path / "other"), (tmp_path / "other", underlying)):
+                with pytest.raises(RuntimeError, match="Another download worker"):
+                    DownloadQueue(other_store, other_underlying, lambda *args: None, start_worker=False)
+            return SimpleNamespace(ok=True)
+
+    monkeypatch.setattr(run_local, "HistoryOptionDataFetcher", Fetcher)
+    assert run_local.download_option_chain_data(HistoryOptionDataConfig(symbols=("NIFTY",), output_dir=str(store)))
+    queue = DownloadQueue(store, underlying, lambda *args: None, start_worker=False)
+    queue.close()
+
+
+def test_local_runner_locks_release_after_process_termination(tmp_path):
+    store, underlying = tmp_path / "store", tmp_path / "underlying"
+    script = """
+import sys, time
+from local_runner import run_local
+class Source:
+    def __init__(self, path):
+        pass
+    def sync(self, symbols, years):
+        print("ready", flush=True)
+        while True:
+            time.sleep(1)
+run_local.LocalCandleHistory = Source
+run_local.request_logger.count_requests = lambda path: 0
+run_local.download_history(["NIFTY"], cache_dir=sys.argv[1])
+"""
+    process = subprocess.Popen(
+        [sys.executable, "-u", "-c", script, str(underlying)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        assert process.stdout.readline().strip() == "ready"
+        with pytest.raises(RuntimeError, match="Another download worker"):
+            DownloadQueue(store, underlying, lambda *args: None, start_worker=False)
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+    queue = DownloadQueue(store, underlying, lambda *args: None, start_worker=False)
+    queue.close()
+
+
+def test_importing_local_runner_does_not_change_working_directory(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": str(root)}
+    result = subprocess.run(
+        [sys.executable, "-c", "import os; before = os.getcwd(); import local_runner.run_local; assert os.getcwd() == before"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_unexpected_worker_exit_is_reported_instead_of_leaving_a_stuck_job(tmp_path):
+    def fail(*args):
+        raise SystemExit("unexpected worker exit")
+
+    queue = DownloadQueue(tmp_path, tmp_path / "underlying", fail)
+    try:
+        queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")
+        wait_for(lambda: queue._fatal)
+        with pytest.raises(RuntimeError, match="worker stopped unexpectedly"):
+            queue.jobs()
+    finally:
+        queue.close()
+
+
+def test_unfinished_jobs_cannot_resume_with_a_different_underlying_directory(tmp_path):
+    root = tmp_path / "store"
+    first = DownloadQueue(root, tmp_path / "first", lambda *args: None, start_worker=False)
+    first.enqueue("NIFTY", "2020-01-01", "2020-01-02")
+    first.close()
+
+    with pytest.raises(RuntimeError, match="different underlying"):
+        DownloadQueue(root, tmp_path / "second", lambda *args: None, start_worker=False)
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_local_download_uses_configured_paths_and_selected_dates(tmp_path, monkeypatch, active):
+    from datetime import date, timedelta
+    from local_runner import option_download, run_local
+
+    requests, underlying_calls, active_calls = [], [], []
+    start = (date.today() - timedelta(days=3)).isoformat() if active else "2020-01-01"
+    end = (date.today() - timedelta(days=2)).isoformat() if active else "2020-01-02"
+    expiry = (date.today() + timedelta(days=20)).isoformat() if active else "2020-01-03"
+
+    class Client:
+        def expiry_dates(self, data):
+            requests.append(("expiry", data))
+            return {"s": "ok", "data": {"expiry_dates": {"futures": [], "options": [] if active else [expiry]}}}
+
+        def history_underlying_symbols(self, data):
+            requests.append(("contracts", data))
+            return {"s": "ok", "data": {"contracts": {"futures": [], "options": ["NSE:TESTCE"]}}}
+
+        def fno_historical_data(self, data):
+            requests.append(("candles", data))
+            return {"s": "no_data"}
+
+        def history(self, data):
+            requests.append(("active candles", data))
+            return {"s": "no_data"}
+
+    class Source:
+        def __init__(self, path, check):
+            self.path = path
+
+        def sync_range(self, symbols, start, end):
+            underlying_calls.append((self.path, symbols, start, end))
+            return []
+
+    class Auth:
+        def get_fyers_client(self):
+            return Client()
+
+    monkeypatch.setattr(run_local, "_init_local_env", lambda **kwargs: None)
+    monkeypatch.setattr(run_local, "BrokerAuth", Auth)
+    monkeypatch.setattr(run_local, "LocalCandleHistory", Source)
+    def active_contracts(symbol, first, last):
+        active_calls.append((symbol, first, last))
+        return {expiry: {"futures": [], "options": ["NSE:TESTCE"]}}
+
+    monkeypatch.setattr(run_local, "load_active_contracts", active_contracts)
+    store, underlying = tmp_path / "options", tmp_path / "candles"
+    progress = []
+    option_download.run_download(
+        {"symbol": "NIFTY", "start": start, "end": end, "calls": 4},
+        store, underlying, lambda: None,
+        lambda phase, calls, detail=None, call_date=None: progress.append((phase, calls, detail)),
+    )
+
+    assert underlying_calls == [(underlying, ("NIFTY",), start, end)]
+    assert [kind for kind, _ in requests] == (["expiry", "active candles"] if active else ["expiry", "contracts", "candles"])
+    assert requests[0][1]["symbol"] == "NSE:NIFTY50-INDEX"
+    assert (store / "expiry-dates" / "NSE_NIFTY50-INDEX.json").exists()
+    assert progress[-1] == ("contract candles", 6 if active else 7,
+                            {"expiry": expiry, "processed": 1, "total": 1, "failed": 0})
+    if active:
+        assert active_calls == [("NSE:NIFTY50-INDEX", date.today().isoformat(),
+                                 (date.fromisoformat(end) + timedelta(days=99)).isoformat())]
+        assert requests[-1][1]["range_from"] == start
+        assert requests[-1][1]["range_to"] == end
+    else:
+        assert active_calls == []
+
+
+def test_underlying_range_reports_a_failed_window(tmp_path, monkeypatch):
+    from local_runner.candle_history import DailyScheduler, FyersDataManager, LocalCandleHistory
+
+    calls = []
+
+    def sync_window(self, symbol, ranges, cache):
+        calls.append(ranges[0][0].date().isoformat())
+        return len(calls) == 1
+
+    monkeypatch.setattr(FyersDataManager, "MAX_HISTORY_DAYS", 2)
+    monkeypatch.setattr(DailyScheduler, "_sync_history_for_symbol", sync_window)
+
+    assert LocalCandleHistory(tmp_path).sync_range(["NIFTY"], "2020-01-01", "2020-01-03") == ["NIFTY"]
+    assert calls == ["2020-01-01", "2020-01-03"]
+
+
+def test_underlying_range_reports_a_candle_save_failure(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from local_runner.candle_history import DailyScheduler, LocalCandleHistory, ParquetCacheManager
+    from brokers import broker_data_manager as bdm
+
+    monkeypatch.setattr(ParquetCacheManager, "clean_and_save_candles", lambda *args, **kwargs: False)
+    monkeypatch.setattr(bdm.HistoryNormalizer, "to_candles", lambda *args: [{"timestamp": 1}])
+    manager = SimpleNamespace(get_historical_data=lambda *args: {})
+    instrument = SimpleNamespace(symbol="NIFTY")
+
+    def sync_window(self, symbol, ranges, cache):
+        try:
+            return self._fetch_history_days(manager, "fake", instrument, cache, date(2020, 1, 1), date(2020, 1, 2))
+        except OSError:
+            return False
+
+    monkeypatch.setattr(DailyScheduler, "_sync_history_for_symbol", sync_window)
+    assert LocalCandleHistory(tmp_path).sync_range(["NIFTY"], "2020-01-01", "2020-01-02") == ["NIFTY"]
+
+
+def test_date_range_limit_accepts_3660_days_but_rejects_longer():
+    first = date(2010, 1, 1)
+    assert validate_request("NIFTY", first.isoformat(), (first + timedelta(days=3659)).isoformat())
+    with pytest.raises(ValueError, match="limited to 3660 days"):
+        validate_request("NIFTY", first.isoformat(), (first + timedelta(days=3660)).isoformat())
+
+
+@pytest.mark.parametrize("symbol,start,end", [
+    ("../NIFTY", "2020-01-01", "2020-01-02"),
+    ("NIFTY", "20200101", "2020-01-02"),
+    ("NIFTY", "2020-01-02", "2020-01-01"),
+    ("NIFTY", "2020-01-01", "9999-12-31"),
+])
+def test_invalid_jobs_are_not_queued(tmp_path, symbol, start, end):
+    queue = DownloadQueue(tmp_path, tmp_path / "underlying", lambda *args: None, start_worker=False)
+    try:
+        with pytest.raises(ValueError):
+            queue.enqueue(symbol, start, end)
+        assert queue.jobs() == []
+    finally:
+        queue.close()

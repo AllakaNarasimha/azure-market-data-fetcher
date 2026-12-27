@@ -15,9 +15,9 @@ from pathlib import Path
 
 import duckdb
 import pandas as pd
-import pyarrow.parquet as pq
 
-from history_option_data.storage.layout import expiry_folder, saved_expiries, symbol_folder
+from history_option_data.storage import catalog
+from history_option_data.storage.layout import saved_expiries, symbol_folder
 from history_option_data.storage.store import OptionDataStore
 from history_option_data.storage.strike_selector import Leg, StrikeSelector, nearest_strike
 from utils.parquet_options import PARQUET_COMPRESSION
@@ -39,6 +39,10 @@ class OptionDataReader:
         self._spot_days: dict[tuple, pd.DataFrame] = {}
         self._table_count = 0
 
+    @property
+    def underlying_dir(self) -> Path | None:
+        return self._underlying_dir
+
     def clear_cache(self) -> None:
         """Forget the cached days; call it after new candles were downloaded."""
         for name in self._day_tables.values():
@@ -52,8 +56,7 @@ class OptionDataReader:
 
     def has_greeks(self, symbol: str, expiry: str) -> bool:
         """Whether the saved candles of the expiry carry IV and Greeks, judged from one file's columns."""
-        first = next(expiry_folder(self._store.history_root, symbol, expiry).glob("*.parquet"), None)
-        return first is not None and set(_GREEK_COLUMNS) <= set(pq.read_schema(first).names)
+        return catalog.has_greeks(self._store, symbol, expiry)
 
     def strikes(self, symbol: str, expiry: str) -> list[int]:
         frame = self._query(f"SELECT DISTINCT strike FROM {self._candles(symbol, [expiry])} ORDER BY strike")
@@ -249,7 +252,7 @@ class OptionDataReader:
         self._db.register("strategy_legs", wanted)
         try:
             entries = self._query(
-                f"""SELECT l.strike, l.option_type, l.quantity, arg_min(c.{entry_price}, c.datetime) AS entry_price,
+                f"""SELECT l.strike, l.option_type, l.quantity, first(c.{entry_price} ORDER BY c.datetime) AS entry_price,
                            min(c.datetime) AS entry_time
                     FROM strategy_legs l JOIN {candles} c USING (strike, option_type)
                     WHERE c.datetime >= ? AND CAST(c.datetime AS DATE) = CAST(? AS DATE) GROUP BY ALL""",
@@ -257,6 +260,8 @@ class OptionDataReader:
             )
             if len(entries) != len(wanted):
                 raise ValueError("some legs have no price at or after the entry time on that day")
+            if entries["entry_price"].isna().any():
+                raise ValueError("some legs have a missing entry price")
             self._db.register("strategy_entries", entries.drop(columns="entry_time"))
             return self._query(
                 f"""SELECT c.datetime, sum((c.close - e.entry_price) * e.quantity) AS pnl,
@@ -264,7 +269,9 @@ class OptionDataReader:
                            sum(c.theta * e.quantity) AS net_theta, sum(c.vega * e.quantity) AS net_vega
                     FROM {candles} c JOIN strategy_entries e USING (strike, option_type)
                     WHERE c.datetime >= ? AND c.datetime <= COALESCE(CAST(? AS TIMESTAMP), TIMESTAMP '2200-01-01')
-                    GROUP BY c.datetime HAVING count(*) = (SELECT count(*) FROM strategy_entries) ORDER BY c.datetime""",
+                    GROUP BY c.datetime
+                    HAVING count(*) = (SELECT count(*) FROM strategy_entries) AND count(c.close) = count(*)
+                    ORDER BY c.datetime""",
                 [entries["entry_time"].max(), until],
             )
         finally:

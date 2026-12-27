@@ -26,30 +26,30 @@ import logging
 import os
 import re
 import sys
+from datetime import date, timedelta
 from pathlib import Path
+from typing import Callable
 
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
-os.chdir(ROOT)  # cache paths and local.settings.json are relative to the repo root
-sys.path.insert(0, str(ROOT))
-
-try:  # use the OS certificate store when a corporate proxy re-signs HTTPS
-    import truststore
-
-    truststore.inject_into_ssl()
-except ImportError:
-    pass
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from brokers.broker_authenticate import BrokerAuth  # noqa: E402
-from brokers.broker_data_manager import InstrumentResolver  # noqa: E402
+from brokers.broker_data_manager import FyersSymbolMaster  # noqa: E402
 from history_option_data import HistoryOptionDataConfig, HistoryOptionDataFetcher, OptionDataStore  # noqa: E402
+from history_option_data.clients.rate_limited_client import RateLimitedFyersClient  # noqa: E402
+from history_option_data.steps.date_ranges import missing_expiry_ranges, trading_expiry_window  # noqa: E402
+from history_option_data.symbols import to_fyers_symbol as _to_fyers_symbol  # noqa: E402
 from history_option_data.storage import catalog  # noqa: E402
-from history_option_data.storage.lot_size import LotSizeStore  # noqa: E402
+from history_option_data.storage.download_queue import acquire_download_locks  # noqa: E402
+from history_option_data.storage.lot_size import LotSizeStore, underlying_name  # noqa: E402
 from local_runner import request_logger  # noqa: E402
 from local_runner.candle_history import LocalCandleHistory  # noqa: E402
 from utils.cache_utils import RESULTS_DIR_ENV  # noqa: E402
 from utils.env_config import EnvConfig  # noqa: E402
+from utils.date_windows import split_date_range  # noqa: E402
 
 HISTORY_YEARS = 3.0
 # Keep local downloads and reports in the user's OneDrive-synced folder.
@@ -96,11 +96,6 @@ def load_local_settings() -> None:
         os.environ.setdefault(key, str(value))
 
 
-def _to_fyers_symbol(symbol: str) -> str:
-    """Plain watchlist names ('SBIN', 'NIFTY') -> Fyers symbols, as the app's InstrumentResolver names them."""
-    return InstrumentResolver.INDEX_SYMBOLS.get(symbol.upper()) or (symbol if ":" in symbol else f"NSE:{symbol}-EQ")
-
-
 def _watchlist(symbols: list[str] | None) -> list[str]:
     return symbols or EnvConfig.watchlist_symbols()
 
@@ -112,32 +107,87 @@ def _log_request_count(calls_before) -> None:
 
 def download_history(symbols: list[str] | None = None, years: float = HISTORY_YEARS, cache_dir: str | None = None) -> bool:
     """Download 1-minute candles for the last `years` years into the local candle cache. True if all symbols succeeded."""
-    symbols = _watchlist(symbols)
-    calls_before = request_logger.count_requests(REQUEST_LOG)
-    failed = LocalCandleHistory(cache_dir or HISTORY_CACHE_DIR).sync(symbols, years)
-    logging.info("Done. %d ok, %d failed%s", len(symbols) - len(failed), len(failed), f": {failed}" if failed else "")
-    _log_request_count(calls_before)
-    return not failed
+    with acquire_download_locks(cache_dir or HISTORY_CACHE_DIR):
+        symbols = _watchlist(symbols)
+        calls_before = request_logger.count_requests(REQUEST_LOG)
+        failed = LocalCandleHistory(cache_dir or HISTORY_CACHE_DIR).sync(symbols, years)
+        logging.info("Done. %d ok, %d failed%s", len(symbols) - len(failed), len(failed), f": {failed}" if failed else "")
+        _log_request_count(calls_before)
+        return not failed
 
 
 def download_option_chain_data(config: HistoryOptionDataConfig) -> bool:
     """Run HistoryOptionDataFetcher with the local pieces plugged in: real Fyers client, local candle cache."""
-    fetcher = HistoryOptionDataFetcher(
-        BrokerAuth().get_fyers_client(),
-        underlying_candles=LocalCandleHistory(HISTORY_CACHE_DIR),
-        symbol_resolver=_to_fyers_symbol,
-    )
-    calls_before = request_logger.count_requests(REQUEST_LOG)
-    lot_sizes = LotSizeStore(LOT_SIZE_DIR)
-    logging.info("Plan for this run (from the files saved so far):")
-    show_greeks_report(config.symbols, config.from_month, config.to_month)
-    for symbol in config.symbols:
-        if not lot_sizes.ensure(_to_fyers_symbol(symbol)):
-            logging.warning("Lot size of %s could not be saved; the viewer shows it without lot size", symbol)
-    result = fetcher.get_option_chain_data(config)
-    _log_request_count(calls_before)
-    show_greeks_report(config.symbols, config.from_month, config.to_month)  # the status after this run
-    return result.ok
+    directories = (config.output_dir, HISTORY_CACHE_DIR) if config.fetch_underlying else (config.output_dir,)
+    with acquire_download_locks(*directories):
+        fetcher = HistoryOptionDataFetcher(
+            BrokerAuth().get_fyers_client(),
+            underlying_candles=LocalCandleHistory(HISTORY_CACHE_DIR),
+            symbol_resolver=_to_fyers_symbol,
+            active_contracts=load_active_contracts,
+        )
+        calls_before = request_logger.count_requests(REQUEST_LOG)
+        lot_sizes = LotSizeStore(LOT_SIZE_DIR)
+        logging.info("Plan for this run (from the files saved so far):")
+        show_greeks_report(config.symbols, config.from_month, config.to_month)
+        for symbol in config.symbols:
+            if not lot_sizes.ensure(_to_fyers_symbol(symbol)):
+                logging.warning("Lot size of %s could not be saved; the viewer shows it without lot size", symbol)
+        result = fetcher.get_option_chain_data(config)
+        _log_request_count(calls_before)
+        show_greeks_report(config.symbols, config.from_month, config.to_month)  # the status after this run
+        return result.ok
+
+
+def load_active_contracts(symbol: str, start: str, end: str) -> dict[str, dict[str, list[str]]]:
+    if not symbol.startswith("NSE:"):
+        raise ValueError(f"Active contract discovery is not supported for {symbol}")
+    return FyersSymbolMaster().get_contracts(underlying_name(symbol), start, end)
+
+
+def discover_availability_expiries(
+    store: OptionDataStore, symbol: str, start: str, end: str, *, today: date | None = None,
+    api_factory: Callable | None = None, active_contracts: Callable | None = None,
+) -> dict:
+    """Combine saved and live discovery without changing the saved download state."""
+    today = today or date.today()
+    first, last = trading_expiry_window(start, end)
+    historical_end = min(last, (today - timedelta(days=1)).isoformat())
+    saved = store.load_expiry_dates(symbol) or {}
+    discovery = dict(saved)
+    if first <= historical_end:
+        ranges = [(max(first, begin), min(historical_end, finish))
+                  for begin, finish in missing_expiry_ranges(saved or None, first, historical_end)]
+        ranges = [(begin, finish) for begin, finish in ranges if begin <= finish]
+        options = set(saved.get("options", []))
+        futures = set(saved.get("futures", []))
+        if ranges:
+            client = (api_factory or (lambda: BrokerAuth().get_fyers_client()))()
+            api = RateLimitedFyersClient(client, HistoryOptionDataConfig(symbols=(symbol,)))
+            for begin, finish in ranges:
+                for window_start, window_end in split_date_range(begin, finish, 365):
+                    response = api.expiry_dates({"symbol": symbol, "range_from": window_start,
+                                                 "range_to": window_end, "date_format": "1"})
+                    if response.get("s") != "ok":
+                        raise RuntimeError(f"Expiry discovery failed for {symbol} {window_start}..{window_end}: {response}")
+                    expiries = response["data"]["expiry_dates"]
+                    options.update(expiries.get("options", []))
+                    futures.update(expiries.get("futures", []))
+        discovery.update(
+            options=sorted(options), futures=sorted(futures),
+            **{"from": min(first, saved.get("from", first)), "to": max(historical_end, saved.get("to", historical_end))},
+        )
+    if last >= today.isoformat():
+        active_start = max(first, today.isoformat())
+        contracts = (active_contracts or load_active_contracts)(symbol, active_start, last)
+        discovery.update(
+            active_from=active_start, active_to=last, active_fetched_on=today.isoformat(),
+            active_options=sorted(expiry for expiry, value in contracts.items()
+                                  if active_start <= expiry <= last and value.get("options")),
+            active_futures=sorted(expiry for expiry, value in contracts.items()
+                                  if active_start <= expiry <= last and value.get("futures")),
+        )
+    return discovery
 
 
 def build_option_data_config(args) -> HistoryOptionDataConfig:
@@ -197,6 +247,9 @@ def show_greeks_report(symbols: list[str] | None = None, from_month: str | None 
     report["action"] = "skip: outside period"
     report.loc[in_period & todo, "action"] = "download"
     report.loc[in_period & ~todo, "action"] = "skip: complete"
+    active = in_period & (report["history_source"] == "history")
+    report.loc[active, "action"] = "active History: historical Greeks unavailable"
+    report.loc[active & (report["not_downloaded"] > 0), "action"] = "download active History: historical Greeks unavailable"
     report.to_csv(GREEKS_REPORT_FILE, index=False)
     counts = ["options", "with_greeks", "without_greeks", "no_data", "not_downloaded"]
     months = report.groupby(["symbol", "month", "action"], as_index=False)[counts].sum()
@@ -210,7 +263,15 @@ def show_greeks_report(symbols: list[str] | None = None, from_month: str | None 
     logging.info("Greeks report written to %s", GREEKS_REPORT_FILE)
 
 
-def _init_local_env() -> None:
+def _init_local_env(change_directory: bool = True) -> None:
+    if change_directory:
+        os.chdir(ROOT)  # cache paths and local.settings.json are relative to the repo root
+    try:  # use the OS certificate store when a corporate proxy re-signs HTTPS
+        import truststore
+
+        truststore.inject_into_ssl()
+    except ImportError:
+        pass
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     load_local_settings()
     _configure_results_paths()

@@ -23,16 +23,25 @@ Runs the reusable `history_option_data.HistoryOptionDataFetcher` (a deployable p
 underlying candles (100-day windows) -> expiry dates (365-day windows, longer ranges are split) -> contracts of each
 expiry -> last 100 days of candles per contract. Every step skips what is saved, so a repeat run makes no calls.
 
+With `trading_from` and `trading_to` in `--config`, the expiry window is From through To + 99 calendar days,
+inclusive, with all actual expiries rather than a fixed count. Expired contracts keep their configured history
+windows. Active NSE contracts are discovered from the current Fyers symbol master and downloaded with the
+regular History API for the selected past trading dates, split into requests of at most 100 days.
+Active discovery is refreshed on repeat runs. Regular History has no historical Greeks; they remain null.
+
 Everything the fetcher needs is one `HistoryOptionDataConfig` (frozen dataclass, `from_dict` / `to_dict`): `symbols`,
-`years`, `output_dir`, `latest_expiries`, `expiry_batch_size`, `retry_no_data`, `fetch_underlying`, `expiry_dates_window_days`, `contract_history_days`,
-`call_interval_seconds` and the rate-limit settings. `--config` takes that as JSON; CLI options override it.
+`years`, `output_dir`, `latest_expiries`, `expiry_batch_size`, `retry_no_data`, `fetch_underlying`,
+`expiry_dates_window_days`, `contract_history_days`, `trading_from`, `trading_to`, `call_interval_seconds` and the
+rate-limit settings. `--config` takes that as JSON instead of the other option-chain download flags.
 
 ```python
 fetcher = HistoryOptionDataFetcher(fyers_client, underlying_candles=None, symbol_resolver=to_fyers_symbol)
 result = fetcher.get_option_chain_data(HistoryOptionDataConfig(symbols=("NIFTY",), years=3))
 ```
 
-The Fyers client, the underlying-candle source and the symbol resolver are injected; `result.failed` lists failed symbols per step.
+The Fyers client, underlying-candle source and symbol resolver are injected; `result.failed` lists failed symbols
+per step. Selected ranges that include active expiries also require an `active_contracts` callback; the local runner
+and viewer supply `load_active_contracts`. Other exchanges fail explicitly rather than silently skipping active expiries.
 
 ## What is already downloaded (and how skipping works)
 
@@ -57,8 +66,18 @@ candle close). Contracts Fyers has no data for are recorded as `no_data` and not
 data version (before the Greeks were stored) keeps only its `no_data` entries, so the other contracts are downloaded again.
 A finished expiry is
 skipped without opening any candle file; an interrupted one resumes at the first contract missing in its manifest; failed
-contracts are retried; changing the date range resets that expiry's manifest. A whole 3-year NIFTY run is tens of
+contracts are retried. The manifest retains completed outcomes for each requested history range, and newly fetched
+contract candles are merged with existing data. A whole 3-year NIFTY run is tens of
 thousands of calls; use `--latest-expiries N` to bound it, or `--batch-size N` to run it expiry batch by batch.
+
+To queue a symbol and trading-date range from the local viewer, see the
+[viewer download instructions](../history_option_data/storage/README.md#download-from-the-viewer). The viewer uses
+the runner's configured results directory by default; `--store` and `--underlying` override its data directories.
+The viewer and local history or option-chain downloads cannot write the same directories at the same time.
+Stop the viewer before starting a conflicting local download. Underlying partition writes preserve the previous file
+if writing or replacement fails; corrupt existing partitions are reported instead of overwritten.
+Download locks are machine-local rather than inside results folders; see the
+[lock location and upgrade precautions](../history_option_data/storage/README.md#download-from-the-viewer).
 
 ### How the existing data is checked before any API call
 

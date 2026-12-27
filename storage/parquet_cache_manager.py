@@ -11,6 +11,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from history_option_data.storage.layout import replace_file
 from utils.blob_utils import BlobUtils, BlobSync
 from utils.cache_utils import is_test_blob_path, local_results_subdir
 
@@ -18,6 +19,10 @@ from utils.market_times import MarketTimes
 from utils.parquet_options import PARQUET_COMPRESSION
 
 logger = logging.getLogger(__name__)
+
+
+class LocalPartitionReadError(RuntimeError):
+    pass
 
 
 def _local_cache_root(subdir: str) -> str:
@@ -492,6 +497,8 @@ class ParquetCacheManager:
 
             self._write_partitions(symbol, interval, df)
             return True
+        except LocalPartitionReadError:
+            raise
         except Exception as exc:
             logger.warning("[PARQUET] Failed to save %s: %s", symbol, exc)
             return False
@@ -542,6 +549,8 @@ class ParquetCacheManager:
 
             cleaned = df.to_dict("records")
             return self.save_candles(symbol, cleaned, interval, fetch_start, fetch_end)
+        except LocalPartitionReadError:
+            raise
         except Exception as exc:
             logger.warning("[PARQUET] clean_and_save_candles failed for %s: %s", symbol, exc)
             return False
@@ -623,6 +632,8 @@ class ParquetCacheManager:
             )
 
             return df.to_dict("records")
+        except LocalPartitionReadError:
+            raise
         except Exception as exc:
             logger.warning("[PARQUET] Failed to load %s: %s", symbol, exc)
             return []
@@ -871,7 +882,17 @@ class ParquetCacheManager:
             os.makedirs(partition_path, exist_ok=True)
             table = pa.Table.from_pandas(write_df, preserve_index=False)
             file_path = os.path.join(partition_path, "part-0.parquet")
-            pq.write_table(table, file_path, compression=PARQUET_COMPRESSION)
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=partition_path, prefix=".part-0-", suffix=".tmp", delete=False) as handle:
+                    temporary = Path(handle.name)
+                    pq.write_table(table, handle, compression=PARQUET_COMPRESSION)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                replace_file(temporary, Path(file_path))
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
             self._blob_sync.upload(file_path, blob_name, self.container_name)
 
     @staticmethod
@@ -939,7 +960,7 @@ class ParquetCacheManager:
         file_path = os.path.join(partition_path, "part-0.parquet")
         self._blob_sync.download_if_missing(file_path, self._blob_name(symbol, interval, year, month), self.container_name)
 
-        if not os.path.exists(partition_path):
+        if not os.path.exists(partition_path) or not any(Path(partition_path).glob("*.parquet")):
             return pd.DataFrame()
 
         try:
@@ -947,5 +968,4 @@ class ParquetCacheManager:
                 pd.read_parquet(partition_path, engine=CacheConstants.ENGINE)
             )
         except Exception as exc:
-            logger.warning("[PARQUET] Failed to read partition %s: %s", partition_path, exc)
-            return pd.DataFrame()
+            raise LocalPartitionReadError(f"Failed to read local candle partition {partition_path}") from exc

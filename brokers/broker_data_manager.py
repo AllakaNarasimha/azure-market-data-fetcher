@@ -318,6 +318,27 @@ class FyersSymbolMaster:
         matched = df[df[self.COL_UNDERLYING].astype(str).str.upper() == underlying.upper()]
         return None if matched.empty else int(matched.iloc[0][self.COL_LOT_SIZE])
 
+    def get_contracts(self, underlying: str, start: str, end: str) -> dict[str, dict[str, list[str]]]:
+        """Return the current master's exact contract tickers grouped by expiry."""
+        df = self._load(self.FO_URL, "nse_fo", time.strftime("%Y-%m-%d"))
+        matched = df[df[self.COL_UNDERLYING].astype(str).str.upper() == underlying.upper()].copy()
+        raw_expiries = matched[self.COL_EXPIRY].astype(str)
+        epochs = pd.to_numeric(raw_expiries, errors="coerce")
+        expiries = pd.to_datetime(raw_expiries.where(epochs.isna()), format="%Y-%m-%d", errors="coerce")
+        epoch_dates = pd.to_datetime(epochs, unit="s", errors="coerce", utc=True).dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
+        matched["expiry_date"] = expiries.fillna(epoch_dates).dt.strftime("%Y-%m-%d")
+        if matched["expiry_date"].isna().any():
+            raise ValueError(f"Invalid expiry date in Fyers symbol master for {underlying}")
+        selected = matched[matched["expiry_date"].between(start, end)]
+        result: dict[str, dict[str, list[str]]] = {}
+        for expiry, contracts in selected.groupby("expiry_date", sort=True):
+            options = contracts[self.COL_OPTION_TYPE].astype(str).str.upper().isin(("CE", "PE"))
+            result[str(expiry)] = {
+                "options": sorted(set(contracts.loc[options, self.COL_SYMBOL].astype(str))),
+                "futures": sorted(set(contracts.loc[~options, self.COL_SYMBOL].astype(str))),
+            }
+        return result
+
 
 @dataclass
 class Instrument:

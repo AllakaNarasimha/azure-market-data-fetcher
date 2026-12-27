@@ -593,6 +593,58 @@ def test_candle_cache_uses_its_own_container_not_the_backed_up_one(tmp_path, mon
     assert containers == ["candles-x"]
 
 
+@pytest.mark.parametrize("failure", ["write", "replace"])
+def test_local_candle_partition_preserves_existing_data_on_write_failure(tmp_path, monkeypatch, failure):
+    import storage.parquet_cache_manager as cache
+
+    monkeypatch.setattr(cache.BlobUtils, "is_running_locally", staticmethod(lambda: True))
+    manager = cache.ParquetCacheManager(cache_dir=str(tmp_path))
+    monkeypatch.setattr(manager._blob_sync, "download_if_missing", lambda *args: None)
+    monkeypatch.setattr(manager._blob_sync, "upload", lambda *args: None)
+    first = {"timestamp": 1792372500, "open": 1, "high": 2, "low": 0.5, "close": 1.5, "volume": 10}
+    second = {**first, "timestamp": first["timestamp"] + 60}
+
+    assert manager.save_candles("NSE:A-EQ", [first], interval="1")
+    assert manager.save_candles("NSE:A-EQ", [second], interval="1")
+    partition = next(tmp_path.rglob("part-0.parquet"))
+    before = partition.read_bytes()
+
+    def fail_write(table, handle, **kwargs):
+        handle.write(b"incomplete")
+        raise OSError("write failed")
+
+    def fail_replace(temporary, destination):
+        raise PermissionError("replacement failed")
+
+    if failure == "write":
+        monkeypatch.setattr(cache.pq, "write_table", fail_write)
+    else:
+        monkeypatch.setattr(cache, "replace_file", fail_replace)
+    assert not manager.save_candles("NSE:A-EQ", [{**first, "timestamp": first["timestamp"] + 120}], interval="1")
+    assert partition.read_bytes() == before
+    assert not list(partition.parent.glob(".part-0-*.tmp"))
+    assert len(manager._load_partition("NSE:A-EQ", "1", 2026, 10)) == 2
+
+
+def test_corrupt_local_candle_partition_is_reported_and_not_overwritten(tmp_path, monkeypatch):
+    import storage.parquet_cache_manager as cache
+
+    monkeypatch.setattr(cache.BlobUtils, "is_running_locally", staticmethod(lambda: True))
+    manager = cache.ParquetCacheManager(cache_dir=str(tmp_path))
+    monkeypatch.setattr(manager._blob_sync, "download_if_missing", lambda *args: None)
+    monkeypatch.setattr(manager._blob_sync, "upload", lambda *args: None)
+    candle = {"timestamp": 1792372500, "open": 1, "high": 2, "low": 0.5, "close": 1.5, "volume": 10}
+    assert manager.save_candles("NSE:A-EQ", [candle], interval="1")
+    partition = next(tmp_path.rglob("part-0.parquet"))
+    partition.write_bytes(b"corrupt")
+
+    with pytest.raises(cache.LocalPartitionReadError, match="Failed to read local candle partition"):
+        manager.load_candles("NSE:A-EQ", datetime(2026, 10, 19), datetime(2026, 10, 20), interval="1")
+    with pytest.raises(cache.LocalPartitionReadError):
+        manager.save_candles("NSE:A-EQ", [candle], interval="1")
+    assert partition.read_bytes() == b"corrupt"
+
+
 def test_test_mode_candle_cache_keeps_the_test_container(monkeypatch):
     from storage.parquet_cache_manager import ParquetCacheManager
 

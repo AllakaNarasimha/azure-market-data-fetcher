@@ -20,6 +20,7 @@ This package coordinates staged historical option-chain downloads and exposes st
 - `HistoryOptionDataConfig` rejects `expiry_batch_size` or `parallel_calls` below one. [models/config.py:HistoryOptionDataConfig.__post_init__]
 - The fetcher wraps the supplied Fyers API and executes expiry and contract stages in order; underlying-candle synchronization is added only when configured and a source is supplied. [fetcher.py:HistoryOptionDataFetcher.get_option_chain_data]
 - Download stages use the configured store to skip saved data and resume unfinished contract work. [steps/download_steps.py:ExpiryDatesStep._run_symbol] [steps/download_steps.py:ContractCandlesStep._pending_expiries]
+- Selected trading dates include every actual expiry from `trading_from` through `trading_to + 99` calendar days. Active expiries require the injected `active_contracts` source and use regular History for the selected past dates, with OI and nullable historical Greeks. Expired contracts retain their expired-history route. [steps/date_ranges.py:trading_expiry_window] [steps/download_steps.py:ExpiryDatesStep] [steps/download_steps.py:ContractCandlesStep._download_active_contract]
 
 ## Side Effects
 

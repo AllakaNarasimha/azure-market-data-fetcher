@@ -24,6 +24,9 @@ class RateLimitedFyersClient:
     def fno_historical_data(self, data: dict) -> dict:
         return self._call(self._client.fno_historical_data, data)
 
+    def history(self, data: dict) -> dict:
+        return self._call(self._client.history, data)
+
     def _call(self, call, data: dict) -> dict:
         config = self._config
         for _ in range(max(1, config.rate_limit_retries)):

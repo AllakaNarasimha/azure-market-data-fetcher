@@ -1,17 +1,49 @@
 """Reads and writes the option-chain data folders described in `layout`."""
+import hashlib
+import tempfile
 from datetime import date
 from pathlib import Path
 
 import pandas as pd
+import pyarrow.parquet as pq
 
 from history_option_data.storage.layout import (
-    CONTRACTS_FILE, MANIFEST_NAME, candle_file_name, expiry_folder, read_json, saved_expiries, write_json,
+    CONTRACTS_FILE, MANIFEST_NAME, candle_file_name, expiry_folder, read_json, replace_file, saved_expiries, write_json,
 )
 from history_option_data.models.manifest import ExpiryManifest
 from utils.parquet_options import PARQUET_COMPRESSION
 
 
 FLOAT_COLUMNS = ("open", "high", "low", "close", "implied_volatility", "delta", "gamma", "theta", "vega")
+GREEK_COLUMNS = {"implied_volatility", "delta", "gamma", "theta", "vega"}
+
+
+def greek_gap_masks(frame: pd.DataFrame, start: str, end: str) -> dict[pd.Timestamp, int]:
+    """Map candle times to missing Greek fields within an inclusive date range."""
+    days = frame["datetime"].dt.date
+    selected = frame.loc[(days >= date.fromisoformat(start)) & (days <= date.fromisoformat(end))]
+    missing = selected.reindex(columns=sorted(GREEK_COLUMNS)).isna()
+    if not missing.any().any():
+        return {}
+    masks = sum(missing[column].astype("uint8") * (1 << index) for index, column in enumerate(sorted(GREEK_COLUMNS)))
+    gaps = pd.DataFrame({"datetime": selected["datetime"], "mask": masks})
+    result: dict[pd.Timestamp, int] = {}
+    for row in gaps.loc[gaps["mask"] != 0].itertuples(index=False):
+        result[row.datetime] = result.get(row.datetime, 0) | int(row.mask)
+    return result
+
+
+def fingerprint_greek_gaps(gaps: dict[pd.Timestamp, int]) -> str | None:
+    if not gaps:
+        return None
+    digest = hashlib.sha256()
+    for moment, mask in sorted(gaps.items()):
+        digest.update(f"{moment.isoformat()}:{mask}\n".encode("ascii"))
+    return digest.hexdigest()
+
+
+def greek_gap_fingerprint(frame: pd.DataFrame, start: str, end: str) -> str | None:
+    return fingerprint_greek_gaps(greek_gap_masks(frame, start, end))
 
 
 class OptionDataStore:
@@ -58,7 +90,32 @@ class OptionDataStore:
     def recorded_contracts(self, symbol: str, expiry: str) -> dict:
         return (read_json(self.history_folder(symbol, expiry) / MANIFEST_NAME) or {}).get("contracts", {})
 
-    def save_candles(self, symbol: str, expiry: str, contract: str, response: dict) -> tuple[int, str, str]:
+    def has_missing_greeks(self, symbol: str, expiry: str, contract: str, start: str, end: str) -> bool:
+        file = self.history_folder(symbol, expiry) / candle_file_name(contract)
+        if not file.exists():
+            return False
+        with pq.ParquetFile(file) as parquet:
+            columns = set(parquet.schema_arrow.names)
+            frame = parquet.read(columns=["datetime", *sorted(GREEK_COLUMNS & columns)]).to_pandas()
+        days = frame["datetime"].dt.date
+        selected = frame.loc[(days >= date.fromisoformat(start)) & (days <= date.fromisoformat(end))]
+        return not selected.empty and (
+            not GREEK_COLUMNS <= columns or bool(selected[list(GREEK_COLUMNS)].isna().any().any())
+        )
+
+    def greek_gap_masks(self, symbol: str, expiry: str, contract: str, start: str, end: str) -> dict[pd.Timestamp, int]:
+        file = self.history_folder(symbol, expiry) / candle_file_name(contract)
+        if not file.exists():
+            return {}
+        with pq.ParquetFile(file) as parquet:
+            columns = set(parquet.schema_arrow.names)
+            frame = parquet.read(columns=["datetime", *sorted(GREEK_COLUMNS & columns)]).to_pandas()
+        return greek_gap_masks(frame, start, end)
+
+    def greek_gap_fingerprint(self, symbol: str, expiry: str, contract: str, start: str, end: str) -> str | None:
+        return fingerprint_greek_gaps(self.greek_gap_masks(symbol, expiry, contract, start, end))
+
+    def save_candles(self, symbol: str, expiry: str, contract: str, response: dict, *, merge: bool = False) -> tuple[int, str, str]:
         """Write a Fyers candle response as parquet (IST datetime, float32 prices and greeks, int32 volume/OI); returns (rows, first, last)."""
         frame = pd.DataFrame(response["candles"], columns=response["columns"])
         stamps = pd.to_datetime(frame.pop("timestamp"), unit="s", utc=True).dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
@@ -66,5 +123,19 @@ class OptionDataStore:
         types = {c: "float32" for c in FLOAT_COLUMNS if c in frame} | {c: "int32" for c in ("volume", "open_interest") if c in frame}
         file = self.history_folder(symbol, expiry) / candle_file_name(contract)
         file.parent.mkdir(parents=True, exist_ok=True)
-        frame.astype(types).to_parquet(file, index=False, compression=PARQUET_COMPRESSION)
-        return len(frame), stamps.min().isoformat(), stamps.max().isoformat()
+        frame = frame.astype(types)
+        if merge and file.exists():
+            saved = pd.read_parquet(file).drop_duplicates("datetime", keep="last").set_index("datetime")
+            latest = frame.drop_duplicates("datetime", keep="last").set_index("datetime")
+            frame = latest.combine_first(saved).sort_index().reset_index()
+            frame = frame.astype({column: kind for column, kind in types.items() if column in frame})
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=file.parent, suffix=".tmp", delete=False) as handle:
+                temporary = Path(handle.name)
+            frame.to_parquet(temporary, index=False, compression=PARQUET_COMPRESSION)
+            replace_file(temporary, file)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        return len(frame), frame["datetime"].min().isoformat(), frame["datetime"].max().isoformat()

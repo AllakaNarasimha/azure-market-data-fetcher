@@ -11,6 +11,9 @@ Folder names say which expiries exist, a contracts.json says its list was fetche
 contracts are done, so a run decides what to fetch without opening data files or calling the broker.
 """
 import json
+import os
+import tempfile
+import time
 from pathlib import Path
 from urllib.parse import quote
 
@@ -41,6 +44,27 @@ def read_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
 
 
+def replace_file(temporary: Path, destination: Path) -> None:
+    for attempt in range(5):
+        try:
+            temporary.replace(destination)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 4:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
 def write_json(path: Path, value, indent: int = 2) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, indent=indent), encoding="utf-8")
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(json.dumps(value, indent=indent))
+            handle.flush()
+            os.fsync(handle.fileno())
+        replace_file(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)

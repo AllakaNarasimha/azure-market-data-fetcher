@@ -17,6 +17,146 @@ This package persists option-chain state and provides Parquet readers, coverage 
 - `candle_coverage`, `expiry_dates_coverage`, `greeks_coverage`, and `contract_coverage` report saved data. [catalog.py:candle_coverage] [catalog.py:expiry_dates_coverage] [catalog.py:greeks_coverage] [catalog.py:contract_coverage]
 - `ChainApi` and `serve` expose the local browser viewer. [chain_server.py:ChainApi] [chain_server.py:serve]
 
+## Download from the viewer
+
+Start the viewer:
+
+```powershell
+.\.venv\Scripts\python.exe -m history_option_data.storage.chain_server
+```
+
+By default, the viewer reads and downloads option data under `LOCAL_RESULTS_DIR\contracts\expiry-data` and underlying
+candles under `LOCAL_RESULTS_DIR\local_runner\history`, using `LOCAL_RESULTS_DIR` from `local.settings.json`.
+As with the local runner, a shell environment value takes precedence; if neither is set, the runner's default OneDrive
+results directory is used. Use `--store` and `--underlying` to override either directory.
+Select a symbol and an inclusive trading-date range, then select **Check availability** or **Queue download**.
+The **Downloader** tab keeps downloads and availability checks separate from the **Option Chain Viewer** tab.
+Select **Retry options with missing Greeks** to request saved option contracts again when any Greek value is missing
+from a candle in the selected dates. This can make many extra broker calls. Active contracts are not retried solely
+for Greeks because the History API does not provide them.
+Contracts with no saved candles are not retried by this option, even when recorded as `no_data`.
+After a successful expired-contract retry, unchanged missing candle-and-field combinations are recorded as
+**No improvement after retry**. Later ordinary retries skip those same saved gaps for the same selected date range.
+This does not mean the broker responses were identical or that values will never become available.
+Select **Retry again after no improvement** as well to try them again manually.
+Changes to saved gaps or the selected date range permit another ordinary retry. Failed or empty responses do not
+establish a no-improvement result, nor does a response that omits a previously missing candle time.
+The retry choices persist with queued jobs and across a restart.
+The date pickers disable weekends and holidays listed in `MarketCalendar.NSE_HOLIDAYS`; typed dates are checked too.
+That list has incomplete coverage outside 2024-2026 and does not account for special weekend trading sessions.
+Dates within a selected range can include non-trading days.
+The download symbol list includes saved symbols and `WATCHLIST_SYMBOLS`, so configured symbols can be downloaded
+before they have saved option candles.
+Both symbol lists put NIFTY first, BANKNIFTY second, then other symbols alphabetically. The first available symbol
+is selected initially; an existing selection is preserved when the lists refresh.
+The end date must be before today for a download, and a range can span at most 3,660 days.
+Configure local Fyers authentication as for the local runner.
+The viewer and downloader use the same selected directories.
+
+In the viewer, choose a symbol and Day to list expiries with saved option candles on that day. Expiry day is included,
+but expired contracts and futures-only data are not. Days come from all eligible expiries, not just the selected expiry.
+Days are listed newest first. A valid selected day is kept when data refreshes; otherwise the newest day is selected.
+Changing the day selects its nearest available expiry. You can then choose a later expiry from the list.
+The first scan can take time for large saved histories; download queue controls remain available while it runs.
+During downloads, the most recent completed index remains available while a new scan runs. Newly saved days and
+expiries can appear on a later refresh.
+
+Availability checks each calendar day's expiry window from that date through date + 99 days, inclusive.
+It combines saved discovery with missing historical expiries from Fyers and currently listed active expiries from
+the public NSE F&O symbol master. It shows one row per selected date and expiry, with underlying candles, the number
+of option contracts saved for that date, and Greek availability. A row is `complete` when every contract in its saved
+option list has candles for that date, `partial` when some data exists but the contract list or candles are incomplete,
+and `not downloaded` when no option candles are saved for that date. `complete` does not guarantee every minute.
+The Greek availability count defaults to the ATM strike plus 20 available strikes on each side, configurable in the
+viewer. For each option candle it uses the underlying candle at the same time and the strikes observed by that time
+for the same expiry and option side. A contract is counted without Greeks when an in-range candle lacks any Greek;
+missing Greeks outside the range are ignored. If an option candle has no matching underlying candle or its strike
+cannot be determined, the ATM window is incomplete. Contracts without any known in-range candles are excluded from
+Greek counts; an in-range contract with unchecked candles is shown as unknown unless an in-range missing Greek is
+already known. The strike count affects availability checks only, not the contracts downloaded or retried.
+**No improvement after retry** and **Greeks not provided** are subsets of the options without Greeks count:
+the first reflects an unchanged saved gap in the recorded retry range, and the second identifies gaps from the
+active History source. Both counts use the same ATM window as Greek availability.
+Discovery runs in the background without downloading candles or changing saved
+expiry metadata; Fyers authentication is required when historical discovery is missing. A discovery failure is
+reported as an error. Currently listed active contracts may not have existed on the selected trading date.
+`available` requires known discovery coverage and
+no missing expected expiry or observed Greek values, but does not prove that every contract or minute is present.
+`incomplete` indicates observed data with missing components, Greeks or discovery coverage;
+`unknown` means no data was observed.
+
+The queue persists with the option store. Running jobs resume after an unexpected server interruption; paused jobs
+stay paused until resumed, and terminated jobs do not restart. Pause and terminate take effect between broker
+operations; an in-flight call must return first. Saved data is retained. The queue displays the current stage and
+the number of option-history broker calls attempted. During contract downloads, it also shows the current expiry and
+processed, total, and failed contract counts. Counts include futures and no-data results. Availability rows for the
+running expiry show progress alongside the saved-data status. After an availability check, the table refreshes from
+local files during downloads and when jobs stop, without repeating expiry discovery. Queueing a download without an
+availability check starts a local-only check; use **Check availability** to discover missing expiries.
+The queue also shows each job's calls by execution date and totals across all jobs, using Asia/Kolkata time.
+The dates are when calls were attempted, not the historical trading dates being downloaded. Calls are recorded before
+the four option-history broker methods (`expiry_dates`, `history_underlying_symbols`, `fno_historical_data`, and
+`history`), including attempts that fail. Other operations, such as underlying-candle sync, active-contract discovery,
+and availability checks, are not included. Older call totals remain visible as **Unknown date** because their execution
+dates were not recorded; older totals counted successful calls only.
+The expiry plan lists each discovered expiry after the discovery stage, including pending, running, processed, failed,
+and previously processed entries. A processed expiry can include no-data contracts, so consult availability for saved
+candles. The plan is stored with its job; jobs created before this feature do not have recorded expiry details.
+Its store and underlying directories are locked against other viewer queues and local-runner downloads. Stop the
+viewer before running a local download that uses either directory.
+Locks are stored outside the results folders, under `%LOCALAPPDATA%\azure-market-data-fetcher\download-locks` on
+Windows (the system temporary directory on other platforms). Each resolved data-directory path identifies its lock.
+The lock stays held while the queue is open and is released when it closes; the local lock file remains for reuse.
+This avoids holding `.option-download.lock` files open inside OneDrive. The queue database still resides in the
+option store, so this change does not guarantee that OneDrive can sync every file while the viewer is open.
+When upgrading, stop all older viewer and local-runner processes before using the new version because their locks
+use the old location. Existing `.option-download.lock` files can be removed after those processes have stopped;
+the new version does not delete them automatically.
+Underlying partition writes replace existing files only after the new file is complete. A corrupt local partition is
+reported as an error rather than treated as empty.
+
+The downloader selects all actual expiries from **From** through **To + 99 calendar days**, inclusive, with no fixed
+expiry count. Expired contracts use Fyers' expired-contract APIs and their configured history windows.
+Active contracts, including those expiring today, come from the current NSE F&O symbol master and use the regular
+History API for the selected past trading dates. Requests longer than 100 days are split.
+Active discovery is saved separately with its as-of date and refreshed on subsequent downloads; it does not mark
+future dates as covered by expired-contract discovery.
+
+The regular History API provides OHLC, volume and OI, but no historical Greeks. Those Greek fields are saved as
+null, shown as unavailable by Check availability, and displayed without fabricated values in the chain.
+Contract lists record the History source so the local Greeks report does not count nullable fields as fetched Greeks.
+An active contract may not have existed on the selected trading day. NSE active-contract discovery is supported;
+other exchanges produce an explicit error. A completed job means the download stages finished, not that every
+expiry, contract, minute or Greek is present.
+
+## Run historical strategies
+
+The **Strategy Runner** tab calculates historical mark-to-market P&L from saved option candles. Select a saved symbol,
+trading day and expiry, choose an entry and end time on that day, and add one or more call or put legs. Each leg
+specifies buy or sell, a positive quantity in units, and a fixed strike or an `ATM`, `ATM+1`, `OTM1` or `ITM1` selector.
+The expiry list contains expiries with saved option candles for the selected symbol and trading day.
+Selectors use the latest underlying price and traded strikes at or before entry. Delta-based selectors are not
+available in the runner.
+
+Each leg enters on its first candle at or after the requested entry time using that candle's open or close, as selected.
+The result starts once every leg has entered and ends at the selected end time, inclusive. The calculation rejects a
+missing entry price and omits minutes without a close for every leg. It does not place orders or include transaction
+costs, slippage or lot-size conversions.
+
+Add optional entry conditions to each leg and combine nested groups with all (AND) or any (OR). Rules support time,
+strategy P&L amount or percentage, the candidate leg's signed delta, net delta of open legs, and expiry PCR. P&L
+percentage uses either the absolute entry premium of open legs or user-entered capital. Net delta includes signed
+quantities. P&L and net delta use only legs open before the signal candle.
+
+A condition uses the completed candle and enters the selected contract on its next available candle, using the
+selected open or close price. The strike is fixed when the signal occurs. A leg without conditions enters on its first
+available candle at or after the requested entry time. In a conditional run, P&L includes legs as they enter; the
+result lists each leg's signal, entry and skipped missing-data minutes. Missing inputs do not trigger rules.
+PCR is put OI divided by call OI for contracts observed so far that day in the selected expiry. It is unavailable
+unless all those contracts have OI for the signal minute; this does not prove that the saved chain is complete.
+Delta rules use the signal minute's own Greek values and never carry a previous delta forward. Indicator rules are not
+yet supported.
+
 ## Invariants
 
 - The store places expiry-date JSON, contract-list JSON, and contract history under its configured output directory. The configuration default is `results/contracts/expiry-data`. [store.py:OptionDataStore.__init__] [store.py:OptionDataStore.expiry_dates_file] [store.py:OptionDataStore.contracts_file] [store.py:OptionDataStore.history_folder] [models/config.py:HistoryOptionDataConfig.output_dir]

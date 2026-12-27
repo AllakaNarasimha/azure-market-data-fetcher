@@ -2,7 +2,7 @@
 
 Pure logic, no I/O. A selector turns the strikes traded at a moment (and the spot, or a chain with deltas) into one strike.
 
-Text form, case-insensitive:
+Text form, case-insensitive; spaces around the sign are allowed:
   ATM, ATM+1, ATM-2   strikes above (+) or below (-) the ATM strike, the same for calls and puts
   OTM1, OTM+2         strikes away from ATM on the out-of-the-money side (calls above, puts below); a bare OTM is OTM1
   ITM1, ITM+2         strikes away from ATM on the in-the-money side (calls below, puts above); a bare ITM is ITM1
@@ -15,7 +15,7 @@ from dataclasses import dataclass
 import pandas as pd
 
 ATM, OTM, ITM, DELTA = "ATM", "OTM", "ITM", "DELTA"
-_MONEYNESS = re.compile(r"^(ATM|OTM|ITM)\s*([+-]?\d+)?$")
+_MONEYNESS = re.compile(r"^(ATM|OTM|ITM)\s*(?:([+-]?)\s*(\d+))?$")
 _DELTA = re.compile(r"^DELTA\s*=?\s*([0-9]*\.?[0-9]+)$")
 
 
@@ -29,9 +29,9 @@ class StrikeSelector:
     def parse(cls, text: str) -> "StrikeSelector":
         cleaned = text.strip().upper()
         if match := _MONEYNESS.match(cleaned):
-            kind, count = match.groups()
+            kind, sign, count = match.groups()
             default = 0 if kind == ATM else 1
-            return cls(kind, int(count) if count is not None else default)
+            return cls(kind, int(f"{sign}{count}") if count is not None else default)
         if match := _DELTA.match(cleaned):
             delta = float(match.group(1))
             if not 0 < delta <= 1:

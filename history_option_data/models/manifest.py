@@ -10,8 +10,8 @@ DATA_VERSION = 2  # 2: candles carry implied_volatility and the greeks
 class ExpiryManifest:
     """Which contracts of one expiry are done. A contract is 'ok' (parquet saved) or 'no_data' (Fyers has none).
 
-    Contracts that failed are not recorded, so the next run asks for them again. The manifest starts empty when
-    the requested date range changes, because the saved candles then no longer match it. An 'ok' contract whose
+    Contracts that failed are not recorded, so the next run asks for them again. Results from other requested
+    ranges are retained separately. An 'ok' contract whose
     parquet file is gone counts as not done, and 'no_data' counts as not done when `retry_no_data` is set.
     A manifest written for an older DATA_VERSION keeps only its 'no_data' entries, so the 'ok' contracts are
     downloaded again in the current format.
@@ -22,13 +22,18 @@ class ExpiryManifest:
         self.path = self.folder / MANIFEST_NAME
         self._retry_no_data = retry_no_data
         saved = read_json(self.path) or {}
-        same_range = saved.get("range_from") == range_from and saved.get("range_to") == range_to
-        contracts = saved.get("contracts", {}) if same_range else {}
-        if saved.get("data_version") != DATA_VERSION:
+        history = dict(saved.get("range_history", {}))
+        if saved.get("range_from") and saved.get("range_to"):
+            key = f"{saved['range_from']}:{saved['range_to']}"
+            history[key] = {"data_version": saved.get("data_version"), "contracts": saved.get("contracts", {})}
+        current = history.pop(f"{range_from}:{range_to}", {})
+        contracts = current.get("contracts", {})
+        if current.get("data_version") != DATA_VERSION:
             contracts = {name: entry for name, entry in contracts.items() if entry["status"] == NO_DATA}
         self.data = {
             "symbol": symbol, "expiry": expiry, "range_from": range_from, "range_to": range_to,
-            "data_version": DATA_VERSION, "contracts": contracts,
+            "data_version": DATA_VERSION, "contracts": contracts, "range_history": history,
+            "greek_retries": saved.get("greek_retries", {}),
         }
 
     @property
@@ -45,6 +50,22 @@ class ExpiryManifest:
 
     def record(self, contract: str, status: str, rows: int = 0, first: str | None = None, last: str | None = None) -> None:
         self.contracts[contract] = {"status": status, "rows": rows, "first": first, "last": last}
+
+    def greek_retry_fingerprint(self, contract: str, start: str, end: str) -> str | None:
+        return self.data["greek_retries"].get(f"{start}:{end}", {}).get(contract, {}).get("fingerprint")
+
+    def record_greek_retry(self, contract: str, start: str, end: str, fingerprint: str | None) -> None:
+        key = f"{start}:{end}"
+        retries = self.data["greek_retries"]
+        if fingerprint is None:
+            if key in retries:
+                retries[key].pop(contract, None)
+                if not retries[key]:
+                    del retries[key]
+        else:
+            retries.setdefault(key, {})[contract] = {
+                "fingerprint": fingerprint, "checked_at": datetime.now().isoformat(timespec="seconds"),
+            }
 
     def is_complete(self, listed: list[str]) -> bool:
         return all(self.is_done(contract) for contract in listed)
