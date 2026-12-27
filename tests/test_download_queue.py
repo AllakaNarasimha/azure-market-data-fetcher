@@ -466,18 +466,20 @@ def test_local_history_locks_custom_cache_until_runner_exits(tmp_path, monkeypat
     queue.close()
 
 
-def test_local_option_download_locks_custom_store_and_underlying(tmp_path, monkeypatch):
+@pytest.mark.parametrize("ok", [False, True])
+def test_local_option_download_locks_custom_store_and_underlying(tmp_path, monkeypatch, ok):
     from types import SimpleNamespace
     from history_option_data import HistoryOptionDataConfig
     from local_runner import run_local
 
     store, underlying = tmp_path / "custom-store", tmp_path / "underlying"
+    events = []
     monkeypatch.setattr(run_local, "HISTORY_CACHE_DIR", underlying)
     monkeypatch.setattr(run_local, "BrokerAuth", lambda: SimpleNamespace(get_fyers_client=lambda: object()))
     monkeypatch.setattr(run_local, "LocalCandleHistory", lambda path: object())
     monkeypatch.setattr(run_local.request_logger, "count_requests", lambda path: 0)
     monkeypatch.setattr(run_local, "_log_request_count", lambda count: None)
-    monkeypatch.setattr(run_local, "show_greeks_report", lambda *args: None)
+    monkeypatch.setattr(run_local, "show_greeks_report", lambda *args: events.append("report"))
     monkeypatch.setattr(run_local, "LotSizeStore", lambda path: SimpleNamespace(ensure=lambda symbol: True))
 
     class Fetcher:
@@ -485,15 +487,180 @@ def test_local_option_download_locks_custom_store_and_underlying(tmp_path, monke
             pass
 
         def get_option_chain_data(self, config):
+            events.append("download")
             for other_store, other_underlying in ((store, tmp_path / "other"), (tmp_path / "other", underlying)):
                 with pytest.raises(RuntimeError, match="Another download worker"):
                     DownloadQueue(other_store, other_underlying, lambda *args: None, start_worker=False)
-            return SimpleNamespace(ok=True)
+            return SimpleNamespace(ok=ok)
 
     monkeypatch.setattr(run_local, "HistoryOptionDataFetcher", Fetcher)
-    assert run_local.download_option_chain_data(HistoryOptionDataConfig(symbols=("NIFTY",), output_dir=str(store)))
+    assert run_local.download_option_chain_data(HistoryOptionDataConfig(symbols=("NIFTY",), output_dir=str(store))) is ok
+    assert events == ["report", "download", "report"]
     queue = DownloadQueue(store, underlying, lambda *args: None, start_worker=False)
     queue.close()
+
+
+@pytest.fixture
+def local_report_runner(tmp_path, monkeypatch):
+    from local_runner import run_local
+
+    monkeypatch.setattr(run_local, "OPTION_DATA_DIR", tmp_path / "options")
+    monkeypatch.setattr(run_local, "HISTORY_CACHE_DIR", tmp_path / "underlying")
+    monkeypatch.setattr(run_local, "CATALOG_FILE", tmp_path / "catalog.json")
+    monkeypatch.setattr(run_local, "GREEKS_REPORT_FILE", tmp_path / "greeks.csv")
+
+    def unexpected_broker():
+        pytest.fail("Saved-data reports must not authenticate with the broker")
+
+    monkeypatch.setattr(run_local, "BrokerAuth", unexpected_broker)
+    return run_local
+
+
+def test_local_catalog_report_preserves_json_shape_and_configured_paths(local_report_runner, monkeypatch):
+    import json
+
+    runner = local_report_runner
+    calls = []
+    candles = {"first": "2026-01-01", "last": "2026-01-02", "days": 2, "months": 1, "rows": 750}
+    dates = {"from": "2026-01-01", "to": "2026-12-31", "options": 3, "futures": 1}
+    contracts = {"expiries_listed": 3, "history_complete": 1, "history_partial": 1, "history_missing": 1,
+                 "contracts_ok": 2, "contracts_no_data": 1, "contracts_total": 4}
+
+    def candle_coverage(path, symbol):
+        calls.append(("candles", path, symbol))
+        return candles
+
+    def expiry_coverage(store, symbol):
+        calls.append(("dates", store.root, symbol))
+        return dates
+
+    def contract_coverage(store, symbol):
+        calls.append(("contracts", store.root, symbol))
+        return contracts
+
+    monkeypatch.setattr(runner.reports.catalog, "candle_coverage", candle_coverage)
+    monkeypatch.setattr(runner.reports.catalog, "expiry_dates_coverage", expiry_coverage)
+    monkeypatch.setattr(runner.reports.catalog, "contract_coverage", contract_coverage)
+    runner.show_catalog(["NIFTY", "VEDL"])
+    symbols = ["NSE:NIFTY50-INDEX", "NSE:VEDL-EQ"]
+    assert json.loads(runner.CATALOG_FILE.read_text(encoding="utf-8")) == {
+        symbol: {"candles": candles, "expiry_dates": dates, "contracts": contracts} for symbol in symbols
+    }
+    assert calls == [
+        (kind, runner.HISTORY_CACHE_DIR if kind == "candles" else runner.OPTION_DATA_DIR, symbol)
+        for symbol in symbols for kind in ("candles", "dates", "contracts")
+    ]
+
+
+def test_local_greeks_report_preserves_actions_csv_and_monthly_totals(local_report_runner, monkeypatch, caplog):
+    import logging
+    import pandas as pd
+
+    runner = local_report_runner
+    symbol = "NSE:NIFTY50-INDEX"
+    cases = [
+        ("2025-12", "expired", 0, 1, "skip: outside period"),
+        ("2026-01", "expired", 1, 0, "download"),
+        ("2026-01", "expired", 2, 0, "download"),
+        ("2026-02", "expired", 0, 0, "skip: complete"),
+        ("2026-02", "history", 1, 0, "active History: historical Greeks unavailable"),
+        ("2026-02", "history", 0, 1, "download active History: historical Greeks unavailable"),
+        ("2026-03", "history", 0, 1, "skip: outside period"),
+    ]
+    rows = [
+        {"symbol": symbol, "month": month, "history_source": source, "options": missing + pending + 1,
+         "with_greeks": 1, "without_greeks": missing, "no_data": 0, "not_downloaded": pending}
+        for month, source, missing, pending, _ in cases
+    ]
+
+    def coverage(store, actual_symbol):
+        assert store.root == runner.OPTION_DATA_DIR
+        assert actual_symbol == symbol
+        return rows
+
+    monkeypatch.setattr(runner.reports.catalog, "greeks_coverage", coverage)
+    with caplog.at_level(logging.INFO):
+        runner.show_greeks_report(["NIFTY"], "2026-01", "2026-02")
+    saved = pd.read_csv(runner.GREEKS_REPORT_FILE)
+    assert saved.to_dict("records") == [{**row, "action": case[4]} for row, case in zip(rows, cases)]
+    assert "2026-01  with     2  without     3  not downloaded     0  no data     0  -> download" in caplog.text
+
+
+def test_local_reports_preserve_empty_results_and_surface_read_errors(local_report_runner, monkeypatch, caplog):
+    import json
+
+    runner = local_report_runner
+    monkeypatch.setattr(runner, "_watchlist", lambda symbols: [])
+    runner.show_catalog([])
+    assert json.loads(runner.CATALOG_FILE.read_text(encoding="utf-8")) == {}
+    runner.show_greeks_report([])
+    assert not runner.GREEKS_REPORT_FILE.exists()
+    assert "No contract lists saved under" in caplog.text
+    monkeypatch.setattr(runner, "_watchlist", lambda symbols: ["NIFTY"])
+
+    def corrupt_data(*args):
+        raise OSError("Corrupt saved data")
+
+    monkeypatch.setattr(runner.reports.catalog, "greeks_coverage", corrupt_data)
+    with pytest.raises(OSError, match="Corrupt saved data"):
+        runner.show_greeks_report(["NIFTY"])
+    monkeypatch.setattr(runner.reports.catalog, "candle_coverage", corrupt_data)
+    with pytest.raises(OSError, match="Corrupt saved data"):
+        runner.show_catalog(["NIFTY"])
+
+
+@pytest.fixture
+def local_timer_runner(monkeypatch):
+    from types import SimpleNamespace
+    from local_runner import run_local
+
+    calls = []
+
+    def trigger(name):
+        def user_function(timer):
+            assert timer is None
+            calls.append((name, os.environ["TEST_MODE"]))
+        return SimpleNamespace(_function=SimpleNamespace(get_user_function=lambda: user_function))
+
+    app = SimpleNamespace(**{name: trigger(name) for name in ("daily_job", "option_chain_fetcher", "daily_market_backup")})
+    monkeypatch.setitem(sys.modules, "function_app", app)
+    monkeypatch.setattr(run_local, "_init_local_env", lambda: calls.append(("environment",)))
+    monkeypatch.setenv("TEST_MODE", "unset")
+    return run_local, app, calls
+
+
+@pytest.mark.parametrize(("job", "expected"), [
+    ("daily", ["daily_job"]), ("chain", ["option_chain_fetcher"]),
+    ("all", ["daily_job", "option_chain_fetcher"]), ("backup", ["daily_market_backup"]),
+])
+@pytest.mark.parametrize("prod", [False, True])
+def test_local_timer_cli_preserves_dispatch_order_and_environment(local_timer_runner, monkeypatch, job, expected, prod):
+    runner, _, calls = local_timer_runner
+    monkeypatch.setattr(sys, "argv", ["run_local.py", job, *(["--prod"] if prod else [])])
+    assert runner.main() == 0
+    assert calls == [("environment",), *[(name, "false" if prod else "true") for name in expected]]
+
+
+def test_local_timer_cli_skips_unregistered_jobs_with_warning(local_timer_runner, monkeypatch, caplog):
+    runner, app, calls = local_timer_runner
+    del app.daily_job
+    monkeypatch.setattr(sys, "argv", ["run_local.py", "all"])
+    assert runner.main() == 0
+    assert calls == [("environment",), ("option_chain_fetcher", "true")]
+    assert "daily_job is not registered with the current settings; skipping" in caplog.text
+
+
+def test_local_timer_cli_surfaces_job_errors_without_running_later_jobs(local_timer_runner, monkeypatch):
+    runner, app, calls = local_timer_runner
+
+    def fail(timer):
+        raise RuntimeError("Timer failed")
+
+    app.daily_job._function.get_user_function = lambda: fail
+    monkeypatch.setattr(sys, "argv", ["run_local.py", "all"])
+    with pytest.raises(RuntimeError, match="Timer failed"):
+        runner.main()
+    assert calls == [("environment",)]
 
 
 def test_local_runner_locks_release_after_process_termination(tmp_path):

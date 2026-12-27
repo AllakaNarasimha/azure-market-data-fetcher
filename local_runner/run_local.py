@@ -26,11 +26,9 @@ import logging
 import os
 import re
 import sys
-from datetime import date, timedelta
+from datetime import date
 from pathlib import Path
 from typing import Callable
-
-import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -39,17 +37,13 @@ if str(ROOT) not in sys.path:
 from brokers.broker_authenticate import BrokerAuth  # noqa: E402
 from brokers.broker_data_manager import FyersSymbolMaster  # noqa: E402
 from history_option_data import HistoryOptionDataConfig, HistoryOptionDataFetcher, OptionDataStore  # noqa: E402
-from history_option_data.clients.rate_limited_client import RateLimitedFyersClient  # noqa: E402
-from history_option_data.steps.date_ranges import missing_expiry_ranges, trading_expiry_window  # noqa: E402
 from history_option_data.symbols import to_fyers_symbol as _to_fyers_symbol  # noqa: E402
-from history_option_data.storage import catalog  # noqa: E402
 from history_option_data.storage.download_queue import acquire_download_locks  # noqa: E402
 from history_option_data.storage.lot_size import LotSizeStore, underlying_name  # noqa: E402
-from local_runner import request_logger  # noqa: E402
+from local_runner import expiry_discovery, reports, request_logger  # noqa: E402
 from local_runner.candle_history import LocalCandleHistory  # noqa: E402
 from utils.cache_utils import RESULTS_DIR_ENV  # noqa: E402
 from utils.env_config import EnvConfig  # noqa: E402
-from utils.date_windows import split_date_range  # noqa: E402
 
 HISTORY_YEARS = 3.0
 # Keep local downloads and reports in the user's OneDrive-synced folder.
@@ -105,38 +99,78 @@ def _log_request_count(calls_before) -> None:
     logging.info("HTTP requests this run: %d %s (log: %s)", sum(calls.values()), dict(calls), REQUEST_LOG)
 
 
+class LocalDownloads:
+    """The downloads this runner does itself, with the real Fyers client and the local candle cache plugged in.
+
+    Paths and collaborators are read from this module at call time, so tests and `_init_local_env` can swap them.
+    """
+
+    def history(self, symbols: list[str] | None, years: float, cache_dir: str | None) -> bool:
+        """Download 1-minute candles for the last `years` years into the local candle cache. True if all symbols succeeded."""
+        with acquire_download_locks(cache_dir or HISTORY_CACHE_DIR):
+            symbols = _watchlist(symbols)
+            calls_before = request_logger.count_requests(REQUEST_LOG)
+            failed = LocalCandleHistory(cache_dir or HISTORY_CACHE_DIR).sync(symbols, years)
+            logging.info("Done. %d ok, %d failed%s", len(symbols) - len(failed), len(failed), f": {failed}" if failed else "")
+            _log_request_count(calls_before)
+            return not failed
+
+    def option_chain_data(self, config: HistoryOptionDataConfig) -> bool:
+        """Run HistoryOptionDataFetcher against the real Fyers client and the local candle cache."""
+        directories = (config.output_dir, HISTORY_CACHE_DIR) if config.fetch_underlying else (config.output_dir,)
+        with acquire_download_locks(*directories):
+            fetcher = HistoryOptionDataFetcher(
+                BrokerAuth().get_fyers_client(),
+                underlying_candles=LocalCandleHistory(HISTORY_CACHE_DIR),
+                symbol_resolver=_to_fyers_symbol,
+                active_contracts=load_active_contracts,
+            )
+            calls_before = request_logger.count_requests(REQUEST_LOG)
+            logging.info("Plan for this run (from the files saved so far):")
+            show_greeks_report(config.symbols, config.from_month, config.to_month)
+            self._ensure_lot_sizes(config.symbols)
+            result = fetcher.get_option_chain_data(config)
+            _log_request_count(calls_before)
+            show_greeks_report(config.symbols, config.from_month, config.to_month)  # the status after this run
+            return result.ok
+
+    @staticmethod
+    def _ensure_lot_sizes(symbols: tuple[str, ...]) -> None:
+        lot_sizes = LotSizeStore(LOT_SIZE_DIR)
+        for symbol in symbols:
+            if not lot_sizes.ensure(_to_fyers_symbol(symbol)):
+                logging.warning("Lot size of %s could not be saved; the viewer shows it without lot size", symbol)
+
+
+class FunctionAppJobs:
+    """The timer jobs of the function app, run through the same user functions Azure calls."""
+
+    JOBS = {
+        "daily": ["daily_job"],
+        "chain": ["option_chain_fetcher"],
+        "all": ["daily_job", "option_chain_fetcher"],
+        "backup": ["daily_market_backup"],
+    }
+
+    def run(self, job: str) -> None:
+        # Import after the environment is ready: app_settings reads it at import time.
+        import function_app
+
+        for name in self.JOBS[job]:
+            trigger = getattr(function_app, name, None)
+            if trigger is None:
+                logging.warning("%s is not registered with the current settings; skipping", name)
+                continue
+            logging.info("=== running %s ===", name)
+            trigger._function.get_user_function()(None)  # the timer argument is unused by these jobs
+
+
 def download_history(symbols: list[str] | None = None, years: float = HISTORY_YEARS, cache_dir: str | None = None) -> bool:
-    """Download 1-minute candles for the last `years` years into the local candle cache. True if all symbols succeeded."""
-    with acquire_download_locks(cache_dir or HISTORY_CACHE_DIR):
-        symbols = _watchlist(symbols)
-        calls_before = request_logger.count_requests(REQUEST_LOG)
-        failed = LocalCandleHistory(cache_dir or HISTORY_CACHE_DIR).sync(symbols, years)
-        logging.info("Done. %d ok, %d failed%s", len(symbols) - len(failed), len(failed), f": {failed}" if failed else "")
-        _log_request_count(calls_before)
-        return not failed
+    return LocalDownloads().history(symbols, years, cache_dir)
 
 
 def download_option_chain_data(config: HistoryOptionDataConfig) -> bool:
-    """Run HistoryOptionDataFetcher with the local pieces plugged in: real Fyers client, local candle cache."""
-    directories = (config.output_dir, HISTORY_CACHE_DIR) if config.fetch_underlying else (config.output_dir,)
-    with acquire_download_locks(*directories):
-        fetcher = HistoryOptionDataFetcher(
-            BrokerAuth().get_fyers_client(),
-            underlying_candles=LocalCandleHistory(HISTORY_CACHE_DIR),
-            symbol_resolver=_to_fyers_symbol,
-            active_contracts=load_active_contracts,
-        )
-        calls_before = request_logger.count_requests(REQUEST_LOG)
-        lot_sizes = LotSizeStore(LOT_SIZE_DIR)
-        logging.info("Plan for this run (from the files saved so far):")
-        show_greeks_report(config.symbols, config.from_month, config.to_month)
-        for symbol in config.symbols:
-            if not lot_sizes.ensure(_to_fyers_symbol(symbol)):
-                logging.warning("Lot size of %s could not be saved; the viewer shows it without lot size", symbol)
-        result = fetcher.get_option_chain_data(config)
-        _log_request_count(calls_before)
-        show_greeks_report(config.symbols, config.from_month, config.to_month)  # the status after this run
-        return result.ok
+    return LocalDownloads().option_chain_data(config)
 
 
 def load_active_contracts(symbol: str, start: str, end: str) -> dict[str, dict[str, list[str]]]:
@@ -150,44 +184,12 @@ def discover_availability_expiries(
     api_factory: Callable | None = None, active_contracts: Callable | None = None,
 ) -> dict:
     """Combine saved and live discovery without changing the saved download state."""
-    today = today or date.today()
-    first, last = trading_expiry_window(start, end)
-    historical_end = min(last, (today - timedelta(days=1)).isoformat())
-    saved = store.load_expiry_dates(symbol) or {}
-    discovery = dict(saved)
-    if first <= historical_end:
-        ranges = [(max(first, begin), min(historical_end, finish))
-                  for begin, finish in missing_expiry_ranges(saved or None, first, historical_end)]
-        ranges = [(begin, finish) for begin, finish in ranges if begin <= finish]
-        options = set(saved.get("options", []))
-        futures = set(saved.get("futures", []))
-        if ranges:
-            client = (api_factory or (lambda: BrokerAuth().get_fyers_client()))()
-            api = RateLimitedFyersClient(client, HistoryOptionDataConfig(symbols=(symbol,)))
-            for begin, finish in ranges:
-                for window_start, window_end in split_date_range(begin, finish, 365):
-                    response = api.expiry_dates({"symbol": symbol, "range_from": window_start,
-                                                 "range_to": window_end, "date_format": "1"})
-                    if response.get("s") != "ok":
-                        raise RuntimeError(f"Expiry discovery failed for {symbol} {window_start}..{window_end}: {response}")
-                    expiries = response["data"]["expiry_dates"]
-                    options.update(expiries.get("options", []))
-                    futures.update(expiries.get("futures", []))
-        discovery.update(
-            options=sorted(options), futures=sorted(futures),
-            **{"from": min(first, saved.get("from", first)), "to": max(historical_end, saved.get("to", historical_end))},
-        )
-    if last >= today.isoformat():
-        active_start = max(first, today.isoformat())
-        contracts = (active_contracts or load_active_contracts)(symbol, active_start, last)
-        discovery.update(
-            active_from=active_start, active_to=last, active_fetched_on=today.isoformat(),
-            active_options=sorted(expiry for expiry, value in contracts.items()
-                                  if active_start <= expiry <= last and value.get("options")),
-            active_futures=sorted(expiry for expiry, value in contracts.items()
-                                  if active_start <= expiry <= last and value.get("futures")),
-        )
-    return discovery
+    return expiry_discovery.AvailabilityExpiryDiscovery(
+        store,
+        api_factory=api_factory or (lambda: BrokerAuth().get_fyers_client()),
+        active_contracts=active_contracts or load_active_contracts,
+        today=today or date.today(),
+    ).discover(symbol, start, end)
 
 
 def build_option_data_config(args) -> HistoryOptionDataConfig:
@@ -204,63 +206,20 @@ def build_option_data_config(args) -> HistoryOptionDataConfig:
     )
 
 
+def _reports() -> reports.DownloadReports:
+    return reports.DownloadReports(
+        OptionDataStore(OPTION_DATA_DIR), OPTION_DATA_DIR, HISTORY_CACHE_DIR, CATALOG_FILE, GREEKS_REPORT_FILE,
+    )
+
+
 def show_catalog(symbols: list[str] | None = None) -> None:
     """Print what is already downloaded per symbol and write it to results/catalog.json."""
-    store = OptionDataStore(OPTION_DATA_DIR)
-    report = {}
-    for symbol in (_to_fyers_symbol(s) for s in _watchlist(symbols)):
-        candles = catalog.candle_coverage(HISTORY_CACHE_DIR, symbol)
-        dates = catalog.expiry_dates_coverage(store, symbol)
-        contracts = catalog.contract_coverage(store, symbol)
-        report[symbol] = {"candles": candles, "expiry_dates": dates, "contracts": contracts}
-        logging.info("=== %s ===", symbol)
-        logging.info(
-            "  candles        : %s .. %s, %d days, %d months, %d rows",
-            candles["first"], candles["last"], candles["days"], candles["months"], candles["rows"],
-        )
-        logging.info("  expiry dates   : %s .. %s, %d options, %d futures", dates["from"], dates["to"], dates["options"], dates["futures"])
-        logging.info(
-            "  contract data  : %d expiries listed, history complete %d / partial %d / missing %d; contracts ok %d, no data %d, of %d",
-            contracts["expiries_listed"], contracts["history_complete"], contracts["history_partial"], contracts["history_missing"],
-            contracts["contracts_ok"], contracts["contracts_no_data"], contracts["contracts_total"],
-        )
-    CATALOG_FILE.write_text(json.dumps(report, indent=1), encoding="utf-8")
-    logging.info("Catalog written to %s", CATALOG_FILE)
+    _reports().log_catalog(_to_fyers_symbol(s) for s in _watchlist(symbols))
 
 
 def show_greeks_report(symbols: list[str] | None = None, from_month: str | None = None, to_month: str | None = None) -> None:
-    """Print, per expiry month, what a download would do and write the per-expiry detail to results/greeks_report.csv.
-
-    Always built from the saved files, so it cannot go stale. A month is downloaded when it has contracts without greeks or not
-    downloaded yet and lies inside [from_month, to_month]; otherwise it is skipped.
-    """
-    store = OptionDataStore(OPTION_DATA_DIR)
-    rows = []
-    for symbol in (_to_fyers_symbol(s) for s in _watchlist(symbols)):
-        rows.extend(catalog.greeks_coverage(store, symbol))
-    report = pd.DataFrame(rows)
-    if report.empty:
-        logging.warning("No contract lists saved under %s", OPTION_DATA_DIR)
-        return
-    in_period = (report["month"] >= (from_month or "")) & (report["month"] <= (to_month or "9999-99"))
-    todo = (report["without_greeks"] + report["not_downloaded"]) > 0
-    report["action"] = "skip: outside period"
-    report.loc[in_period & todo, "action"] = "download"
-    report.loc[in_period & ~todo, "action"] = "skip: complete"
-    active = in_period & (report["history_source"] == "history")
-    report.loc[active, "action"] = "active History: historical Greeks unavailable"
-    report.loc[active & (report["not_downloaded"] > 0), "action"] = "download active History: historical Greeks unavailable"
-    report.to_csv(GREEKS_REPORT_FILE, index=False)
-    counts = ["options", "with_greeks", "without_greeks", "no_data", "not_downloaded"]
-    months = report.groupby(["symbol", "month", "action"], as_index=False)[counts].sum()
-    for symbol, frame in months.groupby("symbol"):
-        logging.info("=== %s: greeks by expiry month (contracts) ===", symbol)
-        for row in frame.itertuples():
-            logging.info(
-                "  %s  with %5d  without %5d  not downloaded %5d  no data %5d  -> %s",
-                row.month, row.with_greeks, row.without_greeks, row.not_downloaded, row.no_data, row.action,
-            )
-    logging.info("Greeks report written to %s", GREEKS_REPORT_FILE)
+    """Print, per expiry month, what a download would do and write the per-expiry detail to results/greeks_report.csv."""
+    _reports().log_greeks_report((_to_fyers_symbol(s) for s in _watchlist(symbols)), from_month, to_month)
 
 
 def _init_local_env(change_directory: bool = True) -> None:
@@ -320,23 +279,7 @@ def main() -> int:
     if args.job == "option-chain-data":
         return 0 if download_option_chain_data(build_option_data_config(args)) else 1
 
-    # Import after the environment is ready: app_settings reads it at import time.
-    import function_app
-
-    jobs = {
-        "daily": ["daily_job"],
-        "chain": ["option_chain_fetcher"],
-        "all": ["daily_job", "option_chain_fetcher"],
-        "backup": ["daily_market_backup"],
-    }[args.job]
-
-    for name in jobs:
-        trigger = getattr(function_app, name, None)
-        if trigger is None:
-            logging.warning("%s is not registered with the current settings; skipping", name)
-            continue
-        logging.info("=== running %s ===", name)
-        trigger._function.get_user_function()(None)  # the timer argument is unused by these jobs
+    FunctionAppJobs().run(args.job)
     logging.info("Response data folder: %s", NORMAL_CACHE_DIR if args.prod else TEST_MODE_CACHE_DIR)
     return 0
 
