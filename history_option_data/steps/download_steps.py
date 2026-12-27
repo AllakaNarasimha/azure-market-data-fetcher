@@ -7,6 +7,7 @@ import pandas as pd
 
 from history_option_data.models.config import HistoryOptionDataConfig
 from history_option_data.steps.date_ranges import contract_history_range, expiry_window, missing_expiry_ranges, trading_expiry_window
+from history_option_data.steps.expiry_dates import ExpiryDates
 from history_option_data.clients.interfaces import ActiveContractSource, FyersOptionDataApi, RangeUnderlyingCandleSource, UnderlyingCandleSource
 from history_option_data.models.manifest import NO_DATA, OK, ExpiryManifest
 from history_option_data.storage.store import OptionDataStore, fingerprint_greek_gaps
@@ -80,21 +81,15 @@ class ExpiryDatesStep(PerSymbolStep):
     def _run_symbol(self, symbol: str) -> None:
         saved = self._store.load_expiry_dates(symbol)
         historical_end = min(self._end, (self._today - timedelta(days=1)).isoformat())
-        active_metadata = {}
+        active_fields = {}
         if self._end >= self._today.isoformat():
             if self._active_source is None:
                 raise ValueError("Active contract source is not configured for upcoming expiries")
             active_start = max(self._start, self._today.isoformat())
-            active = self._active_source(symbol, active_start, self._end)
-            self._active[symbol] = {expiry: contracts for expiry, contracts in active.items()
-                                    if active_start <= expiry <= self._end}
-            active_metadata = {
-                "active_from": active_start, "active_to": self._end, "active_fetched_on": self._today.isoformat(),
-                "active_options": sorted(expiry for expiry, contracts in self._active[symbol].items() if contracts.get("options")),
-                "active_futures": sorted(expiry for expiry, contracts in self._active[symbol].items() if contracts.get("futures")),
-            }
+            self._active[symbol] = ExpiryDates.contracts_in_window(self._active_source(symbol, active_start, self._end), active_start, self._end)
+            active_fields = ExpiryDates.active_metadata(self._active[symbol], active_start, self._end, self._today)
         ranges = missing_expiry_ranges(saved, self._start, historical_end)
-        if not ranges and not active_metadata:
+        if not ranges and not active_fields:
             return
         merged = {kind: set(saved.get(kind, [])) if saved else set() for kind in ("futures", "options")}
         for range_start, range_end in ranges:
@@ -105,19 +100,12 @@ class ExpiryDatesStep(PerSymbolStep):
             "from": min(self._start, saved["from"]) if saved else self._start,
             "to": max(historical_end, saved["to"]) if saved else historical_end,
             **{kind: sorted(dates) for kind, dates in merged.items()},
-            **active_metadata,
+            **active_fields,
         })
         log.info("%s: expiry dates saved (%d window range(s) requested)", symbol, len(ranges))
 
     def _fetch(self, symbol: str, start: str, end: str) -> dict:
-        merged: dict[str, set] = {}
-        for window_start, window_end in split_date_range(start, end, self._config.expiry_dates_window_days):
-            response = self._api.expiry_dates({"symbol": symbol, "range_from": window_start, "range_to": window_end, "date_format": "1"})
-            if response.get("s") != "ok":
-                raise RuntimeError(f"Expiry fetch failed for {symbol} {window_start}..{window_end}: {response}")
-            for kind, dates in response["data"]["expiry_dates"].items():
-                merged.setdefault(kind, set()).update(dates)
-        return merged
+        return ExpiryDates.fetch(self._api, symbol, start, end, self._config.expiry_dates_window_days)
 
     def expiries_in_window(self, symbol: str) -> list[str]:
         saved = self._store.load_expiry_dates(symbol) or {}

@@ -5,8 +5,8 @@ from typing import Callable
 from history_option_data.models.config import HistoryOptionDataConfig
 from history_option_data.clients.rate_limited_client import RateLimitedFyersClient
 from history_option_data.steps.date_ranges import missing_expiry_ranges, trading_expiry_window
+from history_option_data.steps.expiry_dates import ExpiryDates
 from history_option_data.storage.store import OptionDataStore
-from utils.date_windows import split_date_range
 
 EXPIRY_WINDOW_DAYS = 365
 
@@ -38,14 +38,9 @@ class AvailabilityExpiryDiscovery:
         if ranges:
             api = RateLimitedFyersClient(self._api_factory(), HistoryOptionDataConfig(symbols=(symbol,)))
             for begin, finish in ranges:
-                for window_start, window_end in split_date_range(begin, finish, EXPIRY_WINDOW_DAYS):
-                    response = api.expiry_dates({"symbol": symbol, "range_from": window_start,
-                                                 "range_to": window_end, "date_format": "1"})
-                    if response.get("s") != "ok":
-                        raise RuntimeError(f"Expiry discovery failed for {symbol} {window_start}..{window_end}: {response}")
-                    expiries = response["data"]["expiry_dates"]
-                    options.update(expiries.get("options", []))
-                    futures.update(expiries.get("futures", []))
+                found = ExpiryDates.fetch(api, symbol, begin, finish, EXPIRY_WINDOW_DAYS, kinds=("options", "futures"))
+                options.update(found.get("options", []))
+                futures.update(found.get("futures", []))
         return {
             "options": sorted(options), "futures": sorted(futures),
             "from": min(first, saved.get("from", first)), "to": max(historical_end, saved.get("to", historical_end)),
@@ -53,10 +48,5 @@ class AvailabilityExpiryDiscovery:
 
     def _active(self, symbol: str, first: str, last: str) -> dict:
         active_start = max(first, self._today.isoformat())
-        contracts = {expiry: value for expiry, value in self._active_contracts(symbol, active_start, last).items()
-                     if active_start <= expiry <= last}
-        return {
-            "active_from": active_start, "active_to": last, "active_fetched_on": self._today.isoformat(),
-            "active_options": sorted(expiry for expiry, value in contracts.items() if value.get("options")),
-            "active_futures": sorted(expiry for expiry, value in contracts.items() if value.get("futures")),
-        }
+        contracts = ExpiryDates.contracts_in_window(self._active_contracts(symbol, active_start, last), active_start, last)
+        return ExpiryDates.active_metadata(contracts, active_start, last, self._today)

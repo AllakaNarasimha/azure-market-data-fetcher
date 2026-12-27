@@ -188,6 +188,36 @@ def test_availability_discovery_limits_disjoint_historical_request_and_reports_e
     assert calls == [("2026-02-01", "2026-05-11")]
 
 
+def test_availability_discovery_ignores_extra_expiry_response_fields(tmp_path):
+    from local_runner.run_local import discover_availability_expiries
+
+    class Api:
+        def expiry_dates(self, data):
+            return {"s": "ok", "data": {"expiry_dates": {
+                "options": ["2026-02-24"], "futures": [], "metadata": None,
+            }}}
+
+    store = OptionDataStore(tmp_path)
+    result = discover_availability_expiries(
+        store, SYMBOL, "2026-02-01", "2026-02-01", today=date(2026, 12, 26), api_factory=Api,
+    )
+
+    assert result["options"] == ["2026-02-24"]
+    assert result["futures"] == []
+    assert store.load_expiry_dates(SYMBOL) is None
+
+
+def test_download_expiry_dates_preserves_additional_expiry_kinds(tmp_path):
+    class Api(FakeFyers):
+        def expiry_dates(self, data):
+            return {"s": "ok", "data": {"expiry_dates": {
+                "options": ["2026-12-08"], "futures": [], "other": ["2026-12-08"],
+            }}}
+
+    assert make_fetcher(Api()).get_option_chain_data(make_config(tmp_path)).ok
+    assert OptionDataStore(tmp_path).load_expiry_dates(SYMBOL)["other"] == ["2026-12-08"]
+
+
 def test_availability_discovery_avoids_expired_api_for_fully_active_window(tmp_path):
     from local_runner.run_local import discover_availability_expiries
 

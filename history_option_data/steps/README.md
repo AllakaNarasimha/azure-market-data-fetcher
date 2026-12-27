@@ -13,6 +13,7 @@ This package defines the stages for syncing underlying candles, retrieving expir
 - `DownloadStep.run` returns the symbols that failed in that stage. [download_steps.py:DownloadStep]
 - `UnderlyingCandlesStep`, `ExpiryDatesStep`, `ContractListStep`, and `ContractCandlesStep` implement the workflow stages. [download_steps.py:UnderlyingCandlesStep] [download_steps.py:ExpiryDatesStep] [download_steps.py:ContractListStep] [download_steps.py:ContractCandlesStep]
 - `expiry_window`, `missing_expiry_ranges`, and `contract_history_range` calculate the dates requested by the download stages. [date_ranges.py:expiry_window] [date_ranges.py:missing_expiry_ranges] [date_ranges.py:contract_history_range]
+- `ExpiryDates` provides windowed expiry-date requests and the `active_*` fields for upcoming contracts to `ExpiryDatesStep` and local availability discovery. [expiry_dates.py:ExpiryDates]
 
 ## Invariants
 
