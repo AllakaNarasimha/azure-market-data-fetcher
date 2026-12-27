@@ -174,6 +174,9 @@ All are git-ignored and excluded from the Azure deploy. The runner logs the outp
 
 - [run_local.py:main] provides the `daily`, `chain`, `all`, `backup`, `history`, `option-chain-data`, `status`, and `greeks-report` jobs, plus the options documented above.
 - [run_local.py:run_stock_history_only] initializes the local environment and runs the bulk history download without the option-chain or backup jobs.
+- [run_local.py:LocalDownloads] runs the bulk candle download (`history`) and the option-chain download (`option_chain_data`); [run_local.py:FunctionAppJobs] runs the `daily`, `chain`, `all` and `backup` timer jobs. The module-level `download_history` and `download_option_chain_data` call `LocalDownloads`.
+- [reports.py:DownloadReports] builds the `status` catalog and the `greeks-report` from the saved files (`log_catalog`, `build_greeks_report`, `log_greeks_report`); [run_local.py:show_catalog] and [run_local.py:show_greeks_report] call it.
+- [expiry_discovery.py:AvailabilityExpiryDiscovery.discover] combines saved expiry dates with live lookups for the availability view and writes nothing; [run_local.py:discover_availability_expiries] supplies the default Fyers client and active-contract source.
 - [run_once.py:main] runs one `LiveScheduler` pass and one `DailyScheduler` pass; [run_auth.py:__main__] invokes broker authentication.
 - [candle_history.py:LocalCandleHistory.sync] fetches missing underlying-candle ranges through the existing `DailyScheduler` history path and returns failed symbols.
 - [request_logger.py:install] logs outgoing `requests` calls and [request_logger.py:count_requests] counts the recorded requests.

@@ -55,6 +55,13 @@ class HistoryOptionDataConfig:
             if self.from_month is not None or self.to_month is not None or self.latest_expiries is not None:
                 raise ValueError("trading dates cannot be combined with expiry filters")
 
+    @property
+    def trading_range(self) -> tuple[str, str] | None:
+        """The selected trading dates, or None when the download is not limited to a trading range."""
+        if self.trading_from is None or self.trading_to is None:
+            return None
+        return self.trading_from, self.trading_to
+
     @classmethod
     def from_dict(cls, values: dict) -> "HistoryOptionDataConfig":
         known = {field.name for field in fields(cls)}

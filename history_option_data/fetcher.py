@@ -85,7 +85,7 @@ class HistoryOptionDataFetcher:
                 for symbol in symbols:
                     if symbol not in result.failed[step.name]:
                         expiries = expiry_dates.expiries_in_window(symbol)
-                        if config.trading_from is None:
+                        if config.trading_range is None:
                             expiries = [e for e in expiries if e < today.isoformat()
                                         and (config.from_month is None or e[:7] >= config.from_month)
                                         and (config.to_month is None or e[:7] <= config.to_month)]

@@ -50,10 +50,11 @@ class UnderlyingCandlesStep:
         self._source, self._config = source, config
 
     def run(self, symbols: Sequence[str]) -> list[str]:
-        if self._config.trading_from is not None and self._config.trading_to is not None:
+        trading_range = self._config.trading_range
+        if trading_range is not None:
             if not isinstance(self._source, RangeUnderlyingCandleSource):
                 raise TypeError("The underlying candle source does not support trading-date ranges")
-            return list(self._source.sync_range(symbols, self._config.trading_from, self._config.trading_to))
+            return list(self._source.sync_range(symbols, *trading_range))
         return list(self._source.sync(symbols, self._config.years))
 
 
@@ -70,11 +71,11 @@ class ExpiryDatesStep(PerSymbolStep):
         self._today, self._active_source = today, active_contracts
         self._active: dict[str, dict[str, dict[str, list[str]]]] = {}
         self._start, self._end = expiry_window(config.years, today)
-        if config.trading_from is not None and config.trading_to is not None:
-            last = date.fromisoformat(config.trading_to)
-            if last >= today:
+        if config.trading_range is not None:
+            first, last = config.trading_range
+            if date.fromisoformat(last) >= today:
                 raise ValueError("trading_to must be before today")
-            self._start, self._end = trading_expiry_window(config.trading_from, config.trading_to)
+            self._start, self._end = trading_expiry_window(first, last)
 
     def _run_symbol(self, symbol: str) -> None:
         saved = self._store.load_expiry_dates(symbol)
@@ -121,7 +122,7 @@ class ExpiryDatesStep(PerSymbolStep):
     def expiries_in_window(self, symbol: str) -> list[str]:
         saved = self._store.load_expiry_dates(symbol) or {}
         every = set(saved.get("options", [])) | set(saved.get("futures", []))
-        if self._config.trading_from is not None and self._config.trading_to is not None:
+        if self._config.trading_range is not None:
             every = {expiry for expiry in every if expiry < self._today.isoformat()} | set(self._active.get(symbol, {}))
             return sorted(day for day in every if self._start <= day <= self._end)
         return sorted(day for day in every if day >= self._start)
@@ -184,8 +185,8 @@ class ContractCandlesStep(PerSymbolStep):
         expiries = self._store.expiries_with_contracts(symbol)
         if not expiries:
             raise RuntimeError("no contract lists saved, the contracts step has to run first")
-        if self._config.trading_from is not None and self._config.trading_to is not None:
-            first, last = trading_expiry_window(self._config.trading_from, self._config.trading_to)
+        if self._config.trading_range is not None:
+            first, last = trading_expiry_window(*self._config.trading_range)
             discovery = self._store.load_expiry_dates(symbol) or {}
             active = set(discovery.get("active_options", [])) | set(discovery.get("active_futures", []))
             expiries = [e for e in expiries if first <= e <= last and (e < self._today.isoformat() or e in active)]
@@ -224,8 +225,7 @@ class ContractCandlesStep(PerSymbolStep):
             return set()
         key = (symbol, expiry)
         if key not in self._greek_retries:
-            first = self._config.trading_from or start
-            last = self._config.trading_to or end
+            first, last = self._config.trading_range or (start, end)
             fingerprints = {}
             for name in names:
                 if not name.endswith(OPTION_SUFFIXES) or not manifest.is_done(name):
@@ -264,8 +264,7 @@ class ContractCandlesStep(PerSymbolStep):
                     else:
                         manifest.record(contract, OK, *outcome)
                         if contract in retries:
-                            first = self._config.trading_from or start
-                            last = self._config.trading_to or end
+                            first, last = self._config.trading_range or (start, end)
                             manifest.record_greek_retry(contract, first, last, unchanged)
                         manifest.save()
                     processed += 1
@@ -295,7 +294,7 @@ class ContractCandlesStep(PerSymbolStep):
 
     def _download_with_greek_comparison(self, symbol: str, expiry: str, contract: str, start: str, end: str):
         retry = contract in self._greek_retries.get((symbol, expiry), set())
-        first, last = self._config.trading_from or start, self._config.trading_to or end
+        first, last = self._config.trading_range or (start, end)
         before = self._store.greek_gap_masks(symbol, expiry, contract, first, last) if retry else {}
         contract, outcome, response = self._download_contract(symbol, expiry, contract, start, end)
         unchanged = None
@@ -332,9 +331,9 @@ class ContractCandlesStep(PerSymbolStep):
 
     def _history_range(self, expiry: str) -> tuple[str, str]:
         if expiry >= self._today.isoformat():
-            if self._config.trading_from is None or self._config.trading_to is None:
+            if self._config.trading_range is None:
                 raise ValueError("Active contract history requires selected trading dates")
-            return self._config.trading_from, self._config.trading_to
+            return self._config.trading_range
         return contract_history_range(expiry, self._config.contract_history_days)
 
     def _download_active_contract(self, symbol: str, expiry: str, contract: str, start: str, end: str):
