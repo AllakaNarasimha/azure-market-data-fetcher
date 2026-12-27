@@ -28,7 +28,7 @@ import re
 import sys
 from datetime import date
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -62,50 +62,81 @@ def _watchlist(symbols: list[str] | None) -> list[str]:
     return symbols or EnvConfig.watchlist_symbols()
 
 
-def _log_request_count(calls_before) -> None:
-    calls = request_logger.count_requests(PATHS.request_log) - calls_before
-    logging.info("HTTP requests this run: %d %s (log: %s)", sum(calls.values()), dict(calls), PATHS.request_log)
-
-
 class LocalDownloads:
     """The downloads this runner does itself, with the real Fyers client and the local candle cache plugged in.
 
-    Paths and collaborators are read from this module at call time, so tests and `_init_local_env` can swap them.
+    Every collaborator can be passed in. One left out falls back to this module's current value, looked up at
+    call time, so `_init_local_env` and the module-level wrappers keep working unchanged.
     """
+
+    def __init__(
+        self,
+        paths: ResultsPaths | None = None,
+        client_factory: Callable[[], Any] | None = None,
+        candle_history_factory: Callable[[str], Any] | None = None,
+        show_report: Callable[..., None] | None = None,
+    ):
+        self._paths = paths
+        self._client_factory = client_factory
+        self._candle_history_factory = candle_history_factory
+        self._show_report = show_report
+
+    @property
+    def paths(self) -> ResultsPaths:
+        return self._paths or PATHS
+
+    def _client(self):
+        return (self._client_factory or (lambda: BrokerAuth().get_fyers_client()))()
+
+    def _candle_history(self, cache_dir) -> Any:
+        return (self._candle_history_factory or LocalCandleHistory)(cache_dir)
+
+    def _report(self, config: HistoryOptionDataConfig) -> None:
+        args = (config.symbols, config.from_month, config.to_month)
+        if self._show_report is not None:
+            self._show_report(*args)
+        elif self._paths is None:
+            show_greeks_report(*args)
+        else:
+            show_greeks_report(*args, paths=self.paths)
+
+    def _log_request_count(self, calls_before) -> None:
+        calls = request_logger.count_requests(self.paths.request_log) - calls_before
+        logging.info("HTTP requests this run: %d %s (log: %s)", sum(calls.values()), dict(calls), self.paths.request_log)
 
     def history(self, symbols: list[str] | None, years: float, cache_dir: str | None) -> bool:
         """Download 1-minute candles for the last `years` years into the local candle cache. True if all symbols succeeded."""
-        with acquire_download_locks(cache_dir or PATHS.history_cache_dir):
+        cache_dir = cache_dir or self.paths.history_cache_dir
+        with acquire_download_locks(cache_dir):
             symbols = _watchlist(symbols)
-            calls_before = request_logger.count_requests(PATHS.request_log)
-            failed = LocalCandleHistory(cache_dir or PATHS.history_cache_dir).sync(symbols, years)
+            calls_before = request_logger.count_requests(self.paths.request_log)
+            failed = self._candle_history(cache_dir).sync(symbols, years)
             logging.info("Done. %d ok, %d failed%s", len(symbols) - len(failed), len(failed), f": {failed}" if failed else "")
-            _log_request_count(calls_before)
+            self._log_request_count(calls_before)
             return not failed
 
     def option_chain_data(self, config: HistoryOptionDataConfig) -> bool:
         """Run HistoryOptionDataFetcher against the real Fyers client and the local candle cache."""
-        history_dir = PATHS.history_cache_dir
+        history_dir = self.paths.history_cache_dir
         directories = (config.output_dir, history_dir) if config.fetch_underlying else (config.output_dir,)
         with acquire_download_locks(*directories):
             fetcher = HistoryOptionDataFetcher(
-                BrokerAuth().get_fyers_client(),
-                underlying_candles=LocalCandleHistory(history_dir),
+                self._client(),
+                underlying_candles=self._candle_history(history_dir),
                 symbol_resolver=_to_fyers_symbol,
                 active_contracts=load_active_contracts,
             )
-            calls_before = request_logger.count_requests(PATHS.request_log)
+            calls_before = request_logger.count_requests(self.paths.request_log)
             logging.info("Plan for this run (from the files saved so far):")
-            show_greeks_report(config.symbols, config.from_month, config.to_month)
+            self._report(config)
             self._ensure_lot_sizes(config.symbols)
             result = fetcher.get_option_chain_data(config)
-            _log_request_count(calls_before)
-            show_greeks_report(config.symbols, config.from_month, config.to_month)  # the status after this run
+            self._log_request_count(calls_before)
+            self._report(config)  # the status after this run
             return result.ok
 
-    @staticmethod
-    def _ensure_lot_sizes(symbols: tuple[str, ...]) -> None:
-        lot_sizes = LotSizeStore(PATHS.lot_size_dir)
+    def _ensure_lot_sizes(self, symbols: tuple[str, ...]) -> None:
+        lot_sizes = LotSizeStore(self.paths.lot_size_dir)
         for symbol in symbols:
             if not lot_sizes.ensure(_to_fyers_symbol(symbol)):
                 logging.warning("Lot size of %s could not be saved; the viewer shows it without lot size", symbol)
@@ -175,10 +206,11 @@ def build_option_data_config(args) -> HistoryOptionDataConfig:
     )
 
 
-def _reports() -> reports.DownloadReports:
+def _reports(paths: ResultsPaths | None = None) -> reports.DownloadReports:
+    paths = paths or PATHS
     return reports.DownloadReports(
-        OptionDataStore(PATHS.option_data_dir), PATHS.option_data_dir, PATHS.history_cache_dir,
-        PATHS.catalog_file, PATHS.greeks_report_file,
+        OptionDataStore(paths.option_data_dir), paths.option_data_dir, paths.history_cache_dir,
+        paths.catalog_file, paths.greeks_report_file,
     )
 
 
@@ -187,9 +219,12 @@ def show_catalog(symbols: list[str] | None = None) -> None:
     _reports().log_catalog(_to_fyers_symbol(s) for s in _watchlist(symbols))
 
 
-def show_greeks_report(symbols: list[str] | None = None, from_month: str | None = None, to_month: str | None = None) -> None:
+def show_greeks_report(
+    symbols: list[str] | None = None, from_month: str | None = None, to_month: str | None = None,
+    *, paths: ResultsPaths | None = None,
+) -> None:
     """Print, per expiry month, what a download would do and write the per-expiry detail to results/greeks_report.csv."""
-    _reports().log_greeks_report((_to_fyers_symbol(s) for s in _watchlist(symbols)), from_month, to_month)
+    _reports(paths).log_greeks_report((_to_fyers_symbol(s) for s in _watchlist(symbols)), from_month, to_month)
 
 
 def _init_local_env(change_directory: bool = True) -> None:

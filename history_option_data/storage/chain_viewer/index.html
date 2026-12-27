@@ -103,6 +103,22 @@
     <div id="strategy-results"></div>
   </section>
 </main>
-<script src="/static/app.js"></script>
+<script>
+// Older running servers only serve app.js, so keep its classic version as a fallback.
+fetch("/static/main.js", { cache: "no-store" }).then(response => {
+  if (!response.ok && response.status !== 404) throw new Error(`Viewer script check failed: ${response.status}`);
+  const script = document.createElement("script");
+  script.src = response.ok ? "/static/main.js" : "/static/app.js?compat=1";
+  if (response.ok) script.type = "module";
+  script.onerror = () => {
+    console.error("Unable to load the option chain viewer script.");
+    document.getElementById("message").textContent = "Unable to load the option chain viewer script.";
+  };
+  document.body.appendChild(script);
+}).catch(error => {
+  console.error(error);
+  document.getElementById("message").textContent = "Unable to load the option chain viewer script.";
+});
+</script>
 </body>
 </html>

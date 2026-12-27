@@ -1,4 +1,5 @@
 import sqlite3
+from collections import Counter
 import os
 import subprocess
 import sys
@@ -428,17 +429,17 @@ def test_viewer_locks_block_local_runner_downloads_with_custom_paths(tmp_path, m
     from local_runner import run_local
 
     store, underlying = tmp_path / "custom-store", tmp_path / "custom-underlying"
-    monkeypatch.setattr(run_local, "PATHS", replace(run_local.PATHS, history_cache_dir=underlying))
+    downloads = run_local.LocalDownloads(paths=replace(run_local.PATHS, history_cache_dir=underlying))
     queue = DownloadQueue(store, underlying, lambda *args: None, start_worker=False)
     try:
         with pytest.raises(RuntimeError, match="Another download worker"):
-            run_local.download_history(["NIFTY"], cache_dir=str(underlying))
+            downloads.history(["NIFTY"], 1, str(underlying))
         with pytest.raises(RuntimeError, match="Another download worker"):
-            run_local.download_option_chain_data(HistoryOptionDataConfig(
+            downloads.option_chain_data(HistoryOptionDataConfig(
                 symbols=("NIFTY",), output_dir=str(store), fetch_underlying=False,
             ))
         with pytest.raises(RuntimeError, match="Another download worker"):
-            run_local.download_option_chain_data(HistoryOptionDataConfig(
+            downloads.option_chain_data(HistoryOptionDataConfig(
                 symbols=("NIFTY",), output_dir=str(tmp_path / "other-store"),
             ))
     finally:
@@ -459,10 +460,9 @@ def test_local_history_locks_custom_cache_until_runner_exits(tmp_path, monkeypat
                 DownloadQueue(store, underlying, lambda *args: None, start_worker=False)
             return []
 
-    monkeypatch.setattr(run_local, "LocalCandleHistory", Source)
-    monkeypatch.setattr(run_local.request_logger, "count_requests", lambda path: 0)
-    monkeypatch.setattr(run_local, "_log_request_count", lambda count: None)
-    assert run_local.download_history(["NIFTY"], cache_dir=str(underlying))
+    monkeypatch.setattr(run_local.request_logger, "count_requests", lambda path: Counter())
+    downloads = run_local.LocalDownloads(candle_history_factory=Source)
+    assert downloads.history(["NIFTY"], 1, str(underlying))
     queue = DownloadQueue(store, underlying, lambda *args: None, start_worker=False)
     queue.close()
 
@@ -475,13 +475,14 @@ def test_local_option_download_locks_custom_store_and_underlying(tmp_path, monke
 
     store, underlying = tmp_path / "custom-store", tmp_path / "underlying"
     events = []
-    monkeypatch.setattr(run_local, "PATHS", replace(run_local.PATHS, history_cache_dir=underlying))
-    monkeypatch.setattr(run_local, "BrokerAuth", lambda: SimpleNamespace(get_fyers_client=lambda: object()))
-    monkeypatch.setattr(run_local, "LocalCandleHistory", lambda path: object())
-    monkeypatch.setattr(run_local.request_logger, "count_requests", lambda path: 0)
-    monkeypatch.setattr(run_local, "_log_request_count", lambda count: None)
-    monkeypatch.setattr(run_local, "show_greeks_report", lambda *args: events.append("report"))
+    monkeypatch.setattr(run_local.request_logger, "count_requests", lambda path: Counter())
     monkeypatch.setattr(run_local, "LotSizeStore", lambda path: SimpleNamespace(ensure=lambda symbol: True))
+    downloads = run_local.LocalDownloads(
+        paths=replace(run_local.PATHS, history_cache_dir=underlying),
+        client_factory=object,
+        candle_history_factory=lambda path: object(),
+        show_report=lambda *args: events.append("report"),
+    )
 
     class Fetcher:
         def __init__(self, *args, **kwargs):
@@ -495,10 +496,80 @@ def test_local_option_download_locks_custom_store_and_underlying(tmp_path, monke
             return SimpleNamespace(ok=ok)
 
     monkeypatch.setattr(run_local, "HistoryOptionDataFetcher", Fetcher)
-    assert run_local.download_option_chain_data(HistoryOptionDataConfig(symbols=("NIFTY",), output_dir=str(store))) is ok
+    assert downloads.option_chain_data(HistoryOptionDataConfig(symbols=("NIFTY",), output_dir=str(store))) is ok
     assert events == ["report", "download", "report"]
     queue = DownloadQueue(store, underlying, lambda *args: None, start_worker=False)
     queue.close()
+
+
+def test_local_option_download_default_report_uses_injected_paths(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import pandas as pd
+    from history_option_data import HistoryOptionDataConfig
+    from local_runner import run_local
+
+    custom = run_local.ResultsPaths.under(tmp_path / "custom")
+    custom.root.mkdir()
+    default = run_local.ResultsPaths.under(tmp_path / "default")
+    default.root.mkdir()
+    monkeypatch.setattr(run_local, "PATHS", default)
+    seen = []
+
+    def coverage(store, symbol):
+        seen.append((store.root, symbol))
+        return [{
+            "symbol": symbol, "month": "2026-01", "history_source": "expired",
+            "options": 1, "with_greeks": 0, "without_greeks": 1, "no_data": 0, "not_downloaded": 0,
+        }]
+
+    class Fetcher:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get_option_chain_data(self, config):
+            return SimpleNamespace(ok=True)
+
+    monkeypatch.setattr(run_local.reports.catalog, "greeks_coverage", coverage)
+    monkeypatch.setattr(run_local, "HistoryOptionDataFetcher", Fetcher)
+    monkeypatch.setattr(run_local, "LotSizeStore", lambda path: SimpleNamespace(ensure=lambda symbol: True))
+    monkeypatch.setattr(run_local.request_logger, "count_requests", lambda path: Counter())
+    downloads = run_local.LocalDownloads(paths=custom, client_factory=object, candle_history_factory=lambda path: object())
+
+    assert downloads.option_chain_data(HistoryOptionDataConfig(
+        symbols=("NIFTY",), output_dir=str(custom.option_data_dir), from_month="2026-01", to_month="2026-01",
+    ))
+    assert seen == [(custom.option_data_dir, "NSE:NIFTY50-INDEX")] * 2
+    assert pd.read_csv(custom.greeks_report_file)["action"].tolist() == ["download"]
+    assert not default.greeks_report_file.exists()
+
+
+def test_local_option_download_keeps_module_report_callback(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from history_option_data import HistoryOptionDataConfig
+    from local_runner import run_local
+
+    calls = []
+
+    class Fetcher:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get_option_chain_data(self, config):
+            return SimpleNamespace(ok=True)
+
+    paths = run_local.ResultsPaths.under(tmp_path)
+    monkeypatch.setattr(run_local, "PATHS", paths)
+    monkeypatch.setattr(run_local, "HistoryOptionDataFetcher", Fetcher)
+    monkeypatch.setattr(run_local, "BrokerAuth", lambda: SimpleNamespace(get_fyers_client=object))
+    monkeypatch.setattr(run_local, "LocalCandleHistory", lambda path: object())
+    monkeypatch.setattr(run_local, "LotSizeStore", lambda path: SimpleNamespace(ensure=lambda symbol: True))
+    monkeypatch.setattr(run_local.request_logger, "count_requests", lambda path: Counter())
+    monkeypatch.setattr(run_local, "show_greeks_report", lambda *args: calls.append(args))
+
+    assert run_local.download_option_chain_data(HistoryOptionDataConfig(
+        symbols=("NIFTY",), output_dir=str(paths.option_data_dir), from_month="2026-01", to_month="2026-01",
+    ))
+    assert calls == [(("NIFTY",), "2026-01", "2026-01")] * 2
 
 
 @pytest.fixture

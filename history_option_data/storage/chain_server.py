@@ -37,7 +37,12 @@ from schedulers.market_calendar import MarketCalendar
 from utils.env_config import EnvConfig
 
 VIEWER_DIR = Path(__file__).with_name("chain_viewer")
-STATIC_TYPES = {"/static/style.css": "text/css; charset=utf-8", "/static/app.js": "text/javascript; charset=utf-8"}
+STATIC_CONTENT_TYPES = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8"}
+# Every stylesheet and script in the viewer folder is served under /static/; nothing else in it is.
+STATIC_TYPES = {
+    f"/static/{path.name}": STATIC_CONTENT_TYPES[path.suffix]
+    for path in sorted(VIEWER_DIR.iterdir()) if path.suffix in STATIC_CONTENT_TYPES
+}
 DEFAULT_PORT = 8765
 SYMBOL_PRIORITY = {to_fyers_symbol(name): index for index, name in enumerate(("NIFTY", "BANKNIFTY"))}
 

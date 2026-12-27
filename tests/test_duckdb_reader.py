@@ -460,14 +460,44 @@ def test_viewer_serves_page_with_its_static_files(reader, store):
     try:
         with urllib.request.urlopen(f"{base}/", timeout=2) as response:
             page = response.read().decode("utf-8")
-        assert '<script src="/static/app.js">' in page and 'href="/static/style.css"' in page
-        for name, content_type in (("style.css", "text/css"), ("app.js", "text/javascript")):
+        assert 'href="/static/style.css"' in page
+        assert '"/static/main.js"' in page and '"/static/app.js?compat=1"' in page
+        assert 'id="download-form"' in page and 'id="strategy-form"' in page
+        modules = ("app.js", "main.js", "shared.js", "chain.js", "downloader.js", "strategy.js")
+        for name, content_type in (("style.css", "text/css"), *((module, "text/javascript") for module in modules)):
             with urllib.request.urlopen(f"{base}/static/{name}", timeout=2) as response:
                 assert response.headers.get_content_type() == content_type
                 assert response.read()
         with pytest.raises(urllib.error.HTTPError) as error:
             urllib.request.urlopen(f"{base}/static/../chain_server.py", timeout=2)
         assert error.value.code == 404
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+        api.close()
+
+
+def test_viewer_serves_classic_fallback_to_previous_static_whitelist(reader, store, monkeypatch):
+    import history_option_data.storage.chain_server as chain_server
+
+    monkeypatch.setattr(chain_server, "STATIC_TYPES", {
+        "/static/style.css": "text/css; charset=utf-8",
+        "/static/app.js": "text/javascript; charset=utf-8",
+    })
+    api = ChainApi(reader, OptionChainView(reader), store)
+    server = HTTPServer(("127.0.0.1", 0), make_handler(api))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    try:
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(f"{base}/static/main.js", timeout=2)
+        assert error.value.code == 404
+        with urllib.request.urlopen(f"{base}/static/app.js", timeout=2) as response:
+            script = response.read().decode("utf-8")
+        assert "loadSymbols().catch(fail)" in script
+        assert 'import ' not in script
     finally:
         server.shutdown()
         thread.join()
