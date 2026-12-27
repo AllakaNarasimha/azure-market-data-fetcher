@@ -8,7 +8,8 @@ from history_option_data.models.config import HistoryOptionDataConfig
 from history_option_data.clients.rate_limited_client import RateLimitedFyersClient
 from history_option_data.clients.interfaces import ActiveContractSource, FyersOptionDataApi, UnderlyingCandleSource
 from history_option_data.steps.download_steps import (
-    ContractCandlesStep, ContractListStep, DownloadStep, ExpiryDatesStep, UnderlyingCandlesStep,
+    ContractCandlesStep, ContractListStep, DownloadStep, ExpiryDatesStep, PlanCallback, ProgressCallback,
+    UnderlyingCandlesStep,
 )
 from history_option_data.storage.store import OptionDataStore
 
@@ -48,8 +49,8 @@ class HistoryOptionDataFetcher:
         today: Callable[[], date] = date.today,
         on_step: Callable[[str], None] = lambda _: None,
         active_contracts: ActiveContractSource | None = None,
-        on_expiry_progress: Callable[[str, str, int, int, int], None] = lambda *_: None,
-        on_expiry_plan: Callable[[str, list[dict]], None] = lambda *_: None,
+        on_expiry_progress: ProgressCallback = lambda *_: None,
+        on_expiry_plan: PlanCallback = lambda *_: None,
     ):
         self._api = api
         self._underlying = underlying_candles
@@ -84,13 +85,7 @@ class HistoryOptionDataFetcher:
             if step is expiry_dates:
                 for symbol in symbols:
                     if symbol not in result.failed[step.name]:
-                        expiries = expiry_dates.expiries_in_window(symbol)
-                        if config.trading_range is None:
-                            expiries = [e for e in expiries if e < today.isoformat()
-                                        and (config.from_month is None or e[:7] >= config.from_month)
-                                        and (config.to_month is None or e[:7] <= config.to_month)]
-                            if config.latest_expiries:
-                                expiries = expiries[-config.latest_expiries:]
+                        expiries = expiry_dates.plan_expiries(symbol)
                         self._on_expiry_plan(symbol, [{"expiry": e, "state": "pending"} for e in expiries])
         self._on_step(candles.name)
         self._run_in_batches(candles, fyers_symbols, result)

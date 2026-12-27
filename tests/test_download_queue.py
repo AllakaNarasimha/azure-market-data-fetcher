@@ -4,6 +4,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -427,7 +428,7 @@ def test_viewer_locks_block_local_runner_downloads_with_custom_paths(tmp_path, m
     from local_runner import run_local
 
     store, underlying = tmp_path / "custom-store", tmp_path / "custom-underlying"
-    monkeypatch.setattr(run_local, "HISTORY_CACHE_DIR", underlying)
+    monkeypatch.setattr(run_local, "PATHS", replace(run_local.PATHS, history_cache_dir=underlying))
     queue = DownloadQueue(store, underlying, lambda *args: None, start_worker=False)
     try:
         with pytest.raises(RuntimeError, match="Another download worker"):
@@ -474,7 +475,7 @@ def test_local_option_download_locks_custom_store_and_underlying(tmp_path, monke
 
     store, underlying = tmp_path / "custom-store", tmp_path / "underlying"
     events = []
-    monkeypatch.setattr(run_local, "HISTORY_CACHE_DIR", underlying)
+    monkeypatch.setattr(run_local, "PATHS", replace(run_local.PATHS, history_cache_dir=underlying))
     monkeypatch.setattr(run_local, "BrokerAuth", lambda: SimpleNamespace(get_fyers_client=lambda: object()))
     monkeypatch.setattr(run_local, "LocalCandleHistory", lambda path: object())
     monkeypatch.setattr(run_local.request_logger, "count_requests", lambda path: 0)
@@ -504,10 +505,13 @@ def test_local_option_download_locks_custom_store_and_underlying(tmp_path, monke
 def local_report_runner(tmp_path, monkeypatch):
     from local_runner import run_local
 
-    monkeypatch.setattr(run_local, "OPTION_DATA_DIR", tmp_path / "options")
-    monkeypatch.setattr(run_local, "HISTORY_CACHE_DIR", tmp_path / "underlying")
-    monkeypatch.setattr(run_local, "CATALOG_FILE", tmp_path / "catalog.json")
-    monkeypatch.setattr(run_local, "GREEKS_REPORT_FILE", tmp_path / "greeks.csv")
+    monkeypatch.setattr(run_local, "PATHS", replace(
+        run_local.PATHS,
+        option_data_dir=tmp_path / "options",
+        history_cache_dir=tmp_path / "underlying",
+        catalog_file=tmp_path / "catalog.json",
+        greeks_report_file=tmp_path / "greeks.csv",
+    ))
 
     def unexpected_broker():
         pytest.fail("Saved-data reports must not authenticate with the broker")
@@ -543,11 +547,11 @@ def test_local_catalog_report_preserves_json_shape_and_configured_paths(local_re
     monkeypatch.setattr(runner.reports.catalog, "contract_coverage", contract_coverage)
     runner.show_catalog(["NIFTY", "VEDL"])
     symbols = ["NSE:NIFTY50-INDEX", "NSE:VEDL-EQ"]
-    assert json.loads(runner.CATALOG_FILE.read_text(encoding="utf-8")) == {
+    assert json.loads(runner.PATHS.catalog_file.read_text(encoding="utf-8")) == {
         symbol: {"candles": candles, "expiry_dates": dates, "contracts": contracts} for symbol in symbols
     }
     assert calls == [
-        (kind, runner.HISTORY_CACHE_DIR if kind == "candles" else runner.OPTION_DATA_DIR, symbol)
+        (kind, runner.PATHS.history_cache_dir if kind == "candles" else runner.PATHS.option_data_dir, symbol)
         for symbol in symbols for kind in ("candles", "dates", "contracts")
     ]
 
@@ -574,14 +578,14 @@ def test_local_greeks_report_preserves_actions_csv_and_monthly_totals(local_repo
     ]
 
     def coverage(store, actual_symbol):
-        assert store.root == runner.OPTION_DATA_DIR
+        assert store.root == runner.PATHS.option_data_dir
         assert actual_symbol == symbol
         return rows
 
     monkeypatch.setattr(runner.reports.catalog, "greeks_coverage", coverage)
     with caplog.at_level(logging.INFO):
         runner.show_greeks_report(["NIFTY"], "2026-01", "2026-02")
-    saved = pd.read_csv(runner.GREEKS_REPORT_FILE)
+    saved = pd.read_csv(runner.PATHS.greeks_report_file)
     assert saved.to_dict("records") == [{**row, "action": case[4]} for row, case in zip(rows, cases)]
     assert "2026-01  with     2  without     3  not downloaded     0  no data     0  -> download" in caplog.text
 
@@ -592,9 +596,9 @@ def test_local_reports_preserve_empty_results_and_surface_read_errors(local_repo
     runner = local_report_runner
     monkeypatch.setattr(runner, "_watchlist", lambda symbols: [])
     runner.show_catalog([])
-    assert json.loads(runner.CATALOG_FILE.read_text(encoding="utf-8")) == {}
+    assert json.loads(runner.PATHS.catalog_file.read_text(encoding="utf-8")) == {}
     runner.show_greeks_report([])
-    assert not runner.GREEKS_REPORT_FILE.exists()
+    assert not runner.PATHS.greeks_report_file.exists()
     assert "No contract lists saved under" in caplog.text
     monkeypatch.setattr(runner, "_watchlist", lambda symbols: ["NIFTY"])
 

@@ -16,7 +16,7 @@ verify here is what gets deployed.
     python local_runner/run_local.py greeks-report --from-month 2024-01 --to-month 2024-03  # what a download of that period would do (no broker calls)
     python local_runner/run_local.py option-chain-data --from-month 2024-01 --to-month 2024-03  # download only that period
 
-Defaults to TEST_MODE=true; local output goes under the user's OneDrive `oidata/results/` folder.
+Defaults to TEST_MODE=true; local output goes under the results root (see `results_paths.py`).
 Pass --prod to run without TEST_MODE. Any variable already set in the shell wins over
 local.settings.json.
 """
@@ -42,44 +42,12 @@ from history_option_data.storage.download_queue import acquire_download_locks  #
 from history_option_data.storage.lot_size import LotSizeStore, underlying_name  # noqa: E402
 from local_runner import expiry_discovery, reports, request_logger  # noqa: E402
 from local_runner.candle_history import LocalCandleHistory  # noqa: E402
-from utils.cache_utils import RESULTS_DIR_ENV  # noqa: E402
+from local_runner.results_paths import ResultsPaths  # noqa: E402
 from utils.env_config import EnvConfig  # noqa: E402
 
 HISTORY_YEARS = 3.0
-# Keep local downloads and reports in the user's OneDrive-synced folder.
-DEFAULT_RESULTS_ROOT = Path.home() / "OneDrive - AVEVA Solutions Limited" / "oidata" / "results"
-RESULTS_ROOT = Path(os.environ.get(RESULTS_DIR_ENV) or DEFAULT_RESULTS_ROOT)
-REQUEST_LOG = RESULTS_ROOT / "logs" / "http_requests.log"
-# Output layout, so the folders can be managed separately:
-#   local_runner/  underlying candle download (this runner only)
-#   contracts/     option-chain data of expired contracts (see history_option_data/storage/layout.py)
-#   lot-sizes/     lot size per underlying and expiry, one parquet file per symbol (fetched once)
-#   logs/          http_requests.log, authenticate.log, Fyers SDK logs
-#   tests/         response data of TEST_MODE runs (daily/chain/all/backup)
-#   other/         response data of --prod runs
-# tests/ and other/ are routed by the app through LOCAL_RESULTS_DIR (set in _init_local_env).
-HISTORY_CACHE_DIR = RESULTS_ROOT / "local_runner" / "history"
-OPTION_DATA_DIR = RESULTS_ROOT / "contracts" / "expiry-data"
-LOT_SIZE_DIR = RESULTS_ROOT / "lot-sizes"
-CATALOG_FILE = RESULTS_ROOT / "catalog.json"
-GREEKS_REPORT_FILE = RESULTS_ROOT / "greeks_report.csv"
-TEST_MODE_CACHE_DIR = RESULTS_ROOT / "tests" / "market_data_cache"
-NORMAL_CACHE_DIR = RESULTS_ROOT / "other" / "market_data_cache"
-
-
-def _configure_results_paths() -> None:
-    global RESULTS_ROOT, REQUEST_LOG, HISTORY_CACHE_DIR, OPTION_DATA_DIR, LOT_SIZE_DIR
-    global CATALOG_FILE, GREEKS_REPORT_FILE, TEST_MODE_CACHE_DIR, NORMAL_CACHE_DIR
-
-    RESULTS_ROOT = Path(os.environ.get(RESULTS_DIR_ENV) or DEFAULT_RESULTS_ROOT)
-    REQUEST_LOG = RESULTS_ROOT / "logs" / "http_requests.log"
-    HISTORY_CACHE_DIR = RESULTS_ROOT / "local_runner" / "history"
-    OPTION_DATA_DIR = RESULTS_ROOT / "contracts" / "expiry-data"
-    LOT_SIZE_DIR = RESULTS_ROOT / "lot-sizes"
-    CATALOG_FILE = RESULTS_ROOT / "catalog.json"
-    GREEKS_REPORT_FILE = RESULTS_ROOT / "greeks_report.csv"
-    TEST_MODE_CACHE_DIR = RESULTS_ROOT / "tests" / "market_data_cache"
-    NORMAL_CACHE_DIR = RESULTS_ROOT / "other" / "market_data_cache"
+# Replaced by `_init_local_env` once local.settings.json has been loaded.
+PATHS = ResultsPaths.from_environment(ROOT)
 
 
 def load_local_settings() -> None:
@@ -95,8 +63,8 @@ def _watchlist(symbols: list[str] | None) -> list[str]:
 
 
 def _log_request_count(calls_before) -> None:
-    calls = request_logger.count_requests(REQUEST_LOG) - calls_before
-    logging.info("HTTP requests this run: %d %s (log: %s)", sum(calls.values()), dict(calls), REQUEST_LOG)
+    calls = request_logger.count_requests(PATHS.request_log) - calls_before
+    logging.info("HTTP requests this run: %d %s (log: %s)", sum(calls.values()), dict(calls), PATHS.request_log)
 
 
 class LocalDownloads:
@@ -107,25 +75,26 @@ class LocalDownloads:
 
     def history(self, symbols: list[str] | None, years: float, cache_dir: str | None) -> bool:
         """Download 1-minute candles for the last `years` years into the local candle cache. True if all symbols succeeded."""
-        with acquire_download_locks(cache_dir or HISTORY_CACHE_DIR):
+        with acquire_download_locks(cache_dir or PATHS.history_cache_dir):
             symbols = _watchlist(symbols)
-            calls_before = request_logger.count_requests(REQUEST_LOG)
-            failed = LocalCandleHistory(cache_dir or HISTORY_CACHE_DIR).sync(symbols, years)
+            calls_before = request_logger.count_requests(PATHS.request_log)
+            failed = LocalCandleHistory(cache_dir or PATHS.history_cache_dir).sync(symbols, years)
             logging.info("Done. %d ok, %d failed%s", len(symbols) - len(failed), len(failed), f": {failed}" if failed else "")
             _log_request_count(calls_before)
             return not failed
 
     def option_chain_data(self, config: HistoryOptionDataConfig) -> bool:
         """Run HistoryOptionDataFetcher against the real Fyers client and the local candle cache."""
-        directories = (config.output_dir, HISTORY_CACHE_DIR) if config.fetch_underlying else (config.output_dir,)
+        history_dir = PATHS.history_cache_dir
+        directories = (config.output_dir, history_dir) if config.fetch_underlying else (config.output_dir,)
         with acquire_download_locks(*directories):
             fetcher = HistoryOptionDataFetcher(
                 BrokerAuth().get_fyers_client(),
-                underlying_candles=LocalCandleHistory(HISTORY_CACHE_DIR),
+                underlying_candles=LocalCandleHistory(history_dir),
                 symbol_resolver=_to_fyers_symbol,
                 active_contracts=load_active_contracts,
             )
-            calls_before = request_logger.count_requests(REQUEST_LOG)
+            calls_before = request_logger.count_requests(PATHS.request_log)
             logging.info("Plan for this run (from the files saved so far):")
             show_greeks_report(config.symbols, config.from_month, config.to_month)
             self._ensure_lot_sizes(config.symbols)
@@ -136,7 +105,7 @@ class LocalDownloads:
 
     @staticmethod
     def _ensure_lot_sizes(symbols: tuple[str, ...]) -> None:
-        lot_sizes = LotSizeStore(LOT_SIZE_DIR)
+        lot_sizes = LotSizeStore(PATHS.lot_size_dir)
         for symbol in symbols:
             if not lot_sizes.ensure(_to_fyers_symbol(symbol)):
                 logging.warning("Lot size of %s could not be saved; the viewer shows it without lot size", symbol)
@@ -196,11 +165,11 @@ def build_option_data_config(args) -> HistoryOptionDataConfig:
     """From --config (a HistoryOptionDataConfig JSON) when given, otherwise from the command-line options."""
     if args.config:
         values = json.loads(Path(args.config).read_text(encoding="utf-8"))
-        values.setdefault("output_dir", str(OPTION_DATA_DIR))
+        values.setdefault("output_dir", str(PATHS.option_data_dir))
         values.setdefault("symbols", _watchlist(None))
         return HistoryOptionDataConfig.from_dict(values)
     return HistoryOptionDataConfig(
-        symbols=tuple(_watchlist(args.symbols)), years=args.years, output_dir=str(OPTION_DATA_DIR),
+        symbols=tuple(_watchlist(args.symbols)), years=args.years, output_dir=str(PATHS.option_data_dir),
         latest_expiries=args.latest_expiries, from_month=args.from_month, to_month=args.to_month,
         expiry_batch_size=args.batch_size, parallel_calls=args.parallel_calls, fetch_underlying=not args.skip_underlying,
     )
@@ -208,7 +177,8 @@ def build_option_data_config(args) -> HistoryOptionDataConfig:
 
 def _reports() -> reports.DownloadReports:
     return reports.DownloadReports(
-        OptionDataStore(OPTION_DATA_DIR), OPTION_DATA_DIR, HISTORY_CACHE_DIR, CATALOG_FILE, GREEKS_REPORT_FILE,
+        OptionDataStore(PATHS.option_data_dir), PATHS.option_data_dir, PATHS.history_cache_dir,
+        PATHS.catalog_file, PATHS.greeks_report_file,
     )
 
 
@@ -233,11 +203,12 @@ def _init_local_env(change_directory: bool = True) -> None:
         pass
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     load_local_settings()
-    _configure_results_paths()
+    global PATHS
+    PATHS = ResultsPaths.from_environment(ROOT)
     os.environ.pop("WEBSITE_SITE_NAME", None)  # guarantees the local code path (no blob upload)
-    RESULTS_ROOT.mkdir(parents=True, exist_ok=True)
-    os.environ["LOCAL_RESULTS_DIR"] = str(RESULTS_ROOT)
-    request_logger.install(REQUEST_LOG)  # local runs only; the deployed app never imports this
+    PATHS.root.mkdir(parents=True, exist_ok=True)
+    os.environ["LOCAL_RESULTS_DIR"] = str(PATHS.root)
+    request_logger.install(PATHS.request_log)  # local runs only; the deployed app never imports this
 
 
 def run_stock_history_only() -> bool:
@@ -280,7 +251,7 @@ def main() -> int:
         return 0 if download_option_chain_data(build_option_data_config(args)) else 1
 
     FunctionAppJobs().run(args.job)
-    logging.info("Response data folder: %s", NORMAL_CACHE_DIR if args.prod else TEST_MODE_CACHE_DIR)
+    logging.info("Response data folder: %s", PATHS.normal_cache_dir if args.prod else PATHS.test_mode_cache_dir)
     return 0
 
 

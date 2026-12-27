@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Option chain</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<nav class="tabs" role="tablist" aria-label="Application sections">
+  <button id="tab-chain" type="button" role="tab" aria-selected="true" aria-controls="panel-chain">Option Chain Viewer</button>
+  <button id="tab-download" type="button" role="tab" aria-selected="false" aria-controls="panel-download" tabindex="-1">Downloader</button>
+  <button id="tab-strategy" type="button" role="tab" aria-selected="false" aria-controls="panel-strategy" tabindex="-1">Strategy Runner</button>
+</nav>
+<main>
+  <section id="panel-chain" role="tabpanel" aria-labelledby="tab-chain">
+    <header>
+      <label>Symbol <select id="symbol"></select></label>
+      <label>Day <select id="day"></select></label>
+      <label>Expiry <select id="expiry"></select></label>
+      <label>Time <select id="time"></select></label>
+      <button id="prev" title="Previous (Left arrow)">&lt;</button>
+      <button id="next" title="Next (Right arrow)">&gt;</button>
+      <label>Step (min) <input type="number" id="interval" min="1" max="390" value="1" style="width: 60px"></label>
+      <label>Strikes each side <select id="each"><option>5</option><option selected>10</option><option>20</option><option value="0">All</option></select></label>
+      <label>Greeks <input type="checkbox" id="greeks"></label>
+    </header>
+    <div id="message"></div>
+    <div id="chain"></div>
+  </section>
+  <section id="panel-download" class="downloads" role="tabpanel" aria-labelledby="tab-download" hidden>
+    <h2 id="download-title">Download option data</h2>
+    <form id="download-form" class="download-form">
+      <label>Symbol <select id="download-symbol" required></select></label>
+      <div class="date-field">
+        <div class="date-control"><label for="download-start">From trading date
+          <input id="download-start" type="text" placeholder="YYYY-MM-DD" pattern="\d{4}-\d{2}-\d{2}" aria-describedby="holiday-note" required disabled>
+        </label><button id="download-start-picker" type="button" aria-label="Choose from trading date" aria-expanded="false" aria-controls="download-start-calendar" disabled>Calendar</button></div>
+        <div id="download-start-calendar" class="calendar" role="group" aria-label="From trading date calendar" hidden></div>
+      </div>
+      <div class="date-field">
+        <div class="date-control"><label for="download-end">To trading date
+          <input id="download-end" type="text" placeholder="YYYY-MM-DD" pattern="\d{4}-\d{2}-\d{2}" aria-describedby="holiday-note" required disabled>
+        </label><button id="download-end-picker" type="button" aria-label="Choose to trading date" aria-expanded="false" aria-controls="download-end-calendar" disabled>Calendar</button></div>
+        <div id="download-end-calendar" class="calendar" role="group" aria-label="To trading date calendar" hidden></div>
+      </div>
+      <label><input id="retry-missing-greeks" type="checkbox"> Retry options with missing Greeks</label>
+      <label><input id="force-retry-greeks" type="checkbox" disabled> Retry again after no improvement</label>
+      <button id="check-availability" type="button" disabled>Check availability</button>
+      <button id="queue-download" type="submit" disabled>Queue download</button>
+    </form>
+    <div class="download-form">
+      <label>Greek availability: strikes each side of ATM
+        <input id="availability-strikes" type="number" min="0" step="1" value="20" required aria-describedby="availability-note">
+      </label>
+    </div>
+    <p id="availability-note">Greek availability uses the ATM strike at each candle time. This setting does not limit downloads or retries. Downloads include all actual expiries through To + 99 days. Check availability discovers expiries for each date's 99-day window; it may contact Fyers. Active History has no historical Greeks. No-improvement and not-provided counts are included in options without Greeks.</p>
+    <p id="holiday-note">Weekends and known NSE holidays are disabled. Holiday information is incomplete outside 2024-2026 and may not include special trading sessions.</p>
+    <p id="download-message" role="status" aria-live="polite"></p>
+    <div id="availability" class="download-table" role="region" aria-label="Availability results" tabindex="0"></div>
+    <h3>Download queue</h3>
+    <div id="jobs" class="download-table" role="region" aria-label="Download queue" tabindex="0"></div>
+    <h3>Broker calls by execution date (India time)</h3>
+    <p>Option-history attempts only. Older totals counted successful calls and have unknown dates.</p>
+    <div id="broker-call-summary" class="download-table" role="region" aria-label="Broker calls by execution date" tabindex="0"></div>
+    <h3>Expiry plan</h3>
+    <p>Each row shows processing for one expiry. Processed contracts can include no-data results, so processing does not guarantee candles were saved.</p>
+    <div id="job-expiries" class="download-table" role="region" aria-label="Expiry plan" tabindex="0"></div>
+  </section>
+  <section id="panel-strategy" class="strategy" role="tabpanel" aria-labelledby="tab-strategy" hidden>
+    <h2>Strategy Runner</h2>
+    <p>Run a historical mark-to-market calculation using saved candles. No orders are placed. Quantity is in units, not lots; costs and slippage are not included.</p>
+    <p>ATM, OTM and ITM selectors use the latest available underlying price and traded strikes at entry. Minutes without a closing price for every leg are omitted.</p>
+    <p>Conditional entries use a completed candle and enter on the next available candle. P&amp;L and net delta use legs already open before the signal candle. Missing inputs do not trigger a condition.</p>
+    <form id="strategy-form">
+      <div class="strategy-form">
+        <label>Symbol <select id="strategy-symbol" required></select></label>
+        <label>Trading day <input id="strategy-day" type="date" required></label>
+        <label>Expiry <select id="strategy-expiry" required disabled aria-describedby="strategy-expiry-note"></select></label>
+        <label>Entry time <input id="strategy-entry" type="time" value="09:15" required></label>
+        <label>End time <input id="strategy-end" type="time" value="15:30" required></label>
+        <label>Entry price <select id="strategy-price"><option value="close">Candle close</option><option value="open">Candle open</option></select></label>
+      </div>
+      <h3>Option legs</h3>
+      <div id="strategy-legs"></div>
+      <button id="add-leg" type="button">Add leg</button>
+      <button id="run-strategy" type="submit" disabled>Run strategy</button>
+    </form>
+    <p id="strategy-expiry-note" role="status" aria-live="polite"></p>
+    <template id="strategy-leg-template">
+      <div class="strategy-leg">
+        <div class="strategy-leg-fields">
+        <label>Strike or selector <input class="leg-strike" placeholder="24000 or ATM" required></label>
+        <label>Option type <select class="leg-type"><option value="CE">Call (CE)</option><option value="PE">Put (PE)</option></select></label>
+        <label>Side <select class="leg-side"><option value="buy">Buy</option><option value="sell">Sell</option></select></label>
+        <label>Quantity in units <input class="leg-quantity" type="number" min="1" step="1" value="1" required></label>
+        <button class="remove-leg" type="button">Remove leg</button>
+        </div>
+        <button class="add-leg-conditions" type="button">Add entry conditions</button>
+        <div class="leg-conditions"></div>
+      </div>
+    </template>
+    <p id="strategy-message" role="status" aria-live="polite"></p>
+    <div id="strategy-results"></div>
+  </section>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>

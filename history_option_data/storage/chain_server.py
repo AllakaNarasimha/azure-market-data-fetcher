@@ -32,12 +32,13 @@ from history_option_data.storage.download_queue import DownloadQueue, validate_r
 from history_option_data.storage.lot_size import fyers_lot_size, lot_size_is_today_value
 from history_option_data.storage.option_chain_view import DEFAULT_STRIKES_EACH_SIDE, OptionChainView
 from history_option_data.storage.store import OptionDataStore
-from history_option_data.storage.strike_selector import Leg, StrikeSelector
+from history_option_data.storage.strategy_legs import parse_legs
 from history_option_data.symbols import to_fyers_symbol
 from schedulers.market_calendar import MarketCalendar
 from utils.env_config import EnvConfig
 
-PAGE = Path(__file__).with_name("chain_viewer.html")
+VIEWER_DIR = Path(__file__).with_name("chain_viewer")
+STATIC_TYPES = {"/static/style.css": "text/css; charset=utf-8", "/static/app.js": "text/javascript; charset=utf-8"}
 DEFAULT_PORT = 8765
 SYMBOL_PRIORITY = {to_fyers_symbol(name): index for index, name in enumerate(("NIFTY", "BANKNIFTY"))}
 
@@ -223,29 +224,7 @@ class ChainApi:
             raise ValueError("The trading day must not be after expiry and end time must follow entry")
         if entry_price not in ("open", "close"):
             raise ValueError("Entry price must be open or close")
-        if not isinstance(legs, list) or not legs:
-            raise ValueError("Add at least one option leg")
-        positions = []
-        conditions = []
-        for leg in legs:
-            if not isinstance(leg, dict):
-                raise ValueError("Each leg must be an object")
-            strike, option_type, side, quantity = (leg.get(key) for key in ("strike", "option_type", "side", "quantity"))
-            if not isinstance(strike, str) or not strike.strip():
-                raise ValueError("Enter a strike or ATM/OTM/ITM selector")
-            strike = strike.strip()
-            if strike.isascii() and strike.isdecimal():
-                resolved_strike = int(strike)
-                if resolved_strike <= 0:
-                    raise ValueError("Strike must be positive")
-            else:
-                resolved_strike = StrikeSelector.parse(strike)
-                if resolved_strike.needs_delta:
-                    raise ValueError("Delta-based strike selection is not supported in the strategy runner")
-            if side not in ("buy", "sell") or not isinstance(quantity, int) or isinstance(quantity, bool) or quantity <= 0:
-                raise ValueError("Choose buy or sell and enter a positive whole-number quantity")
-            positions.append(Leg(resolved_strike, option_type, quantity if side == "buy" else -quantity))
-            conditions.append(leg.get("conditions"))
+        positions, conditions = parse_legs(legs)
         if any(condition is not None for condition in conditions):
             from history_option_data.storage.strategy_conditions import run_conditional_strategy
 
@@ -274,7 +253,9 @@ def make_handler(api: ChainApi):
                 return self._send_json(403, {"error": "Invalid host"})
             url = urlparse(self.path)
             if url.path in ("/", "/index.html"):
-                return self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
+                return self._send(200, (VIEWER_DIR / "index.html").read_bytes(), "text/html; charset=utf-8")
+            if url.path in STATIC_TYPES:
+                return self._send(200, (VIEWER_DIR / Path(url.path).name).read_bytes(), STATIC_TYPES[url.path])
             route = routes.get(url.path)
             if route is None:
                 return self._send_json(404, {"error": f"unknown path {url.path}"})
@@ -303,18 +284,8 @@ def make_handler(api: ChainApi):
                 body = json.loads(self.rfile.read(length))
                 if not isinstance(body, dict):
                     raise ValueError("Expected a JSON object")
-                if parts == ["api", "strategy"]:
-                    api.refresh_if_changed()
-                    result = api.strategy(**body)
-                elif api.queue is None:
-                    raise ValueError("Download queue is not configured")
-                elif parts == ["api", "jobs"]:
-                    result = api.queue.enqueue(body["symbol"], body["start"], body["end"],
-                                               body.get("retry_missing_greeks", False),
-                                               body.get("force_retry_missing_greeks", False))
-                elif len(parts) == 4 and parts[:2] == ["api", "jobs"]:
-                    result = api.queue.control(int(parts[2]), parts[3])
-                else:
+                result = self._post_result(parts, body)
+                if result is None:
                     return self._send_json(404, {"error": "Unknown path"})
                 self._send_json(200, result)
             except (ValueError, TypeError, KeyError, UnicodeDecodeError) as error:
@@ -322,6 +293,22 @@ def make_handler(api: ChainApi):
             except Exception:
                 logging.exception("Option download request failed")
                 self._send_json(500, {"error": "Server error; see server log"})
+
+        @staticmethod
+        def _post_result(parts: list[str], body: dict):
+            """The JSON answer of a POST route, or None when the path is unknown."""
+            if parts == ["api", "strategy"]:
+                api.refresh_if_changed()
+                return api.strategy(**body)
+            if api.queue is None:
+                raise ValueError("Download queue is not configured")
+            if parts == ["api", "jobs"]:
+                return api.queue.enqueue(body["symbol"], body["start"], body["end"],
+                                         body.get("retry_missing_greeks", False),
+                                         body.get("force_retry_missing_greeks", False))
+            if len(parts) == 4 and parts[:2] == ["api", "jobs"]:
+                return api.queue.control(int(parts[2]), parts[3])
+            return None
 
         def _valid_host(self) -> bool:
             return self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
@@ -350,16 +337,15 @@ def _plain(value):
 def _data_paths(store_dir=None, underlying_dir=None) -> tuple[Path, Path]:
     if store_dir is None or underlying_dir is None:
         from local_runner import run_local
+        from local_runner.results_paths import ResultsPaths
 
         if (run_local.ROOT / "local.settings.json").exists():
             run_local.load_local_settings()
         else:
             logging.warning("local.settings.json was not found; using LOCAL_RESULTS_DIR from the environment or the local runner's default")
-        root = Path(os.environ.get(run_local.RESULTS_DIR_ENV) or run_local.DEFAULT_RESULTS_ROOT)
-        if not root.is_absolute():
-            root = run_local.ROOT / root
-        store_dir = store_dir if store_dir is not None else root / "contracts" / "expiry-data"
-        underlying_dir = underlying_dir if underlying_dir is not None else root / "local_runner" / "history"
+        paths = ResultsPaths.from_environment(run_local.ROOT)
+        store_dir = store_dir if store_dir is not None else paths.option_data_dir
+        underlying_dir = underlying_dir if underlying_dir is not None else paths.history_cache_dir
     return Path(store_dir), Path(underlying_dir)
 
 

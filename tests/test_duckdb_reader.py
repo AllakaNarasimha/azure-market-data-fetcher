@@ -12,7 +12,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from history_option_data import OptionDataStore
-from history_option_data.storage.chain_server import ChainApi, _data_paths, build_api, is_running, make_handler, serve
+from history_option_data.storage.chain_server import ChainApi, VIEWER_DIR, _data_paths, build_api, is_running, make_handler, serve
 from history_option_data.storage.download_queue import DownloadQueue
 from history_option_data.storage.duckdb_reader import OptionDataReader
 from history_option_data.storage.layout import symbol_folder
@@ -445,6 +445,36 @@ def test_slow_selector_scan_does_not_block_queue_controls(reader, store, tmp_pat
         api.close()
 
 
+def test_legacy_viewer_page_remains_self_contained():
+    page = VIEWER_DIR.with_name("chain_viewer.html").read_text(encoding="utf-8")
+    assert "<style>" in page and "<script>" in page
+    assert 'id="download-form"' in page and 'id="strategy-form"' in page
+
+
+def test_viewer_serves_page_with_its_static_files(reader, store):
+    api = ChainApi(reader, OptionChainView(reader), store)
+    server = HTTPServer(("127.0.0.1", 0), make_handler(api))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    try:
+        with urllib.request.urlopen(f"{base}/", timeout=2) as response:
+            page = response.read().decode("utf-8")
+        assert '<script src="/static/app.js">' in page and 'href="/static/style.css"' in page
+        for name, content_type in (("style.css", "text/css"), ("app.js", "text/javascript")):
+            with urllib.request.urlopen(f"{base}/static/{name}", timeout=2) as response:
+                assert response.headers.get_content_type() == content_type
+                assert response.read()
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(f"{base}/static/../chain_server.py", timeout=2)
+        assert error.value.code == 404
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+        api.close()
+
+
 def test_holidays_endpoint_uses_market_calendar(reader, store, monkeypatch):
     monkeypatch.setattr("schedulers.market_calendar.MarketCalendar.NSE_HOLIDAYS", ["2026-12-25"])
     api = ChainApi(reader, OptionChainView(reader), store)
@@ -547,13 +577,18 @@ def test_viewer_resolves_relative_results_from_repository_and_uses_runner_fallba
     from local_runner import run_local
 
     monkeypatch.setattr(run_local, "ROOT", tmp_path)
-    monkeypatch.setattr(run_local, "DEFAULT_RESULTS_ROOT", tmp_path / "default")
+    monkeypatch.setattr("local_runner.results_paths.Path.home", lambda: tmp_path / "home")
     monkeypatch.setenv("LOCAL_RESULTS_DIR", "relative-results")
     root = tmp_path / "relative-results"
     assert _data_paths() == (root / "contracts" / "expiry-data", root / "local_runner" / "history")
 
     monkeypatch.delenv("LOCAL_RESULTS_DIR")
-    root = tmp_path / "default"
+    monkeypatch.setenv("OneDriveCommercial", str(tmp_path / "onedrive"))
+    root = tmp_path / "onedrive" / "oidata" / "results"
+    assert _data_paths() == (root / "contracts" / "expiry-data", root / "local_runner" / "history")
+
+    monkeypatch.delenv("OneDriveCommercial")
+    root = tmp_path / "results"
     assert _data_paths() == (root / "contracts" / "expiry-data", root / "local_runner" / "history")
 
 

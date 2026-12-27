@@ -49,7 +49,7 @@ and viewer supply `load_active_contracts`. Other exchanges fail explicitly rathe
 .\.venv\Scripts\python.exe local_runner\run_local.py status [--symbols ...]   # no broker calls; also writes the results catalog
 ```
 
-By default, layout is under `Path.home()/OneDrive - AVEVA Solutions Limited/oidata/results/contracts/expiry-data/`
+By default, layout is under `<results root>/contracts/expiry-data/` (see "Where the response data goes" below)
 (`symbol=<SYMBOL>/year=YYYY/month=M/expiry=YYYY-MM-DD/` partitions):
 
 | Question                            | Data source                                 | Read cost           |
@@ -133,7 +133,7 @@ candle window ends today after the 15:30 close, otherwise yesterday, and skips t
 - Resumable: windows already in the cache are skipped. Output defaults to
   `LOCAL_RESULTS_DIR/local_runner/history` (`--cache-dir` to change), laid out as
   `symbol=<SYMBOL>/interval=1/year=YYYY/month=M/part-0.parquet`. The runner's default
-  `LOCAL_RESULTS_DIR` is the user's OneDrive `oidata/results` folder.
+  `LOCAL_RESULTS_DIR` is described under "Where the response data goes".
   No blob upload.
 - Every outgoing HTTP request (Fyers, Dhan, master-file downloads) is appended to
   `results/logs/http_requests.log` as `time | METHOD | host/path | status | ms | symbol/range | result[s=... code=... message=...]`;
@@ -143,20 +143,22 @@ candle window ends today after the 15:30 close, otherwise yesterday, and skips t
 
 ## Where the response data goes
 
-| Run                                           | Default output under `OneDrive - AVEVA Solutions Limited/oidata/` |
+| Run                                           | Default output under `<results root>/`                            |
 |-----------------------------------------------|-------------------------------------------------------------------|
-| `history` (bulk candles)                      | `results/local_runner/history/`                                   |
-| `daily`, `chain`, `all`, `backup` (TEST_MODE) | `results/tests/market_data_cache/`                                |
-| Same jobs with `--prod`                       | `results/other/market_data_cache/`                                |
-| `option-chain-data`                           | `results/contracts/expiry-data/`                                  |
-| HTTP request log                              | `results/logs/http_requests.log`                                  |
-| Other local logs                              | `results/logs/`                                                   |
+| `history` (bulk candles)                      | `local_runner/history/`                                           |
+| `daily`, `chain`, `all`, `backup` (TEST_MODE) | `tests/market_data_cache/`                                        |
+| Same jobs with `--prod`                       | `other/market_data_cache/`                                        |
+| `option-chain-data`                           | `contracts/expiry-data/`                                          |
+| HTTP request log                              | `logs/http_requests.log`                                          |
+| Other local logs                              | `logs/`                                                           |
 
-Code stays in `local_runner/*.py`; everything a local run writes goes under
-`Path.home()/OneDrive - AVEVA Solutions Limited/oidata/results/` by default. The runner sets
-`LOCAL_RESULTS_DIR` from `local.settings.json` (`Values`) or the shell environment, with shell values taking
-precedence. If it is unset, the runner uses the OneDrive folder above. Without the variable (Azure, tests),
-the app's own folders are used.
+Code stays in `local_runner/*.py`; everything a local run writes goes under the results root. The layout
+is defined once in `local_runner/results_paths.py` (`ResultsPaths`). The root is, in order:
+`LOCAL_RESULTS_DIR` (from `local.settings.json` `Values` or the shell, shell wins; a relative value is taken
+from the repository root), else the existing `OneDrive - AVEVA Solutions Limited/oidata/results` folder under
+the user's home directory, else `oidata/results` inside the folder named by the `OneDriveCommercial`
+environment variable, else `results/` in the repository. Without the variable (Azure, tests), the app's own
+folders are used.
 
 All are git-ignored and excluded from the Azure deploy. The runner logs the output path for the selected job.
 

@@ -27,8 +27,9 @@ Start the viewer:
 
 By default, the viewer reads and downloads option data under `LOCAL_RESULTS_DIR\contracts\expiry-data` and underlying
 candles under `LOCAL_RESULTS_DIR\local_runner\history`, using `LOCAL_RESULTS_DIR` from `local.settings.json`.
-As with the local runner, a shell environment value takes precedence; if neither is set, the runner's default OneDrive
-results directory is used. Use `--store` and `--underlying` to override either directory.
+As with the local runner, a shell environment value takes precedence; if neither is set, the runner's default
+results directory is used: an existing legacy OneDrive results folder, then `oidata/results` in the
+`OneDriveCommercial` folder, then `results/` in the repository. Use `--store` and `--underlying` to override either directory.
 Select a symbol and an inclusive trading-date range, then select **Check availability** or **Queue download**.
 The **Downloader** tab keeps downloads and availability checks separate from the **Option Chain Viewer** tab.
 Select **Retry options with missing Greeks** to request saved option contracts again when any Greek value is missing
@@ -170,7 +171,7 @@ yet supported.
 - Expiry dates, contract lists, and manifests are written as local JSON; the shared writer creates parent directories. [store.py:OptionDataStore.save_expiry_dates] [store.py:OptionDataStore.save_contracts] [manifest.py:ExpiryManifest.save] [layout.py:write_json]
 - Lot-size data is saved as local Parquet under `LOCAL_RESULTS_DIR/lot-sizes` or `results/lot-sizes`; the fallback may call the Fyers symbol master. [lot_size.py:default_lot_size_dir] [lot_size.py:LotSizeStore.ensure] [lot_size.py:_master_lot_size]
 - Snapshot methods write local Parquet files. [duckdb_reader.py:OptionDataReader.save_chain_snapshot] [duckdb_reader.py:OptionDataReader.save_day_snapshots]
-- `serve` binds an HTTP server to `127.0.0.1`, can open the browser, and serves the bundled page and JSON routes. [chain_server.py:serve] [chain_server.py:make_handler]
+- `serve` binds an HTTP server to `127.0.0.1`, can open the browser, and serves the bundled page (`chain_viewer/index.html`, `style.css`, `app.js`, under `/static/`) and JSON routes. Strategy leg validation lives in `strategy_legs.py`. [chain_server.py:serve] [chain_server.py:make_handler] [strategy_legs.py:parse_legs]
 
 ## R2/S3 and Local Output Boundary
 

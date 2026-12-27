@@ -1,0 +1,45 @@
+  body { font: 13px/1.4 Segoe UI, Arial, sans-serif; margin: 0; color: #222; background: #f4f5f7; }
+  header { background: #fff; padding: 10px 16px; border-bottom: 1px solid #ddd; display: flex; gap: 14px; align-items: end; flex-wrap: wrap; }
+  label { display: flex; flex-direction: column; font-size: 11px; color: #666; gap: 2px; }
+  select, input, button { font-size: 13px; padding: 4px 8px; }
+  select { min-width: 120px; }
+  main { padding: 12px 16px; overflow: auto; }
+  table { border-collapse: collapse; background: #fff; }
+  th, td { padding: 3px 8px; text-align: right; border-bottom: 1px solid #eee; white-space: nowrap; }
+  th { position: sticky; top: 0; background: #fafafa; border-bottom: 2px solid #ccc; }
+  td.strike, th.strike { text-align: center; font-weight: 600; background: #fafafa; }
+  tr.atm td.strike { background: #ffe9a8; }
+  td.itm { background: #fff8e1; }
+  td.oi { background-image: linear-gradient(var(--c), var(--c)); background-repeat: no-repeat; background-size: var(--w) 100%; }
+  td.call { --c: #cfe8d5; } td.put { --c: #f4cccc; }
+  .up { color: #0a8a3a; } .down { color: #c62828; } .muted { color: #999; }
+  #summary { margin: 0 0 10px; color: #444; }
+  #message { color: #c62828; padding: 10px 0; }
+  .busy { opacity: .5; }
+  .download-form { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
+  .downloads { background: #fff; padding: 10px; margin-bottom: 12px; }
+  .downloads h2 { font-size: 15px; margin: 0 0 8px; }
+  .downloads h3 { font-size: 13px; margin-bottom: 4px; }
+  .downloads td, .downloads th { text-align: left; }
+  .download-table { max-height: min(320px, 50vh); max-width: 100%; overflow: auto; }
+  #jobs td:nth-child(10) { white-space: normal; min-width: 180px; }
+  .downloads button { margin-right: 4px; }
+  .date-field { position: relative; }
+  .date-control { display: flex; align-items: end; gap: 4px; }
+  .date-control input { width: 110px; }
+  .calendar { position: absolute; z-index: 3; background: white; border: 1px solid #888; padding: 8px; }
+  .calendar-header { display: flex; align-items: center; justify-content: space-between; }
+  .calendar th, .calendar td { position: static; text-align: center; padding: 1px; }
+  .calendar td button { min-width: 32px; margin: 0; }
+  [hidden] { display: none !important; }
+  .tabs { display: flex; gap: 4px; background: #fff; padding: 8px 16px 0; border-bottom: 1px solid #ddd; }
+  .tabs button { border: 0; border-bottom: 3px solid transparent; background: transparent; padding: 8px 12px; cursor: pointer; }
+  .tabs button[aria-selected="true"] { border-color: #145da0; color: #145da0; font-weight: 600; }
+  .strategy-form, .strategy-leg { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
+  .strategy-leg { margin: 8px 0; }
+  .strategy-leg { display: block; }
+  .strategy-leg-fields, .condition-rule, .condition-controls { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
+  .condition-group { margin: 8px 0 8px 16px; }
+  .strategy-form input, .strategy-leg input { max-width: 150px; }
+  .strategy { background: #fff; padding: 10px; }
+  .strategy h2 { font-size: 15px; margin: 0 0 8px; }

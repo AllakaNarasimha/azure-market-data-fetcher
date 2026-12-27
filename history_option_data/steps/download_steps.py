@@ -1,4 +1,5 @@
 import logging
+from abc import ABC, abstractmethod
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import date, timedelta
 from typing import Callable, Protocol, Sequence
@@ -6,8 +7,9 @@ from typing import Callable, Protocol, Sequence
 import pandas as pd
 
 from history_option_data.models.config import HistoryOptionDataConfig
-from history_option_data.steps.date_ranges import contract_history_range, expiry_window, missing_expiry_ranges, trading_expiry_window
+from history_option_data.steps.date_ranges import contract_history_range, missing_expiry_ranges
 from history_option_data.steps.expiry_dates import ExpiryDates
+from history_option_data.steps.expiry_scope import ExpiryScope
 from history_option_data.clients.interfaces import ActiveContractSource, FyersOptionDataApi, RangeUnderlyingCandleSource, UnderlyingCandleSource
 from history_option_data.models.manifest import NO_DATA, OK, ExpiryManifest
 from history_option_data.storage.store import OptionDataStore, fingerprint_greek_gaps
@@ -15,6 +17,10 @@ from utils.date_windows import split_date_range
 
 log = logging.getLogger(__name__)
 OPTION_SUFFIXES = ("CE", "PE")
+EXPECTED_STEP_ERRORS = (RuntimeError, ValueError, OSError)
+
+ProgressCallback = Callable[[str, str, int, int, int], None]  # symbol, expiry, processed, total, failed
+PlanCallback = Callable[[str, list[dict]], None]  # symbol, one entry per expiry
 
 
 class DownloadStep(Protocol):
@@ -25,7 +31,7 @@ class DownloadStep(Protocol):
     def run(self, symbols: Sequence[str]) -> list[str]: ...
 
 
-class PerSymbolStep:
+class PerSymbolStep(ABC):
     """Base for stages that work one symbol at a time; a failure of one symbol does not stop the others."""
 
     name = ""
@@ -35,13 +41,16 @@ class PerSymbolStep:
         for symbol in symbols:
             try:
                 self._run_symbol(symbol)
-            except Exception as exc:
+            except EXPECTED_STEP_ERRORS as exc:
                 log.error("%s: %s", symbol, exc)
+                failed.append(symbol)
+            except Exception:  # a failed symbol must not stop the others, but a code bug needs its traceback
+                log.exception("%s: unexpected error", symbol)
                 failed.append(symbol)
         return failed
 
-    def _run_symbol(self, symbol: str) -> None:
-        raise NotImplementedError
+    @abstractmethod
+    def _run_symbol(self, symbol: str) -> None: ...
 
 
 class UnderlyingCandlesStep:
@@ -71,49 +80,50 @@ class ExpiryDatesStep(PerSymbolStep):
         self._api, self._store, self._config = api, store, config
         self._today, self._active_source = today, active_contracts
         self._active: dict[str, dict[str, dict[str, list[str]]]] = {}
-        self._start, self._end = expiry_window(config.years, today)
-        if config.trading_range is not None:
-            first, last = config.trading_range
-            if date.fromisoformat(last) >= today:
-                raise ValueError("trading_to must be before today")
-            self._start, self._end = trading_expiry_window(first, last)
+        self._scope = ExpiryScope(config, today)
 
     def _run_symbol(self, symbol: str) -> None:
         saved = self._store.load_expiry_dates(symbol)
-        historical_end = min(self._end, (self._today - timedelta(days=1)).isoformat())
-        active_fields = {}
-        if self._end >= self._today.isoformat():
-            if self._active_source is None:
-                raise ValueError("Active contract source is not configured for upcoming expiries")
-            active_start = max(self._start, self._today.isoformat())
-            self._active[symbol] = ExpiryDates.contracts_in_window(self._active_source(symbol, active_start, self._end), active_start, self._end)
-            active_fields = ExpiryDates.active_metadata(self._active[symbol], active_start, self._end, self._today)
-        ranges = missing_expiry_ranges(saved, self._start, historical_end)
+        historical_end = min(self._scope.end, (self._today - timedelta(days=1)).isoformat())
+        active_fields = self._discover_active(symbol)
+        ranges = missing_expiry_ranges(saved, self._scope.start, historical_end)
         if not ranges and not active_fields:
             return
-        merged = {kind: set(saved.get(kind, [])) if saved else set() for kind in ("futures", "options")}
-        for range_start, range_end in ranges:
-            for kind, dates in self._fetch(symbol, range_start, range_end).items():
-                merged.setdefault(kind, set()).update(dates)
         self._store.save_expiry_dates(symbol, {
             "symbol": symbol,
-            "from": min(self._start, saved["from"]) if saved else self._start,
+            "from": min(self._scope.start, saved["from"]) if saved else self._scope.start,
             "to": max(historical_end, saved["to"]) if saved else historical_end,
-            **{kind: sorted(dates) for kind, dates in merged.items()},
+            **self._merged_dates(symbol, saved, ranges),
             **active_fields,
         })
         log.info("%s: expiry dates saved (%d window range(s) requested)", symbol, len(ranges))
 
-    def _fetch(self, symbol: str, start: str, end: str) -> dict:
-        return ExpiryDates.fetch(self._api, symbol, start, end, self._config.expiry_dates_window_days)
+    def _discover_active(self, symbol: str) -> dict:
+        """Remembers the upcoming contracts of the window and returns the `active_*` fields to save; empty when there are none to find."""
+        if self._scope.end < self._today.isoformat():
+            return {}
+        if self._active_source is None:
+            raise ValueError("Active contract source is not configured for upcoming expiries")
+        start, end = max(self._scope.start, self._today.isoformat()), self._scope.end
+        self._active[symbol] = ExpiryDates.contracts_in_window(self._active_source(symbol, start, end), start, end)
+        return ExpiryDates.active_metadata(self._active[symbol], start, end, self._today)
+
+    def _merged_dates(self, symbol: str, saved: dict | None, ranges: list[tuple[str, str]]) -> dict[str, list[str]]:
+        """The saved dates plus the newly fetched ones, by kind."""
+        merged = {kind: set(saved.get(kind, [])) if saved else set() for kind in ("futures", "options")}
+        for range_start, range_end in ranges:
+            fetched = ExpiryDates.fetch(self._api, symbol, range_start, range_end, self._config.expiry_dates_window_days)
+            for kind, dates in fetched.items():
+                merged.setdefault(kind, set()).update(dates)
+        return {kind: sorted(dates) for kind, dates in merged.items()}
 
     def expiries_in_window(self, symbol: str) -> list[str]:
         saved = self._store.load_expiry_dates(symbol) or {}
-        every = set(saved.get("options", [])) | set(saved.get("futures", []))
-        if self._config.trading_range is not None:
-            every = {expiry for expiry in every if expiry < self._today.isoformat()} | set(self._active.get(symbol, {}))
-            return sorted(day for day in every if self._start <= day <= self._end)
-        return sorted(day for day in every if day >= self._start)
+        known = set(saved.get("options", [])) | set(saved.get("futures", []))
+        return self._scope.contract_list_expiries(known, self._active.get(symbol, {}))
+
+    def plan_expiries(self, symbol: str) -> list[str]:
+        return self._scope.plan_expiries(self.expiries_in_window(symbol))
 
     def active_contracts(self, symbol: str, expiry: str) -> dict[str, list[str]] | None:
         return self._active.get(symbol, {}).get(expiry)
@@ -152,11 +162,12 @@ class ContractCandlesStep(PerSymbolStep):
 
     def __init__(
         self, api: FyersOptionDataApi, store: OptionDataStore, config: HistoryOptionDataConfig, today: date | None = None,
-        on_progress: Callable[[str, str, int, int, int], None] = lambda *_: None,
-        on_plan: Callable[[str, list[dict]], None] = lambda *_: None,
+        on_progress: ProgressCallback = lambda *_: None,
+        on_plan: PlanCallback = lambda *_: None,
     ):
         self._api, self._store, self._config = api, store, config
         self._today = today or date.today()
+        self._scope = ExpiryScope(config, self._today)
         self._on_progress = on_progress
         self._on_plan = on_plan
         self._planned: set[str] = set()
@@ -173,16 +184,9 @@ class ContractCandlesStep(PerSymbolStep):
         expiries = self._store.expiries_with_contracts(symbol)
         if not expiries:
             raise RuntimeError("no contract lists saved, the contracts step has to run first")
-        if self._config.trading_range is not None:
-            first, last = trading_expiry_window(*self._config.trading_range)
-            discovery = self._store.load_expiry_dates(symbol) or {}
-            active = set(discovery.get("active_options", [])) | set(discovery.get("active_futures", []))
-            expiries = [e for e in expiries if first <= e <= last and (e < self._today.isoformat() or e in active)]
-        else:
-            expiries = [e for e in expiries if e < self._today.isoformat()]
-        expiries = [e for e in expiries if self._config.from_month is None or e[:7] >= self._config.from_month]
-        expiries = [e for e in expiries if self._config.to_month is None or e[:7] <= self._config.to_month]
-        return expiries[-self._config.latest_expiries:] if self._config.latest_expiries else expiries
+        discovery = self._store.load_expiry_dates(symbol) or {}
+        active = set(discovery.get("active_options", [])) | set(discovery.get("active_futures", []))
+        return self._scope.candle_expiries(expiries, active)
 
     def _pending_expiries(self, symbol: str) -> list[str]:
         """Selected expiries whose contracts are not all recorded yet, oldest first."""
