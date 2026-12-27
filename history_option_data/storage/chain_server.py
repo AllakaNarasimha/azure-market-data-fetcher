@@ -43,6 +43,18 @@ STATIC_TYPES = {
     f"/static/{path.name}": STATIC_CONTENT_TYPES[path.suffix]
     for path in sorted(VIEWER_DIR.iterdir()) if path.suffix in STATIC_CONTENT_TYPES
 }
+VENDOR_DIR = VIEWER_DIR / "node_modules"
+# Served under /vendor/ from the npm packages installed in the viewer folder (npm ci).
+VENDOR_ASSETS = (
+    "bootstrap/dist/css/bootstrap.min.css",
+    "bootstrap/dist/js/bootstrap.bundle.min.js",
+    "jquery/dist/jquery.min.js",
+    "bootstrap-table/dist/bootstrap-table.min.css",
+    "bootstrap-table/dist/bootstrap-table.min.js",
+    "bootstrap-table/dist/extensions/filter-control/bootstrap-table-filter-control.min.css",
+    "bootstrap-table/dist/extensions/filter-control/bootstrap-table-filter-control.min.js",
+)
+VENDOR_FILES = {f"/vendor/{Path(asset).name}": VENDOR_DIR / asset for asset in VENDOR_ASSETS}
 DEFAULT_PORT = 8765
 SYMBOL_PRIORITY = {to_fyers_symbol(name): index for index, name in enumerate(("NIFTY", "BANKNIFTY"))}
 
@@ -187,6 +199,13 @@ def make_handler(api: ChainApi):
                 return self._send(200, (VIEWER_DIR / "index.html").read_bytes(), "text/html; charset=utf-8")
             if url.path in STATIC_TYPES:
                 return self._send(200, (VIEWER_DIR / Path(url.path).name).read_bytes(), STATIC_TYPES[url.path])
+            if url.path in VENDOR_FILES:
+                try:
+                    content = VENDOR_FILES[url.path].read_bytes()
+                except FileNotFoundError:
+                    return self._send(503, b"Viewer dependencies are missing; run npm ci in chain_viewer.",
+                                      "text/plain; charset=utf-8")
+                return self._send(200, content, STATIC_CONTENT_TYPES[VENDOR_FILES[url.path].suffix])
             route = routes.get(url.path)
             if route is None:
                 return self._send_json(404, {"error": f"unknown path {url.path}"})

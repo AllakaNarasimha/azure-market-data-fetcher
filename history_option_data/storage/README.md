@@ -19,11 +19,20 @@ This package persists option-chain state and provides Parquet readers, coverage 
 
 ## Download from the viewer
 
-Start the viewer:
+Install the viewer's pinned JavaScript dependencies once, then start the viewer:
 
 ```powershell
+npm ci --prefix .\history_option_data\storage\chain_viewer
 .\.venv\Scripts\python.exe -m history_option_data.storage.chain_server
 ```
+
+The viewer serves Bootstrap, Bootstrap Table, jQuery, and the filter-control extension from the local npm install.
+Run `npm ci` again after the viewer's package lock changes. The Downloader's availability, queue, broker-call summary,
+and expiry plan tables support column sorting and filters. Filter and sort selections remain active during refreshes.
+Node.js 18 or later is required to install and test these dependencies. Run the viewer tests with
+`npm test --prefix .\history_option_data\storage\chain_viewer`.
+If viewer files fail to load after an update, wait for active downloads to finish and restart the viewer.
+If the problem continues, reinstall the dependencies and check the server logs.
 
 By default, the viewer reads and downloads option data under `LOCAL_RESULTS_DIR\contracts\expiry-data` and underlying
 candles under `LOCAL_RESULTS_DIR\local_runner\history`, using `LOCAL_RESULTS_DIR` from `local.settings.json`.
@@ -53,6 +62,8 @@ is selected initially; an existing selection is preserved when the lists refresh
 The end date must be before today for a download, and a range can span at most 3,660 days.
 Configure local Fyers authentication as for the local runner.
 The viewer and downloader use the same selected directories.
+The viewer shares local Fyers rate limits with the runner. Configure the limits and parallel contract workers as
+described in [Local Fyers call limits](../../local_runner/README.md#local-fyers-call-limits).
 
 In the viewer, choose a symbol and Day to list expiries with saved option candles on that day. Expiry day is included,
 but expired contracts and futures-only data are not. Days come from all eligible expiries, not just the selected expiry.
@@ -95,13 +106,15 @@ running expiry show progress alongside the saved-data status. After an availabil
 local files during downloads and when jobs stop, without repeating expiry discovery. Queueing a download without an
 availability check starts a local-only check; use **Check availability** to discover missing expiries.
 The queue also shows each job's calls by execution date and totals across all jobs, using Asia/Kolkata time.
-The dates are when calls were attempted, not the historical trading dates being downloaded. Calls are recorded before
-the four option-history broker methods (`expiry_dates`, `history_underlying_symbols`, `fno_historical_data`, and
+The dates are when calls were attempted, not the historical trading dates being downloaded. After a rate-limit slot
+is granted, calls are recorded immediately before the four option-history broker methods (`expiry_dates`,
+`history_underlying_symbols`, `fno_historical_data`, and
 `history`), including attempts that fail. Other operations, such as underlying-candle sync, active-contract discovery,
 and availability checks, are not included. Older call totals remain visible as **Unknown date** because their execution
 dates were not recorded; older totals counted successful calls only.
 The expiry plan lists each discovered expiry after the discovery stage, including pending, running, processed, failed,
-and previously processed entries. A processed expiry can include no-data contracts, so consult availability for saved
+and previously processed entries. Use **Processing status** to filter the plan; the selection remains active during
+automatic refreshes. A processed expiry can include no-data contracts, so consult availability for saved
 candles. The plan is stored with its job; jobs created before this feature do not have recorded expiry details.
 Its store and underlying directories are locked against other viewer queues and local-runner downloads. Stop the
 viewer before running a local download that uses either directory.
@@ -171,7 +184,7 @@ yet supported.
 - Expiry dates, contract lists, and manifests are written as local JSON; the shared writer creates parent directories. [store.py:OptionDataStore.save_expiry_dates] [store.py:OptionDataStore.save_contracts] [manifest.py:ExpiryManifest.save] [layout.py:write_json]
 - Lot-size data is saved as local Parquet under `LOCAL_RESULTS_DIR/lot-sizes` or `results/lot-sizes`; the fallback may call the Fyers symbol master. [lot_size.py:default_lot_size_dir] [lot_size.py:LotSizeStore.ensure] [lot_size.py:_master_lot_size]
 - Snapshot methods write local Parquet files. [duckdb_reader.py:OptionDataReader.save_chain_snapshot] [duckdb_reader.py:OptionDataReader.save_day_snapshots]
-- `serve` binds an HTTP server to `127.0.0.1`, can open the browser, and serves the bundled page (`chain_viewer/index.html` and `style.css`, plus the ES modules `main.js`, `shared.js`, `chain.js`, `downloader.js` and `strategy.js`, all under `/static/`) and JSON routes. The classic `app.js` and self-contained `chain_viewer.html` remain for servers already running older code. Strategy form validation lives in `strategy_request.py` and the background availability and selector scans in `chain_jobs.py`. [chain_server.py:serve] [chain_server.py:make_handler] [strategy_request.py:StrategyWindow] [strategy_request.py:parse_legs] [chain_jobs.py:AvailabilityChecks] [chain_jobs.py:SelectorScans]
+- `serve` binds an HTTP server to `127.0.0.1`, can open the browser, and serves the bundled page (`chain_viewer/index.html` and `style.css`, plus the ES modules `main.js`, `shared.js`, `chain.js`, `downloader.js` and `strategy.js`, all under `/static/`) and JSON routes. Strategy form validation lives in `strategy_request.py` and the background availability and selector scans in `chain_jobs.py`. [chain_server.py:serve] [chain_server.py:make_handler] [strategy_request.py:StrategyWindow] [strategy_request.py:parse_legs] [chain_jobs.py:AvailabilityChecks] [chain_jobs.py:SelectorScans]
 
 ## R2/S3 and Local Output Boundary
 

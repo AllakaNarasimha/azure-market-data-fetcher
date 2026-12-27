@@ -2,6 +2,7 @@
 from datetime import date, timedelta
 from typing import Callable
 
+from brokers.fyers_rate_limit import load_settings
 from history_option_data.models.config import HistoryOptionDataConfig
 from history_option_data.clients.rate_limited_client import RateLimitedFyersClient
 from history_option_data.steps.date_ranges import missing_expiry_ranges, trading_expiry_window
@@ -36,7 +37,7 @@ class AvailabilityExpiryDiscovery:
         options = set(saved.get("options", []))
         futures = set(saved.get("futures", []))
         if ranges:
-            api = RateLimitedFyersClient(self._api_factory(), HistoryOptionDataConfig(symbols=(symbol,)))
+            api = RateLimitedFyersClient(self._api_factory(), HistoryOptionDataConfig(symbols=(symbol,), **load_settings()))
             for begin, finish in ranges:
                 found = ExpiryDates.fetch(api, symbol, begin, finish, EXPIRY_WINDOW_DAYS, kinds=("options", "futures"))
                 options.update(found.get("options", []))

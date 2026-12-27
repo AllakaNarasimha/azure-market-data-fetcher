@@ -36,6 +36,7 @@ if str(ROOT) not in sys.path:
 
 from brokers.broker_authenticate import BrokerAuth  # noqa: E402
 from brokers.broker_data_manager import FyersSymbolMaster  # noqa: E402
+from brokers.fyers_rate_limit import load_settings  # noqa: E402
 from history_option_data import HistoryOptionDataConfig, HistoryOptionDataFetcher, OptionDataStore  # noqa: E402
 from history_option_data.symbols import to_fyers_symbol as _to_fyers_symbol  # noqa: E402
 from history_option_data.storage.download_queue import acquire_download_locks  # noqa: E402
@@ -194,15 +195,18 @@ def discover_availability_expiries(
 
 def build_option_data_config(args) -> HistoryOptionDataConfig:
     """From --config (a HistoryOptionDataConfig JSON) when given, otherwise from the command-line options."""
+    settings = load_settings()
     if args.config:
-        values = json.loads(Path(args.config).read_text(encoding="utf-8"))
+        values = {**settings, **json.loads(Path(args.config).read_text(encoding="utf-8"))}
         values.setdefault("output_dir", str(PATHS.option_data_dir))
         values.setdefault("symbols", _watchlist(None))
         return HistoryOptionDataConfig.from_dict(values)
+    if args.parallel_calls is not None:
+        settings["parallel_calls"] = args.parallel_calls
     return HistoryOptionDataConfig(
         symbols=tuple(_watchlist(args.symbols)), years=args.years, output_dir=str(PATHS.option_data_dir),
         latest_expiries=args.latest_expiries, from_month=args.from_month, to_month=args.to_month,
-        expiry_batch_size=args.batch_size, parallel_calls=args.parallel_calls, fetch_underlying=not args.skip_underlying,
+        expiry_batch_size=args.batch_size, fetch_underlying=not args.skip_underlying, **settings,
     )
 
 
@@ -265,7 +269,7 @@ def main() -> int:
     parser.add_argument("--latest-expiries", type=int, default=None, help="option-chain-data: contract candles for the latest N expiries only")
     parser.add_argument("--from-month", default=None, help="option-chain-data/greeks-report: only expiries from this month (YYYY-MM)")
     parser.add_argument("--to-month", default=None, help="option-chain-data/greeks-report: only expiries up to this month (YYYY-MM)")
-    parser.add_argument("--parallel-calls", type=int, default=1, help="option-chain-data: contract candle calls made at once (the per-second and per-minute caps still apply)")
+    parser.add_argument("--parallel-calls", type=int, default=None, help="option-chain-data: contract candle calls made at once (defaults to the shared setting)")
     parser.add_argument("--skip-underlying", action="store_true", help="option-chain-data: skip the underlying candles step")
     parser.add_argument("--config", default=None, help="option-chain-data: JSON file with a HistoryOptionDataConfig (replaces the options above)")
     parser.add_argument("--cache-dir", default=None, help="history: output folder, defaults to results/local_runner/history")

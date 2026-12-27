@@ -27,6 +27,23 @@ def state(queue, job_id):
     return next(job for job in queue.jobs() if job["id"] == job_id)
 
 
+@pytest.mark.parametrize("action", ["pause", "terminate"])
+def test_call_report_rejects_a_job_stopped_before_admission(tmp_path, action):
+    from history_option_data.storage.download_queue import DownloadInterrupted
+
+    queue = DownloadQueue(tmp_path / "store", tmp_path / "underlying", lambda *args: None, start_worker=False)
+    try:
+        job_id = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='running' WHERE id=?", (job_id,))
+        queue.control(job_id, action)
+        with pytest.raises(DownloadInterrupted):
+            queue._report(job_id, "history", 1, call_date="2026-01-01")
+        assert state(queue, job_id)["calls"] == 0
+    finally:
+        queue.close()
+
+
 def test_retry_missing_greeks_setting_persists_with_queued_jobs(tmp_path):
     root = tmp_path / "store"
     queue = DownloadQueue(root, tmp_path / "underlying", lambda *args: None, start_worker=False)
@@ -91,6 +108,9 @@ def test_local_download_passes_retry_option_to_fetcher(tmp_path, monkeypatch):
     monkeypatch.setattr(run_local, "_init_local_env", lambda **kwargs: None)
     monkeypatch.setattr(run_local, "BrokerAuth", Auth)
     monkeypatch.setattr(option_download, "HistoryOptionDataFetcher", Fetcher)
+    monkeypatch.setattr(option_download, "load_settings", lambda: {
+        "parallel_calls": 4, "max_calls_per_second": 10, "max_calls_per_minute": 500,
+    })
     option_download.run_download(
         {"symbol": "NIFTY", "start": "2020-01-01", "end": "2020-01-02",
          "retry_missing_greeks": 1, "force_retry_missing_greeks": 1},
@@ -98,6 +118,166 @@ def test_local_download_passes_retry_option_to_fetcher(tmp_path, monkeypatch):
     )
     assert configurations[0].retry_missing_greeks is True
     assert configurations[0].force_retry_missing_greeks is True
+    assert (configurations[0].parallel_calls, configurations[0].max_calls_per_second,
+            configurations[0].max_calls_per_minute) == (4, 10, 500)
+
+
+def _patch_local_download(monkeypatch, auth, fetcher, **settings):
+    from local_runner import option_download, run_local
+
+    monkeypatch.setattr(run_local, "_init_local_env", lambda **kwargs: None)
+    monkeypatch.setattr(run_local, "BrokerAuth", auth)
+    monkeypatch.setattr(option_download, "HistoryOptionDataFetcher", fetcher)
+    monkeypatch.setattr(option_download, "load_settings", lambda: {
+        "parallel_calls": 1, "max_calls_per_second": 1, "max_calls_per_minute": 200, **settings,
+    })
+
+
+def _used_one_second_limiter(tmp_path):
+    from brokers.fyers_rate_limit import SharedCallRateLimiter
+
+    (tmp_path / "fyers-rate-limits.json").write_text('{"max_calls_per_second": 1}', encoding="utf-8")
+    now = [0.0]
+    limiter = SharedCallRateLimiter(tmp_path, lambda: now[0], lambda seconds: now.__setitem__(0, now[0] + seconds))
+    limiter.acquire()
+    return limiter, now
+
+
+def test_local_download_can_interrupt_authentication_rate_wait(tmp_path, monkeypatch):
+    from history_option_data.storage.download_queue import DownloadInterrupted
+    from local_runner import option_download
+
+    limiter, now = _used_one_second_limiter(tmp_path)
+    checks = []
+
+    class Auth:
+        def get_fyers_client(self):
+            limiter.acquire()
+            return object()
+
+    class Fetcher:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get_option_chain_data(self, config):
+            return type("Result", (), {"ok": True})()
+
+    def check():
+        checks.append(True)
+        if len(checks) == 4:
+            raise DownloadInterrupted()
+
+    _patch_local_download(monkeypatch, Auth, Fetcher)
+    with pytest.raises(DownloadInterrupted):
+        option_download.run_download(
+            {"symbol": "NIFTY", "start": "2020-01-01", "end": "2020-01-02"},
+            tmp_path / "store", tmp_path / "underlying", check, lambda *args: None,
+        )
+    assert now[0] == 0.25
+
+
+@pytest.mark.parametrize("cancel_wait", [False, True])
+def test_local_download_records_calls_only_after_shared_wait(tmp_path, monkeypatch, cancel_wait):
+    from types import SimpleNamespace
+
+    from brokers.fyers_rate_limit import SharedFyersClient
+    from history_option_data.storage.download_queue import DownloadInterrupted
+    from local_runner import option_download
+
+    limiter, now = _used_one_second_limiter(tmp_path)
+    checks, reports, broker_calls = [], [], []
+    client = SharedFyersClient(SimpleNamespace(
+        expiry_dates=lambda data: broker_calls.append(now[0]) or {"s": "ok"},
+    ), limiter)
+
+    class Auth:
+        def get_fyers_client(self):
+            return client
+
+    class Fetcher:
+        def __init__(self, wrapped, **kwargs):
+            self.client = wrapped
+
+        def get_option_chain_data(self, config):
+            self.client.expiry_dates({})
+            return SimpleNamespace(ok=True)
+
+    def check():
+        checks.append(True)
+        if cancel_wait and len(checks) == 5:
+            raise DownloadInterrupted()
+
+    _patch_local_download(monkeypatch, Auth, Fetcher)
+    monkeypatch.setattr(option_download, "_broker_call_date", lambda: "2026-01-02" if now[0] >= 1 else "2026-01-01")
+
+    def run():
+        option_download.run_download(
+            {"symbol": "NIFTY", "start": "2020-01-01", "end": "2020-01-02", "calls": 3},
+            tmp_path / "store", tmp_path / "underlying", check,
+            lambda phase, calls, detail=None, call_date=None: reports.append((calls, call_date)),
+        )
+
+    if cancel_wait:
+        with pytest.raises(DownloadInterrupted):
+            run()
+        assert reports == []
+        assert broker_calls == []
+    else:
+        run()
+        assert reports == [(4, "2026-01-02")]
+        assert broker_calls == [1.0]
+
+
+def test_local_download_counts_parallel_failed_attempts_and_retries(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from brokers.fyers_rate_limit import SharedCallRateLimiter, SharedFyersClient
+    from local_runner import option_download
+
+    (tmp_path / "fyers-rate-limits.json").write_text(
+        '{"max_calls_per_second": 20, "max_calls_per_minute": 20}', encoding="utf-8",
+    )
+    attempts, reports = [], []
+
+    def history(data):
+        attempts.append((data["id"], data.get("retry", False)))
+        if data["id"] == 0 and not data.get("retry"):
+            raise OSError("broker unavailable")
+        return {"s": "ok"}
+
+    client = SharedFyersClient(SimpleNamespace(history=history), SharedCallRateLimiter(tmp_path))
+
+    class Auth:
+        def get_fyers_client(self):
+            return client
+
+    class Fetcher:
+        def __init__(self, wrapped, **kwargs):
+            self.client = wrapped
+
+        def get_option_chain_data(self, config):
+            def download(index):
+                try:
+                    self.client.history({"id": index})
+                except OSError:
+                    self.client.history({"id": index, "retry": True})
+
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                list(executor.map(download, range(8)))
+            return SimpleNamespace(ok=True)
+
+    _patch_local_download(
+        monkeypatch, Auth, Fetcher, parallel_calls=4, max_calls_per_second=20, max_calls_per_minute=20,
+    )
+    monkeypatch.setattr(option_download, "_broker_call_date", lambda: "2026-01-02")
+    option_download.run_download(
+        {"symbol": "NIFTY", "start": "2020-01-01", "end": "2020-01-02"},
+        tmp_path / "store", tmp_path / "underlying", lambda: None,
+        lambda phase, calls, detail=None, call_date=None: reports.append((calls, call_date)),
+    )
+    assert reports == [(count, "2026-01-02") for count in range(1, 10)]
+    assert sorted(attempts) == [(0, False), (0, True)] + [(index, False) for index in range(1, 8)]
 
 
 @pytest.mark.parametrize(("action", "final_state"), [("pause", "paused"), ("terminate", "terminated")])
@@ -114,8 +294,8 @@ def test_daily_call_counts_persist_across_dates_and_interruption(tmp_path, actio
         queue._report(job_id, "contract candles", 5, call_date="2026-12-26")
         with pytest.raises(ValueError, match="Invalid daily broker-call report"):
             queue._report(job_id, "contract candles", 7, call_date="2026-12-27")
-        queue.control(job_id, action)
         queue._report(job_id, "contract candles", 6, call_date="2026-12-27")
+        queue.control(job_id, action)
         job = state(queue, job_id)
         assert job["calls"] == 6
         assert job["daily_calls"] == [{"day": "2026-12-26", "calls": 2}, {"day": "2026-12-27", "calls": 1}]

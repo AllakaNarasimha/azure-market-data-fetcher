@@ -6,6 +6,7 @@ from typing import Callable, Sequence
 import pandas as pd
 
 from brokers.broker_data_manager import FyersDataManager
+from brokers.fyers_rate_limit import cancellation_check
 from schedulers.daily_scheduler import DailyScheduler
 from schedulers.market_calendar import MarketCalendar
 from storage.parquet_cache_manager import ParquetCacheManager
@@ -86,7 +87,8 @@ class LocalCandleHistory:
             check()
             logging.info("=== %s ===", symbol)
             scheduler.had_failed_fetch = False
-            results = [scheduler._sync_history_for_symbol(symbol, [window], candle_cache) for window in ranges]
+            with cancellation_check(check):
+                results = [scheduler._sync_history_for_symbol(symbol, [window], candle_cache) for window in ranges]
             if not all(results) or scheduler.had_failed_fetch:
                 failed.append(symbol)
         logging.info("Candles stored under: %s", candle_cache.cache_dir)

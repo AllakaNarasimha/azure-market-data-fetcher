@@ -62,6 +62,7 @@ summary_oi_data.py
 coverage/
 dist/
 build/
+/history_option_data/storage/chain_viewer/node_modules/
 
 # Misc
 authenticate.log

@@ -3,6 +3,9 @@
 <head>
 <meta charset="utf-8">
 <title>Option chain</title>
+<link rel="stylesheet" href="/vendor/bootstrap.min.css">
+<link rel="stylesheet" href="/vendor/bootstrap-table.min.css">
+<link rel="stylesheet" href="/vendor/bootstrap-table-filter-control.min.css">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -12,6 +15,7 @@
   <button id="tab-strategy" type="button" role="tab" aria-selected="false" aria-controls="panel-strategy" tabindex="-1">Strategy Runner</button>
 </nav>
 <main>
+  <p id="viewer-load-error" role="alert" hidden></p>
   <section id="panel-chain" role="tabpanel" aria-labelledby="tab-chain">
     <header>
       <label>Symbol <select id="symbol"></select></label>
@@ -56,15 +60,67 @@
     <p id="availability-note">Greek availability uses the ATM strike at each candle time. This setting does not limit downloads or retries. Downloads include all actual expiries through To + 99 days. Check availability discovers expiries for each date's 99-day window; it may contact Fyers. Active History has no historical Greeks. No-improvement and not-provided counts are included in options without Greeks.</p>
     <p id="holiday-note">Weekends and known NSE holidays are disabled. Holiday information is incomplete outside 2024-2026 and may not include special trading sessions.</p>
     <p id="download-message" role="status" aria-live="polite"></p>
-    <div id="availability" class="download-table" role="region" aria-label="Availability results" tabindex="0"></div>
+    <div id="availability" hidden>
+      <div id="availability-filters" class="download-form">
+        <label>Date <input class="bootstrap-table-filter-control-availabilityDay" type="search"></label>
+        <label>Expiry <input class="bootstrap-table-filter-control-availabilityExpiry" type="search"></label>
+        <label>Status <input class="bootstrap-table-filter-control-availabilityStatus" type="search"></label>
+      </div>
+      <div class="download-table" role="region" aria-label="Availability results" tabindex="0">
+        <table id="availability-table"></table>
+      </div>
+    </div>
     <h3>Download queue</h3>
-    <div id="jobs" class="download-table" role="region" aria-label="Download queue" tabindex="0"></div>
+    <div id="jobs-filters" class="download-form">
+      <label>Job ID <input class="bootstrap-table-filter-control-queueId" type="search"></label>
+      <label>Symbol <input class="bootstrap-table-filter-control-queueSymbol" type="search"></label>
+      <label>State <input class="bootstrap-table-filter-control-queueState" type="search"></label>
+    </div>
+    <div id="jobs" class="download-table" role="region" aria-label="Download queue" tabindex="0">
+      <table id="jobs-table"></table>
+    </div>
     <h3>Broker calls by execution date (India time)</h3>
     <p>Option-history attempts only. Older totals counted successful calls and have unknown dates.</p>
-    <div id="broker-call-summary" class="download-table" role="region" aria-label="Broker calls by execution date" tabindex="0"></div>
+    <p id="broker-call-message" role="status"></p>
+    <div id="broker-call-summary" hidden>
+      <div id="broker-calls-filters" class="download-form">
+        <label>Execution date <input class="bootstrap-table-filter-control-callDay" type="search"></label>
+      </div>
+      <div class="download-table" role="region" aria-label="Broker calls by execution date" tabindex="0">
+        <table id="broker-calls-table"></table>
+      </div>
+    </div>
     <h3>Expiry plan</h3>
     <p>Each row shows processing for one expiry. Processed contracts can include no-data results, so processing does not guarantee candles were saved.</p>
-    <div id="job-expiries" class="download-table" role="region" aria-label="Expiry plan" tabindex="0"></div>
+    <div id="expiry-filters" class="download-form">
+      <label>Job ID
+        <input class="bootstrap-table-filter-control-jobId" type="search">
+      </label>
+      <label>Symbol
+        <input class="bootstrap-table-filter-control-symbol" type="search">
+      </label>
+      <label>Expiry
+        <input class="bootstrap-table-filter-control-expiry" type="search">
+      </label>
+      <label>Processing status
+        <select id="expiry-status" class="bootstrap-table-filter-control-status">
+          <option value="">All statuses</option>
+          <option value="pending">Pending</option>
+          <option value="running">Running</option>
+          <option value="processed">Processed</option>
+          <option value="failed">Failed</option>
+          <option value="already processed">Already processed</option>
+          <option value="not processed">Not processed</option>
+          <option value="pausing">Pausing</option>
+          <option value="terminating">Terminating</option>
+          <option value="Waiting for expiry discovery">Waiting for expiry discovery</option>
+          <option value="Not recorded for this job">Not recorded for this job</option>
+        </select>
+      </label>
+    </div>
+    <div id="job-expiries" class="download-table" role="region" aria-label="Expiry plan" tabindex="0">
+      <table id="expiry-plan-table"></table>
+    </div>
   </section>
   <section id="panel-strategy" class="strategy" role="tabpanel" aria-labelledby="tab-strategy" hidden>
     <h2>Strategy Runner</h2>
@@ -104,21 +160,16 @@
   </section>
 </main>
 <script>
-// Older running servers only serve app.js, so keep its classic version as a fallback.
-fetch("/static/main.js", { cache: "no-store" }).then(response => {
-  if (!response.ok && response.status !== 404) throw new Error(`Viewer script check failed: ${response.status}`);
-  const script = document.createElement("script");
-  script.src = response.ok ? "/static/main.js" : "/static/app.js?compat=1";
-  if (response.ok) script.type = "module";
-  script.onerror = () => {
-    console.error("Unable to load the option chain viewer script.");
-    document.getElementById("message").textContent = "Unable to load the option chain viewer script.";
-  };
-  document.body.appendChild(script);
-}).catch(error => {
-  console.error(error);
-  document.getElementById("message").textContent = "Unable to load the option chain viewer script.";
-});
+function showViewerLoadError() {
+  const notice = document.getElementById("viewer-load-error");
+  notice.textContent = "Unable to load viewer files. Restart the viewer after active downloads finish. If the problem persists, run npm ci in the viewer directory and check the server logs.";
+  notice.hidden = false;
+}
 </script>
+<script defer src="/vendor/jquery.min.js" onerror="showViewerLoadError()"></script>
+<script defer src="/vendor/bootstrap.bundle.min.js" onerror="showViewerLoadError()"></script>
+<script defer src="/vendor/bootstrap-table.min.js" onerror="showViewerLoadError()"></script>
+<script defer src="/vendor/bootstrap-table-filter-control.min.js" onerror="showViewerLoadError()"></script>
+<script type="module" src="/static/main.js" onerror="showViewerLoadError()"></script>
 </body>
 </html>

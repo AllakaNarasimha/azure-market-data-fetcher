@@ -8,6 +8,7 @@ import os
 import tempfile
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Optional
 from urllib.parse import parse_qs, urlparse
@@ -19,6 +20,7 @@ from azure.keyvault.secrets import SecretClient
 from dhanhq import DhanContext, DhanLogin, dhanhq
 from fyers_apiv3 import fyersModel
 
+from brokers.fyers_rate_limit import FyersTimeoutSession, SharedCallRateLimiter, SharedFyersClient, SharedFyersSession
 from utils.blob_utils import BlobSync, BlobUtils
 from utils.cache_utils import local_log_dir
 from utils.env_config import EnvConfig
@@ -318,6 +320,10 @@ class FyersTOTPAuthenticator:
 
     def __init__(self, config: Optional[FyersConfig] = None):
         self.config = config or FyersConfig()
+        self._rate_limiter = SharedCallRateLimiter() if BlobUtils.is_running_locally() else None
+
+    def _slot(self):
+        return self._rate_limiter.slot() if self._rate_limiter is not None else nullcontext()
 
     @staticmethod
     def _b64(value: str) -> str:
@@ -329,11 +335,12 @@ class FyersTOTPAuthenticator:
             raise RuntimeError("FYERS_CLIENT_ID, FYERS_PIN and FYERS_TOTP_SECRET must be configured")
 
         session = requests.Session()
-        resp = session.post(
-            "https://api-t2.fyers.in/vagator/v2/send_login_otp_v2",
-            json={"fy_id": self._b64(cfg.client_id), "app_id": "2"},
-            timeout=10,
-        )
+        with self._slot():
+            resp = session.post(
+                "https://api-t2.fyers.in/vagator/v2/send_login_otp_v2",
+                json={"fy_id": self._b64(cfg.client_id), "app_id": "2"},
+                timeout=10,
+            )
         data = _safe_json(resp, "send_login_otp")
         request_key = data.get("request_key")
         if resp.status_code != 200 or not request_key:
@@ -342,14 +349,15 @@ class FyersTOTPAuthenticator:
         request_key_2 = None
         last_error = None
         for _ in range(3):
-            totp_code = Totp.compute(cfg.totp_secret)
-            if not totp_code:
-                raise RuntimeError("Unable to compute TOTP code for Fyers login")
-            resp = session.post(
-                "https://api-t2.fyers.in/vagator/v2/verify_otp",
-                json={"request_key": request_key, "otp": totp_code},
-                timeout=10,
-            )
+            with self._slot():
+                totp_code = Totp.compute(cfg.totp_secret)
+                if not totp_code:
+                    raise RuntimeError("Unable to compute TOTP code for Fyers login")
+                resp = session.post(
+                    "https://api-t2.fyers.in/vagator/v2/verify_otp",
+                    json={"request_key": request_key, "otp": totp_code},
+                    timeout=10,
+                )
             data = _safe_json(resp, "verify_otp")
             if resp.status_code == 200 and data.get("request_key"):
                 request_key_2 = data["request_key"]
@@ -359,11 +367,12 @@ class FyersTOTPAuthenticator:
         if not request_key_2:
             raise RuntimeError(f"Fyers verify_otp failed: {last_error}")
 
-        resp = session.post(
-            "https://api-t2.fyers.in/vagator/v2/verify_pin_v2",
-            json={"request_key": request_key_2, "identity_type": "pin", "identifier": self._b64(cfg.pin)},
-            timeout=10,
-        )
+        with self._slot():
+            resp = session.post(
+                "https://api-t2.fyers.in/vagator/v2/verify_pin_v2",
+                json={"request_key": request_key_2, "identity_type": "pin", "identifier": self._b64(cfg.pin)},
+                timeout=10,
+            )
         data = _safe_json(resp, "verify_pin")
         session_token = (data.get("data") or {}).get("access_token")
         if resp.status_code != 200 or not session_token:
@@ -383,7 +392,8 @@ class FyersTOTPAuthenticator:
             "response_type": "code",
             "create_cookie": True,
         }
-        resp = session.post("https://api-t1.fyers.in/api/v3/token", json=payload, timeout=10)
+        with self._slot():
+            resp = session.post("https://api-t1.fyers.in/api/v3/token", json=payload, timeout=10)
         data = _safe_json(resp, "token exchange")
         url = data.get("Url")
         if not url:
@@ -408,27 +418,34 @@ class FyersTOTPAuthenticator:
             raise RuntimeError(f"Fyers app credentials not configured; missing: {', '.join(missing)}")
         if app_secret.startswith("@Microsoft.KeyVault"):
             raise RuntimeError("FYERS_APP is an unresolved Key Vault reference; check the app's identity access to the vault")
-        try:
-            session = fyersModel.SessionModel(
-                client_id=app_id,
-                redirect_uri=cfg.callback_url,
-                response_type="code",
-                state="state",
-                secret_key=app_secret,
-                grant_type="authorization_code",
-            )
-            session.set_token(auth_code)
-            result = session.generate_token()
-            access_token = result.get("access_token")
-            if access_token:
-                return access_token
-            logger.warning("Fyers SDK token exchange response: %s", result.get("message", result))
-        except Exception:
-            logger.exception("Fyers SDK token exchange failed")
-
         app_id_hash = hashlib.sha256(f"{app_id}:{app_secret}".encode()).hexdigest()
         payload = {"grant_type": "authorization_code", "appIdHash": app_id_hash, "code": auth_code}
-        resp = requests.post("https://api-t1.fyers.in/api/v3/validate-authcode", json=payload, timeout=10)
+        with self._slot():
+            try:
+                if self._rate_limiter is not None:
+                    result = requests.post(
+                        "https://api-t1.fyers.in/api/v3/validate-authcode", json=payload, timeout=10,
+                    ).json()
+                else:
+                    session = fyersModel.SessionModel(
+                        client_id=app_id,
+                        redirect_uri=cfg.callback_url,
+                        response_type="code",
+                        state="state",
+                        secret_key=app_secret,
+                        grant_type="authorization_code",
+                    )
+                    session.set_token(auth_code)
+                    result = session.generate_token()
+                access_token = result.get("access_token")
+                if access_token:
+                    return access_token
+                logger.warning("Fyers token exchange response: %s", result.get("message", result))
+            except Exception:
+                logger.exception("Fyers token exchange failed")
+
+        with self._slot():
+            resp = requests.post("https://api-t1.fyers.in/api/v3/validate-authcode", json=payload, timeout=10)
         if resp.status_code == 200:
             data = resp.json()
             access_token = data.get("access_token")
@@ -444,16 +461,17 @@ class FyersTOTPAuthenticator:
         raise RuntimeError(f"Fyers token exchange failed: {resp.status_code} {resp.text}{hint}")
 
     def _is_valid(self, raw_token: str) -> bool:
-        try:
-            resp = requests.get(
-                "https://api-t1.fyers.in/api/v3/profile",
-                headers={"Authorization": f"{self.config.app_id}:{raw_token}"},
-                timeout=10,
-            )
-            valid = resp.status_code == 200 and (resp.json() or {}).get("s") == "ok"
-        except Exception as exc:
-            logger.warning("Fyers token validation request failed: %s", exc)
-            return False
+        with self._slot():
+            try:
+                resp = requests.get(
+                    "https://api-t1.fyers.in/api/v3/profile",
+                    headers={"Authorization": f"{self.config.app_id}:{raw_token}"},
+                    timeout=10,
+                )
+                valid = resp.status_code == 200 and (resp.json() or {}).get("s") == "ok"
+            except Exception as exc:
+                logger.warning("Fyers token validation request failed: %s", exc)
+                return False
         if not valid:
             logger.warning("Fyers token validation rejected: status=%s", resp.status_code)
         return valid
@@ -514,13 +532,17 @@ class BrokerAuth:
         client = fyersModel.FyersModel(
             token=token, is_async=False, client_id=cfg.app_id, log_path=str(log_dir)
         )
+        if BlobUtils.is_running_locally():
+            client.service.session.close()
+            client.service.session = FyersTimeoutSession()
+            return SharedFyersClient(client)
         return client
 
     def get_fyers_session(self, force: bool = False) -> requests.Session:
         if self._fyers_auth is None:
             self._fyers_auth = FyersTOTPAuthenticator()
         raw = self._fyers_auth.get_access_token(force=force)
-        session = requests.Session()
+        session = SharedFyersSession() if BlobUtils.is_running_locally() else requests.Session()
         session.headers.update({"Authorization": raw, "Content-Type": "application/json"})
         return session
 

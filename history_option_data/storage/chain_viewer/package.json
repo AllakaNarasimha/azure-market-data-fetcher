@@ -1,0 +1,17 @@
+{
+  "name": "option-chain-viewer",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "bootstrap": "5.3.9",
+    "bootstrap-table": "1.28.0",
+    "jquery": "3.7.1"
+  },
+  "devDependencies": {
+    "jsdom": "26.1.0"
+  }
+}

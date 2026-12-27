@@ -43,6 +43,37 @@ The Fyers client, underlying-candle source and symbol resolver are injected; `re
 per step. Selected ranges that include active expiries also require an `active_contracts` callback; the local runner
 and viewer supply `load_active_contracts`. Other exchanges fail explicitly rather than silently skipping active expiries.
 
+## Local Fyers call limits
+
+The local runner and viewer coordinate Fyers calls through one shared sliding-window limiter. Calls wait when either
+limit is full. In-flight calls count until they finish, and then remain counted for the applicable window. This allows
+parallel calls but can reduce throughput; network delays can still affect when Fyers receives requests. Defaults are
+5 calls per second, 200 calls per minute, and one contract-download worker. To change
+them, create `%LOCALAPPDATA%\azure-market-data-fetcher\fyers-rate-limits.json` on Windows:
+
+```json
+{
+  "max_calls_per_second": 10,
+  "max_calls_per_minute": 500,
+  "parallel_calls": 4
+}
+```
+
+All settings must be positive integers. All participating processes read the same file; omitted settings use their
+defaults. The viewer reads the worker count when a job starts. `--parallel-calls` overrides it for the CLI, and
+`--config` can set per-download limits and workers. A per-download limit can be stricter, but cannot override the
+shared limit. Changing a limit applies to subsequent calls; an existing download can still retain its earlier
+per-download limit until restarted.
+
+The limiter covers local Fyers clients and authentication, including underlying history, availability discovery,
+and retries. It does not cover other Windows users, other machines, older processes started before this change,
+third-party apps, or injected clients that bypass the local broker client. The shared store contains call times,
+not credentials. All accounts using this Windows profile share the same conservative quota. Restart participating
+processes after upgrading, but do not interrupt an active download.
+
+Local Fyers SDK requests use a 10-second connect timeout and a 120-second read timeout. The read timeout limits
+inactivity between received bytes, not the total request duration. Authentication requests use a 10-second timeout.
+
 ## What is already downloaded (and how skipping works)
 
 ```powershell

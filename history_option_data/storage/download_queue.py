@@ -209,6 +209,8 @@ class DownloadQueue:
         with self._guard, self._db:
             row = self._db.execute("SELECT phase, state, calls FROM jobs WHERE id=?", (job_id,)).fetchone()
             if call_date is not None:
+                if self._shutdown.is_set() or row["state"] in ("pause_requested", "terminate_requested"):
+                    raise DownloadInterrupted()
                 try:
                     valid_date = date.fromisoformat(call_date).isoformat() == call_date
                 except (TypeError, ValueError):

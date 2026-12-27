@@ -1,10 +1,15 @@
-import { $, api, fillSymbols, post, table } from "/static/shared.js";
+import { $, api, fillSymbols, post } from "/static/shared.js";
 import { loadSymbols } from "/static/chain.js";
+import { updateExpiryPlan } from "/static/expiry-plan.js";
+import { createDownloadTables } from "/static/download-tables.js";
+import { JobView } from "/static/job-view.js";
 
 function downloadInput() {
   return { symbol: $("download-symbol").value.trim(), start: $("download-start").value, end: $("download-end").value };
 }
 export function downloadError(error) { $("download-message").textContent = error.message; }
+const downloadTables = createDownloadTables((id, action) =>
+  post(`jobs/${id}/${action}`).then(refreshJobs).catch(downloadError));
 let holidays = new Set();
 function utcDate(year, month, day) {
   const date = new Date(0);
@@ -111,10 +116,7 @@ let localRefreshNeeded = false;
 function renderAvailability() {
   if (!availabilityResult) return;
   const input = downloadInput();
-  $("availability").replaceChildren(table(
-    ["Date", "Expiry", "Status", "Underlying", "Options downloaded", "Options with Greeks",
-      "Options without Greeks", "No improvement after retry", "Greeks not provided", "Greek coverage unknown", "ATM window", "Discovery"],
-    availabilityResult.days.flatMap(day => day.expiry_details.length
+  const rows = availabilityResult.days.flatMap(day => day.expiry_details.length
       ? day.expiry_details.map(expiry => {
         const job = currentJobs.find(item => item.state === "running" && item.progress &&
           item.symbol === input.symbol && item.start <= day.day && day.day <= item.end &&
@@ -122,16 +124,21 @@ function renderAvailability() {
         const status = job
           ? `in progress (${job.progress.processed} / ${job.progress.total} contracts processed, ${job.progress.failed} failed; saved: ${expiry.status})`
           : expiry.status;
-        return [day.day, expiry.expiry, status, day.underlying ? "Yes" : "No",
-          `${expiry.options_downloaded} / ${expiry.options_expected ?? "unknown"}`,
-          expiry.options_with_greeks, expiry.options_without_greeks, expiry.options_no_improvement,
-          expiry.options_greeks_not_provided, expiry.options_unknown_greeks,
-          expiry.greek_window_complete ? "Complete" : "Incomplete",
-          day.expiry_discovery_complete ? "Complete" : "Unknown"];
+        return { availabilityDay: day.day, availabilityExpiry: expiry.expiry, availabilityStatus: status,
+          underlying: day.underlying ? "Yes" : "No",
+          downloaded: expiry.options_downloaded, expected: expiry.options_expected,
+          withGreeks: expiry.options_with_greeks, withoutGreeks: expiry.options_without_greeks,
+          noImprovement: expiry.options_no_improvement, notProvided: expiry.options_greeks_not_provided,
+          unknownGreeks: expiry.options_unknown_greeks, window: expiry.greek_window_complete ? "Complete" : "Incomplete",
+          discovery: day.expiry_discovery_complete ? "Complete" : "Unknown" };
       })
-      : [[day.day, "-", day.expiry_discovery_complete ? "No expiries" : "Unknown", day.underlying ? "Yes" : "No",
-        "-", "-", "-", "-", "-", "-", "-", day.expiry_discovery_complete ? "Complete" : "Unknown"]]),
-  ));
+      : [{ availabilityDay: day.day, availabilityExpiry: "-",
+        availabilityStatus: day.expiry_discovery_complete ? "No expiries" : "Unknown",
+        underlying: day.underlying ? "Yes" : "No", downloaded: null, withGreeks: "-", withoutGreeks: "-",
+        noImprovement: "-", notProvided: "-", unknownGreeks: "-", window: "-",
+        discovery: day.expiry_discovery_complete ? "Complete" : "Unknown" }]);
+  downloadTables.availability(rows);
+  $("availability").hidden = false;
 }
 async function checkAvailability(local = false) {
   if (!$("download-form").reportValidity()) return;
@@ -161,72 +168,27 @@ async function checkAvailability(local = false) {
   }
 }
 let previousStates = new Map();
+function renderBrokerCalls(jobs) {
+  const { available, rows } = JobView.callTotals(jobs);
+  const visible = available && rows.length > 0;
+  $("broker-call-summary").hidden = !visible;
+  $("broker-call-message").textContent = !available ? "Daily call counts are unavailable until the viewer is restarted."
+    : visible ? "" : "No broker calls recorded.";
+  if (visible) downloadTables.brokerCalls(rows);
+}
+function hasNewlyFinishedJob(jobs) {
+  return jobs.some(job => previousStates.get(job.id) !== job.state &&
+    ["completed", "paused", "terminated", "failed"].includes(job.state));
+}
+
 export async function refreshJobs() {
   const jobs = await api("jobs");
-  let refreshData = false;
-  const dailyTotals = new Map();
-  let unknownDateCalls = 0, dailyDataAvailable = true;
-  const rows = jobs.map(job => {
-    if (previousStates.get(job.id) !== job.state &&
-        ["completed", "paused", "terminated", "failed"].includes(job.state)) refreshData = true;
-    const actions = document.createElement("span");
-    const options = job.state === "running" ? ["pause", "terminate"] :
-      job.state === "queued" ? ["pause", "terminate"] :
-      job.state === "pause_requested" ? ["terminate"] :
-      job.state === "paused" ? ["resume", "terminate"] : [];
-    options.forEach(action => {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.textContent = action[0].toUpperCase() + action.slice(1);
-      button.setAttribute("aria-label", `${button.textContent} ${job.symbol} job ${job.id}`);
-      button.onclick = () => post(`jobs/${job.id}/${action}`).then(refreshJobs).catch(downloadError);
-      actions.appendChild(button);
-    });
-    const progress = job.state === "running" && job.progress
-      ? `${job.progress.expiry}: ${job.progress.processed} / ${job.progress.total} contracts processed, ${job.progress.failed} failed`
-      : "-";
-    let dailyCalls = "Unavailable; restart viewer";
-    if (Array.isArray(job.daily_calls) && Number.isInteger(job.unknown_date_calls)) {
-      const entries = job.daily_calls.map(item => {
-        dailyTotals.set(item.day, (dailyTotals.get(item.day) || 0) + item.calls);
-        return `${item.day}: ${item.calls}`;
-      });
-      unknownDateCalls += job.unknown_date_calls;
-      if (job.unknown_date_calls) entries.push(`Unknown date: ${job.unknown_date_calls}`);
-      dailyCalls = entries.join(", ") || "-";
-    } else dailyDataAvailable = false;
-    return [job.id, job.symbol, `${job.start} to ${job.end}`, job.retry_missing_greeks ? "Yes" : "No",
-      job.force_retry_missing_greeks ? "Yes" : "No",
-      job.state, job.phase, progress, job.calls, dailyCalls, job.error || "-", actions];
-  });
+  const refreshData = hasNewlyFinishedJob(jobs);
   previousStates = new Map(jobs.map(job => [job.id, job.state]));
   currentJobs = jobs;
-  $("jobs").replaceChildren(table(["ID", "Symbol", "Trading dates", "Retry Greeks", "Force retry", "State", "Stage", "Expiry progress", "Broker calls", "Calls by date (IST)", "Error", "Actions"], rows));
-  if (!dailyDataAvailable) {
-    $("broker-call-summary").textContent = "Daily call counts are unavailable until the viewer is restarted.";
-  } else {
-    const dailyRows = [...dailyTotals].sort(([first], [second]) => first.localeCompare(second));
-    if (unknownDateCalls) dailyRows.push(["Unknown date", unknownDateCalls]);
-    if (dailyRows.length) $("broker-call-summary").replaceChildren(table(["Execution date", "Broker calls"], dailyRows));
-    else $("broker-call-summary").textContent = "No broker calls recorded.";
-  }
-  const expiryRows = jobs.flatMap(job => {
-    if (!job.expiries?.length) {
-      const state = ["queued", "running"].includes(job.state) ? "Waiting for expiry discovery" : "Not recorded for this job";
-      return [[job.id, job.symbol, `${job.start} to ${job.end}`, "-", state, "-", "-"]];
-    }
-    return job.expiries.map(expiry => {
-      let state = expiry.state.replaceAll("_", " ");
-      if (expiry.state === "pending" && ["completed", "failed", "terminated"].includes(job.state)) state = "not processed";
-      if (expiry.state === "running" && job.state === "pause_requested") state = "pausing";
-      if (expiry.state === "running" && job.state === "terminate_requested") state = "terminating";
-      const count = expiry.total == null ? "-" : `${expiry.processed} / ${expiry.total}`;
-      return [job.id, job.symbol, `${job.start} to ${job.end}`, expiry.expiry, state, count, expiry.failed ?? "-"];
-    });
-  });
-  $("job-expiries").replaceChildren(table(
-    ["Job ID", "Symbol", "Trading dates", "Expiry", "Processing status", "Contracts processed", "Failed"], expiryRows,
-  ));
+  downloadTables.jobs(jobs.map(JobView.queueRow));
+  renderBrokerCalls(jobs);
+  updateExpiryPlan(JobView.expiryRows(jobs));
   renderAvailability();
   const input = downloadInput();
   const matchingActiveJob = jobs.some(job => job.symbol === input.symbol &&
@@ -253,7 +215,7 @@ $("retry-missing-greeks").onchange = () => {
   availabilityTicket++;
   availabilityRequest = null;
   availabilityResult = null;
-  $("availability").replaceChildren();
+  $("availability").hidden = true;
 }));
 $("download-form").onsubmit = async event => {
   event.preventDefault();
@@ -275,6 +237,6 @@ export async function loadDownloadSymbols() {
     availabilityTicket++;
     availabilityRequest = null;
     availabilityResult = null;
-    $("availability").replaceChildren();
+    $("availability").hidden = true;
   }
 }

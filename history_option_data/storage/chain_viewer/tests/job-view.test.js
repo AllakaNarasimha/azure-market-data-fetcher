@@ -1,0 +1,47 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { JobView } from "../job-view.js";
+
+const job = (overrides = {}) => ({
+  id: 1, symbol: "NIFTY", start: "2025-01-01", end: "2025-01-02", state: "running", phase: "contracts", calls: 4,
+  daily_calls: [{ day: "2025-01-01", calls: 3 }], unknown_date_calls: 1, ...overrides,
+});
+
+test("actions depend on the job state", () => {
+  assert.deepEqual(JobView.actions("running"), ["pause", "terminate"]);
+  assert.deepEqual(JobView.actions("pause_requested"), ["terminate"]);
+  assert.deepEqual(JobView.actions("paused"), ["resume", "terminate"]);
+  assert.deepEqual(JobView.actions("completed"), []);
+});
+
+test("queue rows summarise progress and calls by date", () => {
+  const row = JobView.queueRow(job({ progress: { expiry: "2025-01-30", processed: 2, total: 5, failed: 1 } }));
+  assert.equal(row.progress, "2025-01-30: 2 / 5 contracts processed, 1 failed");
+  assert.equal(row.dailyCalls, "2025-01-01: 3, Unknown date: 1");
+  assert.equal(row.dates, "2025-01-01 to 2025-01-02");
+  assert.equal(JobView.queueRow(job({ state: "completed" })).progress, "-");
+  assert.equal(JobView.queueRow(job({ daily_calls: undefined })).dailyCalls, "Unavailable; restart viewer");
+});
+
+test("call totals add jobs up by day and flag jobs without daily data", () => {
+  const jobs = [job(), job({ id: 2, daily_calls: [{ day: "2025-01-01", calls: 2 }, { day: "2024-12-31", calls: 1 }] })];
+  assert.deepEqual(JobView.callTotals(jobs), {
+    available: true,
+    rows: [{ callDay: "2024-12-31", calls: 1 }, { callDay: "2025-01-01", calls: 5 }, { callDay: "Unknown date", calls: 2 }],
+  });
+  assert.equal(JobView.callTotals([job(), job({ id: 3, unknown_date_calls: undefined })]).available, false);
+});
+
+test("expiry rows name the state of jobs that have no expiries yet", () => {
+  const rows = JobView.expiryRows([
+    job({ state: "queued" }),
+    job({ id: 2, state: "failed" }),
+    job({ id: 3, state: "failed", expiries: [{ expiry: "2025-01-30", state: "pending", total: 4, processed: 0, failed: 0 }] }),
+    job({ id: 4, state: "terminate_requested", expiries: [{ expiry: "2025-02-06", state: "running", total: null }] }),
+    job({ id: 5, expiries: [{ expiry: "2025-02-13", state: "already_processed", total: 3, processed: 3 }] }),
+  ]);
+  assert.deepEqual(rows.map(row => row.status), [
+    "Waiting for expiry discovery", "Not recorded for this job", "not processed", "terminating", "already processed"]);
+  assert.equal(rows[3].processed, null);
+  assert.equal(rows[4].failed, "-");
+});

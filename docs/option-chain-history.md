@@ -1,8 +1,20 @@
-# Option-chain history: download, storage and viewer
+---
+title: "Option-chain history: download, storage and viewer"
+description: Run local option-chain downloads and the viewer.
+---
+
+## Option-chain history: download, storage and viewer
 
 Local-only tooling (nothing here runs in the deployed Function App). Code lives in `history_option_data/`; the commands are in `local_runner/run_local.py`.
 
 ## Commands
+
+Before starting the viewer by any method, install Node.js 18 or later and run this command from the repository root.
+Run it again when the viewer's package lock changes.
+
+```powershell
+npm ci --prefix .\history_option_data\storage\chain_viewer
+```
 
 ```powershell
 .\.venv\Scripts\python.exe local_runner\run_local.py option-chain-data --years 3 [--symbols ...] [--latest-expiries N] [--batch-size N] [--skip-underlying] [--config my.json]

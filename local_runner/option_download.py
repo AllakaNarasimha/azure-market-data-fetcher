@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Callable
 from zoneinfo import ZoneInfo
 
+from brokers.fyers_rate_limit import SharedFyersClient, cancellation_check, load_settings
 from history_option_data import HistoryOptionDataConfig, HistoryOptionDataFetcher
 
 INDIA_TIME = ZoneInfo("Asia/Kolkata")
@@ -22,7 +23,8 @@ def run_download(job: dict, store: Path, underlying: Path, check: Callable, repo
     check()
     run_local._init_local_env(change_directory=False)
     check()
-    client = run_local.BrokerAuth().get_fyers_client()
+    with cancellation_check(check):
+        client = run_local.BrokerAuth().get_fyers_client()
     phase = "Starting"
     calls = job.get("calls", 0)
     guard = threading.Lock()
@@ -44,15 +46,22 @@ def run_download(job: dict, store: Path, underlying: Path, check: Callable, repo
         with guard:
             report(phase, calls, {"expiries": expiries})
 
+    def record_attempt() -> None:
+        nonlocal calls
+        with guard:
+            check()
+            report(phase, calls + 1, None, _broker_call_date())
+            calls += 1
+
     class CheckedClient:
         def _call(self, name, data):
-            nonlocal calls
             check()
-            method = getattr(client, name)
-            with guard:
-                calls += 1
-                report(phase, calls, None, _broker_call_date())
-            return method(data)
+            with cancellation_check(check):
+                if isinstance(client, SharedFyersClient):
+                    return client.call_with_callback(name, data, record_attempt)
+                method = getattr(client, name)
+                record_attempt()
+                return method(data)
 
         def expiry_dates(self, data):
             return self._call("expiry_dates", data)
@@ -87,6 +96,7 @@ def run_download(job: dict, store: Path, underlying: Path, check: Callable, repo
         symbols=(underlying_symbol,), output_dir=str(store), trading_from=job["start"], trading_to=job["end"],
         retry_missing_greeks=bool(job.get("retry_missing_greeks", False)),
         force_retry_missing_greeks=bool(job.get("force_retry_missing_greeks", False)),
+        **load_settings(),
     )
     fetcher = HistoryOptionDataFetcher(
         CheckedClient(), underlying_candles=run_local.LocalCandleHistory(underlying, check),

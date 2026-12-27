@@ -451,7 +451,13 @@ def test_legacy_viewer_page_remains_self_contained():
     assert 'id="download-form"' in page and 'id="strategy-form"' in page
 
 
-def test_viewer_serves_page_with_its_static_files(reader, store):
+def test_viewer_serves_page_with_its_static_files(reader, store, tmp_path, monkeypatch):
+    from history_option_data.storage.chain_server import VENDOR_FILES
+
+    for url in VENDOR_FILES:
+        asset = tmp_path / url.rsplit("/", 1)[-1]
+        asset.write_bytes(b"test asset")
+        monkeypatch.setitem(VENDOR_FILES, url, asset)
     api = ChainApi(reader, OptionChainView(reader), store)
     server = HTTPServer(("127.0.0.1", 0), make_handler(api))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -461,15 +467,25 @@ def test_viewer_serves_page_with_its_static_files(reader, store):
         with urllib.request.urlopen(f"{base}/", timeout=2) as response:
             page = response.read().decode("utf-8")
         assert 'href="/static/style.css"' in page
-        assert '"/static/main.js"' in page and '"/static/app.js?compat=1"' in page
+        assert '<script type="module" src="/static/main.js"' in page
         assert 'id="download-form"' in page and 'id="strategy-form"' in page
-        modules = ("app.js", "main.js", "shared.js", "chain.js", "downloader.js", "strategy.js")
+        assert 'id="expiry-status"' in page
+        modules = ("main.js", "shared.js", "chain.js", "downloader.js", "download-tables.js", "expiry-plan.js", "strategy.js")
         for name, content_type in (("style.css", "text/css"), *((module, "text/javascript") for module in modules)):
             with urllib.request.urlopen(f"{base}/static/{name}", timeout=2) as response:
                 assert response.headers.get_content_type() == content_type
                 assert response.read()
+        for name in ("bootstrap.min.css", "bootstrap.bundle.min.js", "jquery.min.js", "bootstrap-table.min.css",
+                     "bootstrap-table.min.js", "bootstrap-table-filter-control.min.css",
+                     "bootstrap-table-filter-control.min.js"):
+            with urllib.request.urlopen(f"{base}/vendor/{name}", timeout=2) as response:
+                assert response.headers.get_content_type() == ("text/css" if name.endswith(".css") else "text/javascript")
+                assert response.read()
         with pytest.raises(urllib.error.HTTPError) as error:
             urllib.request.urlopen(f"{base}/static/../chain_server.py", timeout=2)
+        assert error.value.code == 404
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(f"{base}/vendor/package.json", timeout=2)
         assert error.value.code == 404
     finally:
         server.shutdown()
@@ -478,26 +494,19 @@ def test_viewer_serves_page_with_its_static_files(reader, store):
         api.close()
 
 
-def test_viewer_serves_classic_fallback_to_previous_static_whitelist(reader, store, monkeypatch):
-    import history_option_data.storage.chain_server as chain_server
+def test_missing_viewer_dependency_returns_setup_instructions(reader, store, tmp_path, monkeypatch):
+    from history_option_data.storage.chain_server import VENDOR_FILES
 
-    monkeypatch.setattr(chain_server, "STATIC_TYPES", {
-        "/static/style.css": "text/css; charset=utf-8",
-        "/static/app.js": "text/javascript; charset=utf-8",
-    })
+    monkeypatch.setitem(VENDOR_FILES, "/vendor/jquery.min.js", tmp_path / "missing.js")
     api = ChainApi(reader, OptionChainView(reader), store)
     server = HTTPServer(("127.0.0.1", 0), make_handler(api))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    base = f"http://127.0.0.1:{server.server_port}"
     try:
         with pytest.raises(urllib.error.HTTPError) as error:
-            urllib.request.urlopen(f"{base}/static/main.js", timeout=2)
-        assert error.value.code == 404
-        with urllib.request.urlopen(f"{base}/static/app.js", timeout=2) as response:
-            script = response.read().decode("utf-8")
-        assert "loadSymbols().catch(fail)" in script
-        assert 'import ' not in script
+            urllib.request.urlopen(f"http://127.0.0.1:{server.server_port}/vendor/jquery.min.js", timeout=2)
+        assert error.value.code == 503
+        assert b"npm ci" in error.value.read()
     finally:
         server.shutdown()
         thread.join()
