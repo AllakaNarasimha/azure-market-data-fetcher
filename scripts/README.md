@@ -21,6 +21,7 @@ This directory contains manually run diagnostics and Azure Storage utilities. Th
 - [migrate_storage_account.sh:PHASE] defaults to `copy`; cutover, verification, and deletion are separate explicit phases.
 - [check_option_chain_gaps.py:--no-save] skips saving the report Parquet to storage; [check_option_chain_gaps.py:--csv] independently enables a local CSV output.
 - [check_parquet_format.py:check_candles] uses a temporary cache and mocks the blob sync object, so this diagnostic does not upload those sample files.
+- [check_parquet_format.py:FyersDataManager] is called directly, not through `RateLimitedFyersClient`; repeated or scripted runs are not paced against the broker's per-second/per-minute call limits (see [history_option_data/clients/README.md](../history_option_data/clients/README.md)).
 
 ## Side Effects
 

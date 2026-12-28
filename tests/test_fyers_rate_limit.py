@@ -465,6 +465,58 @@ def test_local_token_exchange_falls_back_after_timeout(monkeypatch):
     assert requests_seen[0]["timeout"] == 10
 
 
+@pytest.mark.parametrize("status", [429, 500, 503])
+def test_local_token_exchange_retries_transient_http_error(monkeypatch, status):
+    from brokers import broker_authenticate as auth
+
+    requests_seen = []
+    slots = []
+
+    def post(url, **kwargs):
+        requests_seen.append(kwargs)
+        if len(requests_seen) == 1:
+            return SimpleNamespace(status_code=status, text="temporary failure")
+        return SimpleNamespace(status_code=200, json=lambda: {"access_token": "token"})
+
+    @contextmanager
+    def slot():
+        slots.append(True)
+        yield
+
+    monkeypatch.setattr(auth.BlobUtils, "is_running_locally", lambda: True)
+    monkeypatch.setattr(auth, "SharedCallRateLimiter", lambda: SimpleNamespace(slot=slot))
+    monkeypatch.setattr(auth.requests, "post", post)
+    config = SimpleNamespace(app_id="app-id", app_secret="secret", callback_url="http://localhost")
+
+    assert auth.FyersTOTPAuthenticator(config)._exchange_code("code") == "token"
+    assert len(slots) == 2
+    assert requests_seen[0] == requests_seen[1]
+
+
+@pytest.mark.parametrize(("status", "attempts"), [(400, 1), (503, 2)])
+def test_local_token_exchange_limits_retries_for_http_errors(monkeypatch, status, attempts):
+    from brokers import broker_authenticate as auth
+
+    requests_seen = []
+
+    def post(url, **kwargs):
+        requests_seen.append(kwargs)
+        return SimpleNamespace(status_code=status, text="exchange failed")
+
+    @contextmanager
+    def slot():
+        yield
+
+    monkeypatch.setattr(auth.BlobUtils, "is_running_locally", lambda: True)
+    monkeypatch.setattr(auth, "SharedCallRateLimiter", lambda: SimpleNamespace(slot=slot))
+    monkeypatch.setattr(auth.requests, "post", post)
+    config = SimpleNamespace(app_id="app-id", app_secret="secret", callback_url="http://localhost")
+
+    with pytest.raises(RuntimeError, match=str(status)):
+        auth.FyersTOTPAuthenticator(config)._exchange_code("code")
+    assert len(requests_seen) == attempts
+
+
 def test_shared_session_timeout_releases_its_in_flight_slot(tmp_path, monkeypatch):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 

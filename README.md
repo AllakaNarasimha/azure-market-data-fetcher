@@ -23,6 +23,7 @@ Shared application uploads use Azure Blob Storage through [`BlobSync`](./utils/R
 ## Local Interface & Invariants
 
 * `function_app.py` registers the `health` HTTP route, scheduled daily and backup jobs, conditional backup jobs, and the optional option-chain timer. See `[function_app.py:health]`, `[function_app.py:daily_job]`, `[function_app.py:daily_market_backup]`, and `[function_app.py:option_chain_fetcher]`.
+* The option-chain timer keeps batch starts at least `OPTION_CHAIN_BATCH_SPACING_SECONDS` (1 second) apart to stay under the broker's per-second call limit. See `[function_app.py:OPTION_CHAIN_BATCH_SPACING_SECONDS]`.
 * `app_settings.py` derives timezone, mode, symbols, history defaults, batch size, and the dynamic option-chain schedule from `EnvConfig`. See `[app_settings.py:EnvConfig.load_local_settings]` and `[app_settings.py:DYNAMIC_OPTION_CHAIN_CRON]`.
 * `summary_oi_data.py` provides live-cache and test-cache arrival summaries; optional arguments write CSV results. See `[summary_oi_data.py:generate_stock_arrival_summary]` and `[summary_oi_data.py:generate_test_stock_arrival_summary]`.
 * Test-mode settings select the production schedule only when `RUN_ON_MARKET_HOURS` is enabled. See `[app_settings.py:USE_PROD_SCHEDULE]` and `[function_app.py:DAILY_JOB_CRON]`.

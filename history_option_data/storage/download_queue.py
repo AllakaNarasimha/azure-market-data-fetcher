@@ -18,6 +18,10 @@ class DownloadInterrupted(BaseException):
     pass
 
 
+# States a job passes through before it finishes as 'completed', 'failed' or 'terminated'.
+_ACTIVE_STATES = ("queued", "running", "pause_requested", "paused", "terminate_requested")
+
+
 def validate_request(symbol: str, start: str, end: str, *, historical_only: bool = True) -> tuple[str, str, str]:
     if not isinstance(symbol, str):
         raise ValueError("Invalid symbol")
@@ -116,9 +120,9 @@ class DownloadQueue:
                     PRIMARY KEY (job_id, day)
                 )""")
                 mismatch = self._db.execute(
-                    """SELECT 1 FROM jobs WHERE underlying != ?
-                       AND state IN ('queued','running','pause_requested','paused','terminate_requested') LIMIT 1""",
-                    (str(self.underlying),),
+                    f"""SELECT 1 FROM jobs WHERE underlying != ?
+                       AND state IN ({",".join("?" * len(_ACTIVE_STATES))}) LIMIT 1""",
+                    (str(self.underlying), *_ACTIVE_STATES),
                 ).fetchone()
                 if mismatch:
                     raise RuntimeError("Unfinished downloads use a different underlying directory")
@@ -167,6 +171,16 @@ class DownloadQueue:
             raise ValueError("Force retry requires retry_missing_greeks")
         with self._guard, self._db:
             self._ensure_healthy()
+            # A doubled POST (double-click, client retry) must not enqueue the same download twice;
+            # return the job already in flight instead of starting a redundant duplicate.
+            duplicate = self._db.execute(
+                f"""SELECT * FROM jobs WHERE symbol=? AND start=? AND end=?
+                   AND retry_missing_greeks=? AND force_retry_missing_greeks=?
+                   AND state IN ({",".join("?" * len(_ACTIVE_STATES))}) ORDER BY id DESC LIMIT 1""",
+                (symbol, start, end, retry_missing_greeks, force_retry_missing_greeks, *_ACTIVE_STATES),
+            ).fetchone()
+            if duplicate is not None:
+                return dict(duplicate)
             cursor = self._db.execute(
                 """INSERT INTO jobs (symbol,start,end,underlying,state,phase,retry_missing_greeks,force_retry_missing_greeks)
                    VALUES (?,?,?,?,'queued','Waiting',?,?)""",

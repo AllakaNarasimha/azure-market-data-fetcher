@@ -8,6 +8,17 @@ const FINISHED_STATES = ["completed", "failed", "terminated"];
 
 // Turns the jobs returned by the server into the rows the download tables show. It touches no DOM.
 export class JobView {
+  static queueMessage(job) {
+    switch (job.state) {
+      case "queued": return "Download queued.";
+      case "running": return "A matching download is already running.";
+      case "paused": return "A matching download is paused. Use Resume in the download queue.";
+      case "pause_requested": return "A matching download is pausing. Use Resume after it pauses.";
+      case "terminate_requested": return "A matching download is terminating. Queue again once it has terminated.";
+      default: return `Download job ${job.id} has state: ${job.state}.`;
+    }
+  }
+
   static actions(state) {
     return ACTIONS_BY_STATE[state] ?? [];
   }

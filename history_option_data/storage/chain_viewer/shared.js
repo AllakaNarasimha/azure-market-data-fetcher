@@ -1,5 +1,13 @@
 export const $ = id => document.getElementById(id);
 
+// Escape text pulled from server data before it is interpolated into an HTML template literal
+// (innerHTML), so a symbol/expiry value can never be rendered as live markup.
+const _escaper = document.createElement("div");
+export function escapeHtml(text) {
+  _escaper.textContent = text;
+  return _escaper.innerHTML;
+}
+
 export async function api(path, params = {}) {
   const response = await fetch(`/api/${path}?${new URLSearchParams(params)}`);
   const body = await response.json();

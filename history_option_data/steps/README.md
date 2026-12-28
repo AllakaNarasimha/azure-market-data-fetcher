@@ -22,6 +22,7 @@ This package defines the stages for syncing underlying candles, retrieving expir
 - Expiry-date requests cover only portions not already saved, and saved expiry dates are merged with newly fetched values. [expiry_dates_step.py:ExpiryDatesStep._run_symbol]
 - Failed contract downloads are not recorded as completed outcomes; manifests save progress in a `finally` block so a later run can resume. [contract_candles_step.py:ContractCandlesStep._download_expiry] [models/manifest.py:ExpiryManifest.is_done]
 - Contract candle workers are bounded by configured `parallel_calls`; selected expiry batches are handled by the fetcher until pending work is exhausted or a batch fails. [contract_candles_step.py:ContractCandlesStep._download_expiry] [fetcher.py:HistoryOptionDataFetcher._run_in_batches]
+- Per-call pacing for broker requests made by these steps is enforced by the injected client (see [history_option_data/clients/README.md](../clients/README.md)), not by this package.
 
 ## Side Effects
 

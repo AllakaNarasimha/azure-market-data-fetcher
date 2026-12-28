@@ -73,8 +73,8 @@ def run_conditional_strategy(reader, symbol: str, expiry: str, positions: list, 
         raise ValueError("Duplicate contract candles prevent a reliable strategy calculation")
     states = [{"position": leg, "rule": rule, "status": "waiting", "strike": None, "signal": None,
                "entry": None, "price": None, "missing": 0} for leg, rule in zip(positions, conditions)]
-    known = set()
     rows = []
+    known = set()
 
     def finite(value):
         return value is not None and pd.notna(value) and math.isfinite(float(value))
@@ -101,10 +101,10 @@ def run_conditional_strategy(reader, symbol: str, expiry: str, positions: list, 
         net_delta = sum(candle.delta * state["position"].quantity
                         for state, candle in zip(opened, open_candles)) if deltas_ready else None
         pcr = None
-        if all(key in current and finite(current[key].open_interest) for key in known):
-            call_oi = sum(current[key].open_interest for key in known if key[1] == "CE")
-            put_oi = sum(current[key].open_interest for key in known if key[1] == "PE")
-            if call_oi > 0 and any(key[1] == "PE" for key in known):
+        if known <= current.keys() and all(finite(candle.open_interest) for candle in current.values()):
+            call_oi = sum(candle.open_interest for key, candle in current.items() if key[1] == "CE")
+            put_oi = sum(candle.open_interest for key, candle in current.items() if key[1] == "PE")
+            if call_oi > 0 and any(key[1] == "PE" for key in current):
                 pcr = put_oi / call_oi
         common = {"time": moment.strftime("%H:%M"), "pnl": pnl, "pnl_percent": pnl, "net_delta": net_delta,
                   "premium": sum(abs(state["price"] * state["position"].quantity) for state in opened), "pcr": pcr}

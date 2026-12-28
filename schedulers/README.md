@@ -24,6 +24,7 @@ This package coordinates pre-market history and option-chain collection, in-mark
 - Live collection proceeds only while the market is open and test-mode rules permit it [live_scheduler.py:LiveScheduler._can_collect; scheduler_utils.py:is_market_open; scheduler_utils.py:is_test_mode].
 - Trading-day checks exclude weekends and the configured NSE holiday dates; history windows are split so each segment stays within the requested calendar-span limit [market_calendar.py:MarketCalendar.is_holiday; market_calendar.py:MarketCalendar.get_trading_days_back].
 - A failure processing one symbol is caught and recorded without stopping the remaining daily symbols [daily_scheduler.py:DailyScheduler._run_task].
+- `LiveScheduler.run` does not itself pace batch starts; the timer that invokes it in batches enforces the minimum gap between batch starts (`OPTION_CHAIN_BATCH_SPACING_SECONDS`) [function_app.py:OPTION_CHAIN_BATCH_SPACING_SECONDS].
 
 ## Side Effects
 

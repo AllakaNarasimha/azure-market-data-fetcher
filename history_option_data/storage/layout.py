@@ -12,13 +12,16 @@ contracts are done, so a run decides what to fetch without opening data files or
 """
 import json
 import os
+import re
 import tempfile
-import time
 from pathlib import Path
 from urllib.parse import quote
 
+from utils.file_utils import replace_file
+
 MANIFEST_NAME = "_manifest.json"
 CONTRACTS_FILE = "contracts.json"
+_EXPIRY_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 def symbol_folder(root, symbol: str) -> Path:
@@ -26,6 +29,10 @@ def symbol_folder(root, symbol: str) -> Path:
 
 
 def expiry_folder(root, symbol: str, expiry: str) -> Path:
+    # Every expiry on disk is a plain YYYY-MM-DD date; reject anything else so a slash slipped into
+    # `expiry` (for example from an unvalidated route parameter) can never add extra path segments.
+    if not _EXPIRY_PATTERN.fullmatch(expiry):
+        raise ValueError(f"Invalid expiry date: {expiry!r}")
     year, month, _ = expiry.split("-")
     return symbol_folder(root, symbol) / f"year={year}" / f"month={int(month)}" / f"expiry={expiry}"
 
@@ -42,17 +49,6 @@ def candle_file_name(contract: str) -> str:
 
 def read_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
-
-
-def replace_file(temporary: Path, destination: Path) -> None:
-    for attempt in range(5):
-        try:
-            temporary.replace(destination)
-            return
-        except PermissionError:
-            if os.name != "nt" or attempt == 4:
-                raise
-            time.sleep(0.05 * (attempt + 1))
 
 
 def write_json(path: Path, value, indent: int = 2) -> None:

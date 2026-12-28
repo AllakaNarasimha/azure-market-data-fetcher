@@ -20,6 +20,8 @@ This package authenticates with Dhan and Fyers, resolves broker-specific instrum
 - Dhan market-data calls require `Instrument.security_id`; `_security_id` raises `ValueError` if it is absent. See [broker_data_manager.py:DhanDataManager._security_id].
 - `ExpiryResolver.resolve` gives a supplied monthly selector precedence over the weekly selector; without one, the weekly selector defaults to zero. See [broker_data_manager.py:ExpiryResolver.resolve].
 - Login attempts for each authenticator use a shared `_LoginGate` that serializes access, reuses a recently validated token, and suppresses retries during its failure cooldown. See [broker_authenticate.py:_LoginGate] and [broker_authenticate.py:DhanTOTPAuthenticator.get_access_token] and [broker_authenticate.py:FyersTOTPAuthenticator.get_access_token].
+- Local Fyers authentication, clients, and sessions use a cross-process `SharedCallRateLimiter` to enforce configured per-second and per-minute call caps. Azure clients and sessions do not use this limiter. See [fyers_rate_limit.py:SharedCallRateLimiter] and [broker_authenticate.py:BrokerAuth].
+- Local Fyers token exchange retries once after a request exception or HTTP 429 or 5xx response. Other rejected responses are not retried. See [broker_authenticate.py:FyersTOTPAuthenticator._exchange_code].
 
 ## Side Effects
 

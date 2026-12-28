@@ -1342,6 +1342,25 @@ def test_conditional_strategy_skips_missing_delta_and_pcr_without_stale_values(r
         api.close()
 
 
+def test_conditional_strategy_pcr_stays_unavailable_while_a_known_contract_is_missing(reader, store):
+    response = _contract_response("NSE:NIFTY26D0824000CE", *CONTRACTS["NSE:NIFTY26D0824000CE"])
+    del response["candles"][2]
+    del response["candles"][1]
+    store.save_candles(SYMBOL, EXPIRY, "NSE:NIFTY26D0824000CE", response)
+    reader.clear_cache()
+    api = ChainApi(reader, OptionChainView(reader), store)
+    leg = {"strike": "24100", "option_type": "CE", "side": "buy", "quantity": 1,
+           "conditions": {"operator": "all", "rules": [{"metric": "pcr", "comparison": "gt", "value": 0.75}]}}
+    try:
+        result = api.strategy(symbol=SYMBOL, expiry=EXPIRY, day="2026-12-07", entry_time="09:15",
+                               end_time="09:17", entry_price="close", legs=[leg])
+        assert result["entries"][0]["status"] == "waiting"
+        assert result["entries"][0]["signal"] is None
+        assert result["entries"][0]["missing_minutes"] == 2
+    finally:
+        api.close()
+
+
 def test_conditional_strategy_validates_rules_and_next_candle_time(reader, store):
     api = ChainApi(reader, OptionChainView(reader), store)
     leg = {"strike": "24000", "option_type": "CE", "side": "buy", "quantity": 1}

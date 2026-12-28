@@ -20,6 +20,7 @@ This package defines the interfaces accepted by the downloader and wraps Fyers c
 - Each configured rate window is either disabled with `None` or has a limit of at least one. [call_rate_limiter.py:CallRateLimiter.__init__]
 - The limiter accounts for calls in sliding one-second and one-minute windows, when enabled. [call_rate_limiter.py:CallRateLimiter._seconds_until_free]
 - The client waits for the configured interval before a call and retries responses matching `rate_limit_code` up to `rate_limit_retries`, waiting `rate_limit_wait_seconds` between attempts. [rate_limited_client.py:RateLimitedFyersClient._call]
+- This per-call pacing is separate from, and does not replace, the option-chain timer's own `OPTION_CHAIN_BATCH_SPACING_SECONDS` minimum gap between batch starts. [function_app.py:OPTION_CHAIN_BATCH_SPACING_SECONDS]
 
 ## Side Effects
 

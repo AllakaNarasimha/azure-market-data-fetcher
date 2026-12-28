@@ -20,7 +20,7 @@ _local = threading.local()
 
 
 def rate_limit_directory() -> Path:
-    root = Path(os.environ["LOCALAPPDATA"]) if os.name == "nt" else Path.home() / ".cache"
+    root = Path(os.environ["LOCALAPPDATA"]) if os.name == "nt" and "LOCALAPPDATA" in os.environ else Path.home() / ".cache"
     return root / "azure-market-data-fetcher"
 
 

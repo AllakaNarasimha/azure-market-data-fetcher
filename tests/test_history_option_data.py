@@ -340,6 +340,14 @@ def test_active_history_splits_long_selected_ranges_into_at_most_100_days(tmp_pa
 def test_partition_folders_and_manifest_resume_and_reset(tmp_path):
     assert layout.expiry_folder(tmp_path, SYMBOL, "2026-08-25") == tmp_path / "symbol=NSE%3ANIFTY50-INDEX" / "year=2026" / "month=8" / "expiry=2026-08-25"
 
+
+def test_expiry_folder_rejects_non_date_expiry(tmp_path):
+    """A slash smuggled into `expiry` must not add extra path segments (e.g. `year=../../x`)."""
+    with pytest.raises(ValueError):
+        layout.expiry_folder(tmp_path, SYMBOL, "../../etc-01-01")
+    with pytest.raises(ValueError):
+        layout.expiry_folder(tmp_path, SYMBOL, "not-a-date")
+
     expiry_manifest = manifest.ExpiryManifest(tmp_path, "S", "e", "2026-08-31", "2026-12-08")
     (tmp_path / layout.candle_file_name("A")).touch()
     expiry_manifest.record("A", manifest.OK, 10, "x", "y")

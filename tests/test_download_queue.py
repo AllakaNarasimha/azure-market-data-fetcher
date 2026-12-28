@@ -65,6 +65,42 @@ def test_retry_missing_greeks_setting_persists_with_queued_jobs(tmp_path):
         reopened.close()
 
 
+def test_enqueue_is_idempotent_for_a_doubled_post_but_allows_resubmitting_a_finished_job(tmp_path):
+    queue = DownloadQueue(tmp_path / "store", tmp_path / "underlying", lambda *args: None, start_worker=False)
+    try:
+        first = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")
+        # A doubled POST (same symbol/dates/retry flags) must return the job already queued, not a second row.
+        resubmitted = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")
+        assert resubmitted["id"] == first["id"]
+        assert len(queue.jobs()) == 1
+
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='completed' WHERE id=?", (first["id"],))
+        # Once the earlier job has finished, the same request is a legitimate new run, not a duplicate.
+        rerun = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")
+        assert rerun["id"] != first["id"]
+        assert len(queue.jobs()) == 2
+    finally:
+        queue.close()
+
+
+@pytest.mark.parametrize("job_state", ["paused", "pause_requested", "terminate_requested"])
+def test_duplicate_enqueue_returns_existing_job_state(tmp_path, job_state):
+    queue = DownloadQueue(tmp_path / "store", tmp_path / "underlying", lambda *args: None, start_worker=False)
+    try:
+        job = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")
+        if job_state != "paused":
+            with queue._guard, queue._db:
+                queue._db.execute("UPDATE jobs SET state='running' WHERE id=?", (job["id"],))
+        queue.control(job["id"], "terminate" if job_state == "terminate_requested" else "pause")
+        duplicate = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")
+        assert duplicate["id"] == job["id"]
+        assert duplicate["state"] == job_state
+        assert len(queue.jobs()) == 1
+    finally:
+        queue.close()
+
+
 def test_existing_queue_gains_retry_option_without_changing_old_jobs(tmp_path):
     root = tmp_path / "store"
     root.mkdir()
@@ -504,7 +540,8 @@ def test_expiry_plan_preserves_paused_and_unstarted_entries(tmp_path):
 def test_restart_recovers_running_jobs_but_preserves_pause_and_termination(tmp_path):
     root = tmp_path / "store"
     queue = DownloadQueue(root, tmp_path / "underlying", lambda *args: None, start_worker=False)
-    ids = [queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"] for _ in range(4)]
+    # Distinct date ranges so these 4 concurrently-active jobs are not collapsed by enqueue's duplicate guard.
+    ids = [queue.enqueue("NIFTY", f"2020-01-0{i + 1}", f"2020-01-0{i + 1}")["id"] for i in range(4)]
     queue.control(ids[1], "pause")
     queue.control(ids[2], "terminate")
     queue.close()

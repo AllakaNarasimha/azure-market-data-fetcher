@@ -420,23 +420,46 @@ class FyersTOTPAuthenticator:
             raise RuntimeError("FYERS_APP is an unresolved Key Vault reference; check the app's identity access to the vault")
         app_id_hash = hashlib.sha256(f"{app_id}:{app_secret}".encode()).hexdigest()
         payload = {"grant_type": "authorization_code", "appIdHash": app_id_hash, "code": auth_code}
+        if self._rate_limiter is not None:
+            for attempt in range(2):
+                try:
+                    with self._slot():
+                        resp = requests.post("https://api-t1.fyers.in/api/v3/validate-authcode", json=payload, timeout=10)
+                except requests.RequestException:
+                    if attempt:
+                        raise
+                    logger.exception("Fyers token exchange request failed; retrying once")
+                    continue
+                if attempt == 0 and (resp.status_code == 429 or 500 <= resp.status_code < 600):
+                    logger.warning("Fyers token exchange returned %s; retrying once", resp.status_code)
+                    continue
+                break
+            if resp.status_code == 200:
+                data = resp.json()
+                access_token = data.get("access_token")
+                if access_token:
+                    return access_token
+                raise RuntimeError(f"Fyers token exchange response: {data.get('message', 'no message')}")
+            hint = ""
+            if "app id hash" in resp.text:
+                hint = (
+                    f" (hint: app id and app secret do not match; app_id ends with '{app_id[-4:]}', "
+                    f"app secret length {len(app_secret)} - check FYERS_APP and FYERS_CONFIG.app_id)"
+                )
+            raise RuntimeError(f"Fyers token exchange failed: {resp.status_code} {resp.text}{hint}")
+
         with self._slot():
             try:
-                if self._rate_limiter is not None:
-                    result = requests.post(
-                        "https://api-t1.fyers.in/api/v3/validate-authcode", json=payload, timeout=10,
-                    ).json()
-                else:
-                    session = fyersModel.SessionModel(
-                        client_id=app_id,
-                        redirect_uri=cfg.callback_url,
-                        response_type="code",
-                        state="state",
-                        secret_key=app_secret,
-                        grant_type="authorization_code",
-                    )
-                    session.set_token(auth_code)
-                    result = session.generate_token()
+                session = fyersModel.SessionModel(
+                    client_id=app_id,
+                    redirect_uri=cfg.callback_url,
+                    response_type="code",
+                    state="state",
+                    secret_key=app_secret,
+                    grant_type="authorization_code",
+                )
+                session.set_token(auth_code)
+                result = session.generate_token()
                 access_token = result.get("access_token")
                 if access_token:
                     return access_token
@@ -533,7 +556,14 @@ class BrokerAuth:
             token=token, is_async=False, client_id=cfg.app_id, log_path=str(log_dir)
         )
         if BlobUtils.is_running_locally():
-            client.service.session.close()
+            service = getattr(client, "service", None)
+            session = getattr(service, "session", None) if service is not None else None
+            if session is None:
+                raise AttributeError(
+                    "fyers_apiv3's FyersModel no longer exposes service.session; "
+                    "SharedFyersClient needs that attribute to swap in a timeout-bound session"
+                )
+            session.close()
             client.service.session = FyersTimeoutSession()
             return SharedFyersClient(client)
         return client

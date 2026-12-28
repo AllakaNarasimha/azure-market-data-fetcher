@@ -1,4 +1,4 @@
-import { $, api, fill, fillSymbols } from "/static/shared.js";
+import { $, api, escapeHtml, fill, fillSymbols } from "/static/shared.js";
 import { setStrategySymbols, strategyDefaults } from "/static/strategy.js";
 
 let ticket = 0;
@@ -130,7 +130,8 @@ function draw(chain) {
   const body = chain.rows.map(row =>
     `<tr class="${row.is_atm ? "atm" : ""}">${chain.columns.map(c => cell(row, c)).join("")}</tr>`).join("");
   const s = chain.summary;
-  $("chain").innerHTML = `<p id="summary"><b>${chain.symbol}</b> expiry ${chain.expiry} at ${chain.at.replace("T", " ")}
+  const symbol = escapeHtml(chain.symbol), expiry = escapeHtml(chain.expiry), at = escapeHtml(chain.at.replace("T", " "));
+  $("chain").innerHTML = `<p id="summary"><b>${symbol}</b> expiry ${expiry} at ${at}
     &nbsp;|&nbsp; Spot ${num(chain.spot)} &nbsp; ATM ${chain.atm_strike} &nbsp; Lot size ${chain.lot_size ?? "-"}${chain.lot_size_is_today_value ? ' <span class="muted">(today\'s value, may differ for this expiry)</span>' : ""}
     &nbsp;|&nbsp; Call OI ${num(s.call_oi, 0)} &nbsp; Put OI ${num(s.put_oi, 0)} &nbsp; PCR ${s.pcr == null ? "-" : s.pcr.toFixed(2)} &nbsp; Max pain ${s.max_pain ?? "-"}
     &nbsp;|&nbsp; <span class="muted">Volume and OI are quantity (contracts x lot size); * = last known price</span></p>

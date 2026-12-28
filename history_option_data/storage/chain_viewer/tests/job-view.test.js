@@ -14,6 +14,14 @@ test("actions depend on the job state", () => {
   assert.deepEqual(JobView.actions("completed"), []);
 });
 
+test("queue submission reports existing job states without promising a new download", () => {
+  assert.equal(JobView.queueMessage(job({ state: "queued" })), "Download queued.");
+  assert.match(JobView.queueMessage(job({ state: "running" })), /already running/i);
+  assert.match(JobView.queueMessage(job({ state: "paused" })), /paused.*resume/i);
+  assert.match(JobView.queueMessage(job({ state: "pause_requested" })), /pausing.*resume/i);
+  assert.match(JobView.queueMessage(job({ state: "terminate_requested" })), /terminating.*queue again/i);
+});
+
 test("queue rows summarise progress and calls by date", () => {
   const row = JobView.queueRow(job({ progress: { expiry: "2025-01-30", processed: 2, total: 5, failed: 1 } }));
   assert.equal(row.progress, "2025-01-30: 2 / 5 contracts processed, 1 failed");

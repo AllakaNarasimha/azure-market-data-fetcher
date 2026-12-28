@@ -8,6 +8,7 @@ function downloadInput() {
   return { symbol: $("download-symbol").value.trim(), start: $("download-start").value, end: $("download-end").value };
 }
 export function downloadError(error) { $("download-message").textContent = error.message; }
+function availabilityError(error) { $("availability-message").textContent = error.message; }
 const downloadTables = createDownloadTables((id, action) =>
   post(`jobs/${id}/${action}`).then(refreshJobs).catch(downloadError));
 let holidays = new Set();
@@ -147,7 +148,7 @@ async function checkAvailability(local = false) {
   const mine = ++availabilityTicket;
   const input = downloadInput();
   availabilityRequest = mine;
-  if (!local) $("download-message").textContent = "Discovering expiries and checking saved data...";
+  if (!local) $("availability-message").textContent = "Discovering expiries and checking saved data...";
   try {
     let result;
     do {
@@ -159,7 +160,7 @@ async function checkAvailability(local = false) {
     } while (result.state === "pending");
     availabilityResult = result;
     renderAvailability();
-    $("download-message").textContent =
+    $("availability-message").textContent =
       "Greek counts cover only candles known to be within the selected ATM range. An incomplete ATM window means some candles could not be checked. Download status still covers all listed options. Active history has no historical Greeks.";
   } catch (error) {
     if (mine === availabilityTicket) throw error;
@@ -199,14 +200,14 @@ export async function refreshJobs() {
       (localRefreshNeeded || (matchingActiveJob && Date.now() - lastLocalRefresh >= 5000))) {
     localRefreshNeeded = false;
     lastLocalRefresh = Date.now();
-    checkAvailability(true).catch(downloadError);
+    checkAvailability(true).catch(availabilityError);
   }
   if (refreshData) {
     await loadDownloadSymbols();
     await loadSymbols();
   }
 }
-$("check-availability").onclick = () => checkAvailability().catch(downloadError);
+$("check-availability").onclick = () => checkAvailability().catch(availabilityError);
 $("retry-missing-greeks").onchange = () => {
   $("force-retry-greeks").disabled = !$("retry-missing-greeks").checked;
   if ($("force-retry-greeks").disabled) $("force-retry-greeks").checked = false;
@@ -220,12 +221,12 @@ $("retry-missing-greeks").onchange = () => {
 $("download-form").onsubmit = async event => {
   event.preventDefault();
   try {
-    await post("jobs", { ...downloadInput(), retry_missing_greeks: $("retry-missing-greeks").checked,
+    const job = await post("jobs", { ...downloadInput(), retry_missing_greeks: $("retry-missing-greeks").checked,
       force_retry_missing_greeks: $("force-retry-greeks").checked });
-    $("download-message").textContent = "Download queued.";
+    $("download-message").textContent = JobView.queueMessage(job);
     await refreshJobs();
     if (!availabilityResult && availabilityRequest === null && $("availability-strikes").checkValidity()) {
-      checkAvailability(true).catch(downloadError);
+      checkAvailability(true).catch(availabilityError);
     }
   } catch (error) { downloadError(error); }
 };

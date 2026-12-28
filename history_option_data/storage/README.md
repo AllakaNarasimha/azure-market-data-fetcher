@@ -98,7 +98,9 @@ no missing expected expiry or observed Greek values, but does not prove that eve
 `unknown` means no data was observed.
 
 The queue persists with the option store. Running jobs resume after an unexpected server interruption; paused jobs
-stay paused until resumed, and terminated jobs do not restart. Pause and terminate take effect between broker
+stay paused until resumed, and terminated jobs do not restart. Submitting the same symbol, dates, and retry options
+returns the existing unfinished job. Resume a paused job from the queue, or wait for a terminating job to finish
+before submitting it again. Pause and terminate take effect between broker
 operations; an in-flight call must return first. Saved data is retained. The queue displays the current stage and
 the number of option-history broker calls attempted. During contract downloads, it also shows the current expiry and
 processed, total, and failed contract counts. Counts include futures and no-data results. Availability rows for the
