@@ -40,6 +40,11 @@ def underlying_name(symbol: str) -> str:
     return _INDEX_UNDERLYINGS.get(name) or re.sub(r"-(EQ|INDEX)$", "", name)
 
 
+def index_spot_to_underlying(symbol: str) -> str:
+    """The F&O underlying name for an index spot symbol (`NSE:NIFTY50-INDEX` -> `NIFTY`); any other symbol unchanged."""
+    return underlying_name(symbol) if symbol.endswith("-INDEX") else symbol
+
+
 def _table_entries(name: str) -> list[dict]:
     entries = json.loads(TABLE_FILE.read_text(encoding="utf-8")).get(name)
     return entries if isinstance(entries, list) else []

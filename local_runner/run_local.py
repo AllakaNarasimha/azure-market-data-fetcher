@@ -45,6 +45,7 @@ from local_runner import expiry_discovery, reports, request_logger  # noqa: E402
 from local_runner.candle_history import LocalCandleHistory  # noqa: E402
 from local_runner.results_paths import ResultsPaths  # noqa: E402
 from utils.env_config import EnvConfig  # noqa: E402
+from utils.download_config import load_download_settings  # noqa: E402
 
 HISTORY_YEARS = 3.0
 # Replaced by `_init_local_env` once local.settings.json has been loaded.
@@ -195,19 +196,26 @@ def discover_availability_expiries(
 
 def build_option_data_config(args) -> HistoryOptionDataConfig:
     """From --config (a HistoryOptionDataConfig JSON) when given, otherwise from the command-line options."""
-    settings = load_settings()
+    settings = {**load_download_settings(), **load_settings()}
+    settings.pop("max_in_flight")
     if args.config:
-        values = {**settings, **json.loads(Path(args.config).read_text(encoding="utf-8"))}
+        configured = json.loads(Path(args.config).read_text(encoding="utf-8"))
+        if configured.get("trading_from") is not None or configured.get("trading_to") is not None:
+            settings.update(latest_expiries=None, from_month=None, to_month=None)
+        values = {**settings, **configured}
         values.setdefault("output_dir", str(PATHS.option_data_dir))
         values.setdefault("symbols", _watchlist(None))
         return HistoryOptionDataConfig.from_dict(values)
-    if args.parallel_calls is not None:
-        settings["parallel_calls"] = args.parallel_calls
-    return HistoryOptionDataConfig(
-        symbols=tuple(_watchlist(args.symbols)), years=args.years, output_dir=str(PATHS.option_data_dir),
-        latest_expiries=args.latest_expiries, from_month=args.from_month, to_month=args.to_month,
-        expiry_batch_size=args.batch_size, fetch_underlying=not args.skip_underlying, **settings,
-    )
+    for key, value in (("years", args.years), ("parallel_calls", args.parallel_calls),
+                       ("latest_expiries", args.latest_expiries), ("from_month", args.from_month),
+                       ("to_month", args.to_month), ("expiry_batch_size", args.batch_size)):
+        if value is not None:
+            settings[key] = value
+    if args.skip_underlying:
+        settings["fetch_underlying"] = False
+    return HistoryOptionDataConfig.from_dict({
+        **settings, "symbols": _watchlist(args.symbols), "output_dir": str(PATHS.option_data_dir),
+    })
 
 
 def _reports(paths: ResultsPaths | None = None) -> reports.DownloadReports:
@@ -264,7 +272,7 @@ def main() -> int:
     parser.add_argument("job", choices=["daily", "chain", "all", "backup", "history", "option-chain-data", "status", "greeks-report"])
     parser.add_argument("--prod", action="store_true", help="run without TEST_MODE")
     parser.add_argument("--symbols", nargs="+", help="history/option-chain-data/status: symbols; defaults to the watchlist")
-    parser.add_argument("--years", type=float, default=HISTORY_YEARS, help="history/option-chain-data: how far back to go")
+    parser.add_argument("--years", type=float, default=None, help="history/option-chain-data: how far back to go")
     parser.add_argument("--batch-size", type=int, default=None, help="option-chain-data: expiries per batch for contract candles; batches repeat until all are done")
     parser.add_argument("--latest-expiries", type=int, default=None, help="option-chain-data: contract candles for the latest N expiries only")
     parser.add_argument("--from-month", default=None, help="option-chain-data/greeks-report: only expiries from this month (YYYY-MM)")
@@ -279,7 +287,7 @@ def main() -> int:
     os.environ["TEST_MODE"] = "false" if args.prod else "true"
 
     if args.job == "history":
-        return 0 if download_history(args.symbols, args.years, args.cache_dir) else 1
+        return 0 if download_history(args.symbols, args.years if args.years is not None else HISTORY_YEARS, args.cache_dir) else 1
     if args.job == "status":
         show_catalog(args.symbols)
         return 0

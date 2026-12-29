@@ -1,4 +1,4 @@
-import { $, api, escapeHtml, fill, fillSymbols } from "/static/shared.js";
+import { $, api, escapeHtml, fill, fillExpiries, fillSymbols } from "/static/shared.js";
 import { setStrategySymbols, strategyDefaults } from "/static/strategy.js";
 
 let ticket = 0;
@@ -55,7 +55,7 @@ async function loadDays(mine) {
 }
 async function loadExpiries(mine, keepExpiry = "", keepTime = $("time").value) {
   const expiries = [...(dayExpiries[$("day").value] || [])].sort();
-  fill($("expiry"), expiries, expiries.includes(keepExpiry) ? keepExpiry : expiries[0]);
+  fillExpiries($("expiry"), expiries, expiries.includes(keepExpiry) ? keepExpiry : expiries[0]);
   if (!$("expiry").value) {
     clearSelectors("time");
     $("message").textContent = "No saved option expiries are available for this day.";

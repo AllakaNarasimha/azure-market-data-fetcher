@@ -16,6 +16,9 @@ from utils.parquet_options import PARQUET_COMPRESSION
 
 FLOAT_COLUMNS = ("open", "high", "low", "close", "implied_volatility", "delta", "gamma", "theta", "vega")
 GREEK_COLUMNS = {"implied_volatility", "delta", "gamma", "theta", "vega"}
+PRICE_COLUMNS = ("open", "high", "low", "close", "volume", "open_interest")
+DATA_COLUMNS = PRICE_COLUMNS + tuple(sorted(GREEK_COLUMNS))
+MISSING_CANDLE = 1 << len(DATA_COLUMNS)
 
 
 def greek_gap_masks(frame: pd.DataFrame, start: str, end: str) -> dict[pd.Timestamp, int]:
@@ -44,6 +47,23 @@ def fingerprint_greek_gaps(gaps: dict[pd.Timestamp, int]) -> str | None:
 
 def greek_gap_fingerprint(frame: pd.DataFrame, start: str, end: str) -> str | None:
     return fingerprint_greek_gaps(greek_gap_masks(frame, start, end))
+
+
+def data_gap_masks(frame: pd.DataFrame, start: str, end: str, expected: pd.DatetimeIndex | None,
+                   *, include_greeks: bool) -> dict[pd.Timestamp, int]:
+    days = frame["datetime"].dt.date
+    selected = frame.loc[(days >= date.fromisoformat(start)) & (days <= date.fromisoformat(end))]
+    columns = DATA_COLUMNS if include_greeks else PRICE_COLUMNS
+    missing = selected.reindex(columns=columns).isna()
+    masks = sum(missing[column].astype("uint16") * (1 << DATA_COLUMNS.index(column)) for column in columns)
+    gaps = pd.DataFrame({"datetime": selected["datetime"], "mask": masks})
+    result: dict[pd.Timestamp, int] = {}
+    for row in gaps.loc[gaps["mask"] != 0].itertuples(index=False):
+        result[row.datetime] = result.get(row.datetime, 0) | int(row.mask)
+    if expected is not None:
+        for moment in expected.difference(pd.DatetimeIndex(selected["datetime"])):
+            result[moment] = result.get(moment, 0) | MISSING_CANDLE
+    return result
 
 
 class OptionDataStore:
@@ -115,20 +135,52 @@ class OptionDataStore:
     def greek_gap_fingerprint(self, symbol: str, expiry: str, contract: str, start: str, end: str) -> str | None:
         return fingerprint_greek_gaps(self.greek_gap_masks(symbol, expiry, contract, start, end))
 
+    def data_gap_masks(self, symbol: str, expiry: str, contract: str, start: str, end: str,
+                       expected: pd.DatetimeIndex | None, *, include_greeks: bool) -> dict[pd.Timestamp, int]:
+        return self.data_gap_info(symbol, expiry, contract, start, end, expected, include_greeks=include_greeks)[0]
+
+    def data_gap_info(self, symbol: str, expiry: str, contract: str, start: str, end: str,
+                      expected: pd.DatetimeIndex | None, *, include_greeks: bool) -> tuple[dict[pd.Timestamp, int], bool]:
+        file = self.history_folder(symbol, expiry) / candle_file_name(contract)
+        with pq.ParquetFile(file) as parquet:
+            columns = set(parquet.schema_arrow.names)
+            frame = parquet.read(columns=["datetime", *sorted(set(DATA_COLUMNS) & columns)]).to_pandas()
+        days = frame["datetime"].dt.date
+        has_rows = bool(((days >= date.fromisoformat(start)) & (days <= date.fromisoformat(end))).any())
+        return data_gap_masks(frame, start, end, expected, include_greeks=include_greeks), has_rows
+
+    def verify_saved_candles(self, symbol: str, expiry: str, contract: str, response: dict) -> pd.DataFrame:
+        expected = pd.DataFrame(response["candles"], columns=response["columns"])
+        expected["datetime"] = pd.to_datetime(expected.pop("timestamp"), unit="s", utc=True).dt.tz_convert(
+            "Asia/Kolkata").dt.tz_localize(None)
+        expected = expected.drop_duplicates("datetime", keep="last").set_index("datetime")
+        file = self.history_folder(symbol, expiry) / candle_file_name(contract)
+        saved = pd.read_parquet(file).drop_duplicates("datetime", keep="last").set_index("datetime")
+        if not expected.index.isin(saved.index).all() or not set(expected.columns).issubset(saved.columns):
+            raise ValueError(f"Saved candles are missing returned rows or columns for {contract}")
+        saved = saved.reindex(expected.index)
+        for column in expected.columns:
+            present = expected[column].notna()
+            values = expected.loc[present, column].astype(saved[column].dtype)
+            if not saved.loc[present, column].equals(values):
+                raise ValueError(f"Saved candle values differ for {contract}: {column}")
+        return saved
+
     def save_candles(self, symbol: str, expiry: str, contract: str, response: dict, *, merge: bool = False) -> tuple[int, str, str]:
         """Write a Fyers candle response as parquet (IST datetime, float32 prices and greeks, int32 volume/OI); returns (rows, first, last)."""
         frame = pd.DataFrame(response["candles"], columns=response["columns"])
         stamps = pd.to_datetime(frame.pop("timestamp"), unit="s", utc=True).dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
         frame.insert(0, "datetime", stamps)
-        types = {c: "float32" for c in FLOAT_COLUMNS if c in frame} | {c: "int32" for c in ("volume", "open_interest") if c in frame}
         file = self.history_folder(symbol, expiry) / candle_file_name(contract)
         file.parent.mkdir(parents=True, exist_ok=True)
-        frame = frame.astype(types)
         if merge and file.exists():
             saved = pd.read_parquet(file).drop_duplicates("datetime", keep="last").set_index("datetime")
             latest = frame.drop_duplicates("datetime", keep="last").set_index("datetime")
             frame = latest.combine_first(saved).sort_index().reset_index()
-            frame = frame.astype({column: kind for column, kind in types.items() if column in frame})
+        types = {c: "float32" for c in FLOAT_COLUMNS if c in frame} | {
+            c: "Int32" if frame[c].isna().any() else "int32" for c in ("volume", "open_interest") if c in frame
+        }
+        frame = frame.astype(types)
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(dir=file.parent, suffix=".tmp", delete=False) as handle:

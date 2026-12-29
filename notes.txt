@@ -30,3 +30,10 @@ winget install --id=Python.Python.3.11 -e --source=winget
 // powershell -ExecutionPolicy Bypass -File .\scripts\pack_app.ps1 -DryRun
 // Create the zip:
 // powershell -ExecutionPolicy Bypass -File .\scripts\pack_app.ps1 -Destination app_clean.zip
+
+
+    // Syamala Account
+    // "FYERS_CONFIG": "{\"app_id\":\"QASUPVNZHL-200\",\"client_id\":\"FAD00437\",\"callback_url\":\"http://localhost:8000\"}",
+    // "FYERS_PIN": "0918",
+    // "FYERS_TOTP": "HKUS2PTTUJFVUNQYL7W26AZFHXOC5UZW",
+    // "FYERS_APP" : "tnJS7tswNL0K3kNa",

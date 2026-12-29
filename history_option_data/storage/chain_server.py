@@ -16,6 +16,8 @@ import urllib.error
 import urllib.request
 import webbrowser
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Callable, Optional
@@ -95,9 +97,28 @@ class ChainApi:
             self._queue_snapshot = snapshot
 
     def config(self) -> dict:
+        from utils.download_config import load_download_settings
+
         underlying = self._reader.underlying_dir
+        settings = load_download_settings()
         return {"service": "option-chain-viewer", "strategy_conditions": True, "store": str(self._store.root.resolve()),
-                "underlying": str(underlying.resolve()) if underlying else None}
+                "underlying": str(underlying.resolve()) if underlying else None,
+                "download": {name: settings[name] for name in ("retry_missing_greeks", "force_retry_missing_greeks")}}
+
+    def download_settings(self) -> dict:
+        from utils.download_config import load_download_settings
+
+        return {"settings": load_download_settings(), "storage": "user-overrides-v1"}
+
+    def update_download_settings(self, settings: dict, previous: dict) -> dict:
+        from utils.download_config import save_download_settings
+
+        return {"settings": save_download_settings(settings, previous)}
+
+    def reset_download_settings(self, previous: dict) -> dict:
+        from utils.download_config import reset_download_settings
+
+        return {"settings": reset_download_settings(previous)}
 
     def holidays(self) -> list[str]:
         return MarketCalendar.NSE_HOLIDAYS
@@ -122,6 +143,33 @@ class ChainApi:
         if self.queue is None:
             raise ValueError("Download queue is not configured")
         return self.queue.jobs()
+
+    def retry_details(self, job_id: str, offset: str = "0", limit: str = "100",
+                      sort: str = "expiry", order: str = "asc", selected: str = "{}",
+                      distinct: str = "") -> dict:
+        if self.queue is None:
+            raise ValueError("Download queue is not configured")
+        if any(not isinstance(value, str) or not value.isascii() or not value.isdecimal()
+               for value in (job_id, offset, limit)):
+            raise ValueError("Invalid retry details page")
+        selections = json.loads(selected)
+        return self.queue.retry_details(int(job_id), int(offset), int(limit), sort=sort, order=order,
+                                        selected=selections, distinct=distinct)
+
+    def contract_events(self, job_id: str, offset: str = "0", limit: str = "100",
+                        sort: str = "event_time", order: str = "desc", selected: str = "{}",
+                        distinct: str = "", **filters: str) -> dict:
+        if self.queue is None:
+            raise ValueError("Download queue is not configured")
+        if any(not isinstance(value, str) or not value.isascii() or not value.isdecimal()
+               for value in (job_id, offset, limit)):
+            raise ValueError("Invalid contract event page")
+        selections = json.loads(selected)
+        if not isinstance(selections, dict):
+            raise ValueError("Invalid contract event selections")
+        return self.queue.contract_events(int(job_id), int(offset), int(limit), sort=sort, order=order,
+                                          filters={key: value for key, value in filters.items() if value},
+                                          selected=selections, distinct=distinct)
 
     def _saved_symbols(self) -> set[str]:
         return {unquote(path.name.removeprefix("symbol=")) for path in self._store.history_root.glob("symbol=*")}
@@ -186,8 +234,11 @@ def make_handler(api: ChainApi):
     routes = {
         "/api/symbols": api.symbols, "/api/expiries": api.expiries, "/api/days": api.days,
         "/api/minutes": api.minutes, "/api/chain": api.chain, "/api/selector": api.selector,
-        "/api/config": api.config, "/api/availability": api.availability, "/api/jobs": api.jobs,
+        "/api/config": api.config, "/api/download-settings": api.download_settings,
+        "/api/availability": api.availability, "/api/jobs": api.jobs,
+        "/api/retry-details": api.retry_details,
         "/api/download-symbols": api.download_symbols, "/api/holidays": api.holidays,
+        "/api/contract-events": api.contract_events,
     }
 
     class Handler(BaseHTTPRequestHandler):
@@ -228,7 +279,8 @@ def make_handler(api: ChainApi):
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 parts = urlparse(self.path).path.strip("/").split("/")
-                limit = 16384 if parts == ["api", "strategy"] else 4096
+                limit = (4 * 1024 * 1024 if parts in (["api", "contract-events"], ["api", "retry-details"]) else
+                         16384 if parts == ["api", "strategy"] else 4096)
                 if not 0 < length <= limit:
                     raise ValueError("Invalid request length")
                 body = json.loads(self.rfile.read(length))
@@ -250,12 +302,21 @@ def make_handler(api: ChainApi):
             if parts == ["api", "strategy"]:
                 api.refresh_if_changed()
                 return api.strategy(**body)
+            if parts == ["api", "contract-events"]:
+                return api.contract_events(**body)
+            if parts == ["api", "retry-details"]:
+                return api.retry_details(**body)
+            if parts == ["api", "download-settings"]:
+                return api.update_download_settings(**body)
+            if parts == ["api", "download-settings", "reset"]:
+                return api.reset_download_settings(**body)
             if api.queue is None:
                 raise ValueError("Download queue is not configured")
             if parts == ["api", "jobs"]:
+                defaults = api.config()["download"]
                 return api.queue.enqueue(body["symbol"], body["start"], body["end"],
-                                         body.get("retry_missing_greeks", False),
-                                         body.get("force_retry_missing_greeks", False))
+                                         body.get("retry_missing_greeks", defaults["retry_missing_greeks"]),
+                                         body.get("force_retry_missing_greeks", defaults["force_retry_missing_greeks"]))
             if len(parts) == 4 and parts[:2] == ["api", "jobs"]:
                 return api.queue.control(int(parts[2]), parts[3])
             return None
@@ -336,23 +397,26 @@ def serve(store_dir=None, underlying_dir=None, port: int = DEFAULT_PORT, open_br
             webbrowser.open(url)
         return
     from local_runner.option_download import run_download
+    from brokers.fyers_rate_limit import load_settings
 
     api = build_api(store_dir, underlying_dir)
     try:
         server = HTTPServer(("127.0.0.1", port), make_handler(api))
         try:
-            queue = DownloadQueue(store_dir, underlying_dir, run_download)
-            api.queue = queue
-            try:
-                print(f"Option chain viewer at {url} (Ctrl+C to stop)")
-                if open_browser:
-                    webbrowser.open(url)
+            with ThreadPoolExecutor(max_workers=load_settings()["max_in_flight"],
+                                    thread_name_prefix="option-contract") as executor:
+                queue = DownloadQueue(store_dir, underlying_dir, partial(run_download, contract_executor=executor))
+                api.queue = queue
                 try:
-                    server.serve_forever()
-                except KeyboardInterrupt:
-                    pass
-            finally:
-                queue.close()
+                    print(f"Option chain viewer at {url} (Ctrl+C to stop)")
+                    if open_browser:
+                        webbrowser.open(url)
+                    try:
+                        server.serve_forever()
+                    except KeyboardInterrupt:
+                        pass
+                finally:
+                    queue.close()
         finally:
             server.server_close()
     finally:

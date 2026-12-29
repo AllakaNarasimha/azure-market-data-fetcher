@@ -12,6 +12,7 @@ LISTED = ["2026-01-29", "2026-02-26", "2026-03-26", "2026-06-30"]
 
 
 def scope(**values) -> ExpiryScope:
+    values.setdefault("enable_non_expired_expiries", True)
     return ExpiryScope(HistoryOptionDataConfig(symbols=("NIFTY",), **values), TODAY)
 
 
@@ -28,6 +29,17 @@ def test_trading_range_scope_keeps_active_expiries_inside_the_window_only():
         expiry for expiry in ["2026-06-02", "2026-06-30"] if selected.start <= expiry <= selected.end
     ]
     assert selected.plan_expiries(["2026-06-02"]) == ["2026-06-02"]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_trading_range_excludes_today_and_future_expiries_when_disabled(enabled):
+    selected = scope(trading_from="2026-06-01", trading_to="2026-06-12",
+                     enable_non_expired_expiries=enabled)
+    expired, today, future, outside = "2026-06-12", "2026-06-15", "2026-06-30", "2026-12-31"
+    expected = [expired, today, future] if enabled else [expired]
+    assert selected.contract_list_expiries([expired, today, future], [today, future, outside]) == expected
+    assert selected.candle_expiries([expired, today, future, outside], [today, future, outside]) == expected
+    assert selected.plan_expiries([expired, today, future]) == expected
 
 
 def test_trading_range_must_end_before_today():

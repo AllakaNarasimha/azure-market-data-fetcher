@@ -1,12 +1,9 @@
-import { column, DataTable } from "./data-table.js";
+import { column, DataTable, HeaderFilters } from "./data-table.js";
 
-const INPUT = { filterControl: "input" };
-
-// Filter field names must be unique across tables because the extension initializes controls globally.
 const AVAILABILITY_COLUMNS = [
-  column("availabilityDay", "Date", INPUT),
-  column("availabilityExpiry", "Expiry", INPUT),
-  column("availabilityStatus", "Status", INPUT),
+  column("availabilityDay", "Date"),
+  column("availabilityExpiry", "Expiry"),
+  column("availabilityStatus", "Status"),
   column("underlying", "Underlying"),
   column("downloaded", "Options downloaded", {
     formatter: (value, row) => value == null ? "-" : `${value} / ${Number.isFinite(row.expected) ? row.expected : "unknown"}` }),
@@ -20,8 +17,8 @@ const AVAILABILITY_COLUMNS = [
 ];
 
 const BROKER_CALL_COLUMNS = [
-  column("callDay", "Execution date", INPUT),
-  column("calls", "Broker calls"),
+  column("callDay", "Execution date"),
+  column("brokerCallCount", "Broker calls"),
 ];
 
 function actionButtons(row, onAction) {
@@ -40,27 +37,101 @@ function actionButtons(row, onAction) {
 
 function jobColumns(onAction) {
   return [
-    column("queueId", "ID", INPUT),
-    column("queueSymbol", "Symbol", INPUT),
+    column("queueId", "ID"),
+    column("queueSymbol", "Symbol"),
     column("dates", "Trading dates"),
-    column("retry", "Retry Greeks"),
+    column("retry", "Retry missing data"),
     column("forceRetry", "Force retry"),
-    column("queueState", "State", INPUT),
+    column("queueState", "State"),
     column("phase", "Stage"),
     column("progress", "Expiry progress"),
     column("calls", "Broker calls"),
     column("dailyCalls", "Calls by date (IST)"),
     column("error", "Error"),
-    column("actions", "Actions", { sortable: false, searchable: false, formatter: (_, row) => actionButtons(row, onAction) }),
+    column("actionLabels", "Actions", { sortable: false, searchFormatter: false, formatter: (_, row) => actionButtons(row, onAction) }),
   ];
 }
 
 // Each returned function takes the rows to show. `onAction(jobId, action)` runs when a queue button is pressed.
 export function createDownloadTables(onAction) {
   const tables = {
-    availability: new DataTable({ id: "availability-table", filters: "availability-filters", columns: AVAILABILITY_COLUMNS }),
-    jobs: new DataTable({ id: "jobs-table", filters: "jobs-filters", columns: jobColumns(onAction) }),
-    brokerCalls: new DataTable({ id: "broker-calls-table", filters: "broker-calls-filters", columns: BROKER_CALL_COLUMNS }),
+    availability: new DataTable({ id: "availability-table", columns: AVAILABILITY_COLUMNS }),
+    jobs: new DataTable({ id: "jobs-table", columns: jobColumns(onAction) }),
+    brokerCalls: new DataTable({ id: "broker-calls-table", columns: BROKER_CALL_COLUMNS }),
   };
-  return Object.fromEntries(Object.entries(tables).map(([name, table]) => [name, rows => table.update(rows)]));
+  return {
+    availability: rows => tables.availability.update(rows),
+    jobs: rows => tables.jobs.update(rows.map(row => ({ ...row, actionLabels: row.actions.join(", ") }))),
+    brokerCalls: rows => tables.brokerCalls.update(rows.map(row => ({ ...row, brokerCallCount: row.calls }))),
+  };
+}
+
+function createServerTable({ id, columns, fetchRows, onMessage, sort, order, empty, label, errorLabel = label }) {
+  let table = null, job = "", ticket = 0, pending = false;
+  const filters = new HeaderFilters(id, columns,
+    (field, selected) => job ? fetchRows({ job_id: job, distinct: field, selected: JSON.stringify(selected) })
+      .then(result => result.values) : Promise.resolve([]),
+    () => table.bootstrapTable("refresh", { silent: true, pageNumber: 1 }));
+  function load(request) {
+    const mine = ++ticket, selectedJob = job, params = request.data;
+    if (!selectedJob) {
+      pending = false;
+      request.success({ total: 0, rows: [] });
+      onMessage("No job selected.");
+      return;
+    }
+    pending = true;
+    const query = { job_id: selectedJob, offset: String(params.offset ?? 0), limit: String(params.limit ?? 100),
+      sort: params.sort || sort, order: params.order || order, selected: JSON.stringify(filters.selections) };
+    fetchRows(query).then(result => {
+      if (mine !== ticket) return;
+      pending = false;
+      request.success(result);
+      onMessage(result.total ? `${result.total} matching ${label} records.` : empty);
+    }).catch(error => {
+      if (mine !== ticket) return;
+      pending = false;
+      request.error(error);
+      onMessage(`Unable to load ${errorLabel}: ${error.message}. Restart the viewer after active jobs finish if needed.`);
+    });
+  }
+  return selectedJob => {
+    const changed = selectedJob !== job;
+    if (changed) filters.close();
+    job = selectedJob;
+    if (!table) {
+      table = window.jQuery(`#${id}`);
+      table.bootstrapTable({
+        columns, escape: true, pagination: true, sidePagination: "server", pageSize: 100, pageList: [25, 50, 100],
+        sortName: sort, sortOrder: order, ajax: load,
+        onPostHeader: () => filters.attach(),
+      });
+    } else if (changed || !pending) {
+      table.bootstrapTable("refresh", { silent: true, ...(changed ? { pageNumber: 1 } : {}) });
+    }
+  };
+}
+
+export function createContractEvents(fetchEvents, onMessage) {
+  const columns = [
+    column("event_time", "Time (IST)"), column("expiry", "Expiry"), column("contract", "Contract"),
+    column("action", "Action"), column("api", "API"), column("range_from", "From"),
+    column("range_to", "To"), column("status", "Status"), column("save_check", "After download check"),
+    column("code", "Code"), column("reason", "Reason"),
+  ];
+  return createServerTable({ id: "contract-events-table", columns, fetchRows: fetchEvents, onMessage,
+    sort: "event_time", order: "desc", empty: "No contract activity recorded for this job.", label: "contract",
+    errorLabel: "contract activity" });
+}
+
+export function createMissingDataDetails(fetchDetails, onMessage) {
+  const columns = [
+    column("expiry", "Expiry"), column("contract", "Contract"), column("reason", "Reason"),
+    column("fields", "Missing fields", { formatter: value => value || "-" }),
+    column("suspected", "Suspected gaps"),
+    column("examples", "Example timestamps", { formatter: value => value || "-" }),
+    column("reference", "Underlying reference"), column("state", "Status"),
+  ];
+  return createServerTable({ id: "retry-table", columns, fetchRows: fetchDetails, onMessage,
+    sort: "expiry", order: "asc", empty: "No contract details recorded for this job.", label: "missing-data" });
 }

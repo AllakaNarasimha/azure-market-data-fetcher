@@ -33,18 +33,20 @@ class ExpiryDatesStep(PerSymbolStep):
         ranges = missing_expiry_ranges(saved, self._scope.start, historical_end)
         if not ranges and not active_fields:
             return
+        previous_active = {key: value for key, value in (saved or {}).items() if key.startswith("active_")}
         self._store.save_expiry_dates(symbol, {
             "symbol": symbol,
             "from": min(self._scope.start, saved["from"]) if saved else self._scope.start,
             "to": max(historical_end, saved["to"]) if saved else historical_end,
             **self._merged_dates(symbol, saved, ranges),
+            **previous_active,
             **active_fields,
         })
         log.info("%s: expiry dates saved (%d window range(s) requested)", symbol, len(ranges))
 
     def _discover_active(self, symbol: str) -> dict:
         """Remembers the upcoming contracts of the window and returns the `active_*` fields to save; empty when there are none to find."""
-        if self._scope.end < self._today.isoformat():
+        if not self._config.enable_non_expired_expiries or self._scope.end < self._today.isoformat():
             return {}
         if self._active_source is None:
             raise ValueError("Active contract source is not configured for upcoming expiries")

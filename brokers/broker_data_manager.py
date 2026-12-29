@@ -3,6 +3,7 @@ from __future__ import annotations
 import functools
 import io
 import logging
+import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -16,6 +17,7 @@ from brokers.broker_authenticate import BrokerAuth
 from utils.blob_utils import BlobSync, BlobUtils
 from utils.date_windows import split_date_range
 from utils.env_config import EnvConfig
+from utils.file_utils import replace_file
 
 logger = logging.getLogger(__name__)
 
@@ -116,9 +118,17 @@ class MasterFileCache:
             logger.info("[MasterFileCache] Local miss: downloading %s from %s", filename, download_url)
             resp = requests.get(download_url, timeout=30)
             resp.raise_for_status()
-            path.write_bytes(resp.content)
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=dated_dir, suffix=".tmp", delete=False) as handle:
+                    temporary = Path(handle.name)
+                    handle.write(resp.content)
+                replace_file(temporary, path)
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
             logger.info("[MasterFileCache] Saved %s (%d bytes) to %s", filename, len(resp.content), path)
-            return path.read_bytes()
+            return resp.content
 
         if not self._blob_sync.get_container(self.CONTAINER):
             logger.warning("MARKET_STORAGE_CONNECTION not set; fetching %s without caching", filename)

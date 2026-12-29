@@ -1,6 +1,38 @@
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+
 import brokers.broker_data_manager as bdm
 import pandas as pd
 import pytest
+
+
+def test_local_master_cache_is_not_visible_until_write_completes(monkeypatch, tmp_path):
+    entered, release = threading.Event(), threading.Event()
+    replace_file = bdm.replace_file
+
+    def delayed_replace(temporary, destination):
+        entered.set()
+        assert release.wait(5)
+        replace_file(temporary, destination)
+
+    monkeypatch.setattr(bdm.BlobUtils, "is_running_locally", lambda: True)
+    monkeypatch.setattr(bdm, "BlobSync", lambda: None)
+    monkeypatch.setattr(bdm, "replace_file", delayed_replace)
+    monkeypatch.setattr(bdm.requests, "get", lambda *args, **kwargs: SimpleNamespace(
+        content=b"complete master", raise_for_status=lambda: None,
+    ))
+    cache = bdm.MasterFileCache(tmp_path)
+    path = tmp_path / bdm.datetime.now().strftime("%d%m%Y") / "master.csv"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(cache.get, "master.csv", "https://example.test/master.csv")
+        try:
+            assert entered.wait(5)
+            assert not path.exists()
+        finally:
+            release.set()
+        assert future.result(timeout=5) == b"complete master"
+    assert cache.get("master.csv", "https://example.test/master.csv") == b"complete master"
 
 
 def test_resolve_fetches_dhan_master_when_dhan_is_not_preferred(monkeypatch):

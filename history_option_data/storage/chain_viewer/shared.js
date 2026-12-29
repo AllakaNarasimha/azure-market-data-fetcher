@@ -47,6 +47,17 @@ export function fill(select, values, keep) {
   select.replaceChildren(...values.map(value => new Option(value, value)));
   select.value = values.includes(keep) ? keep : values[values.length - 1] ?? "";
 }
+export function fillExpiries(select, values, keep) {
+  fill(select, values, keep);
+  const now = new Date();
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  for (const option of select.options) {
+    if (option.value >= today) {
+      option.classList.add("non-expired");
+      option.setAttribute("aria-label", `${option.value}, not expired`);
+    }
+  }
+}
 export function fillSymbols(select, values) {
   fill(select, values, values.includes(select.value) ? select.value : values[0]);
 }

@@ -65,6 +65,93 @@ def test_retry_missing_greeks_setting_persists_with_queued_jobs(tmp_path):
         reopened.close()
 
 
+def test_retry_details_are_persisted_updated_and_paginated(tmp_path):
+    root = tmp_path / "store"
+    queue = DownloadQueue(root, tmp_path / "underlying", lambda *args: None, start_worker=False)
+    try:
+        job = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='running' WHERE id=?", (job,))
+        entries = [{"expiry": "2020-01-02", "contract": f"CONTRACT-{i:03}", "reason": "Missing values",
+                    "fields": "delta", "suspected": 1, "examples": "2020-01-01T09:15",
+                    "reference": "saved underlying", "state": "pending"} for i in range(101)]
+        queue._report(job, "contract candles", 0, {"retry_details": entries})
+        queue._report(job, "contract candles", 0, {"retry_details": [{**entries[0], "state": "retried"}]})
+        assert queue.retry_details(job)["total"] == 101
+        assert len(queue.retry_details(job)["rows"]) == 100
+        assert queue.retry_details(job)["rows"][0]["state"] == "retried"
+        assert queue.retry_details(job, 100)["rows"][0]["contract"] == "CONTRACT-100"
+        assert queue.retry_details(job, sort="contract", order="desc")["rows"][0]["contract"] == "CONTRACT-100"
+        assert "CONTRACT-100" in queue.retry_details(job, distinct="contract")["values"]
+        assert queue.retry_details(job, selected={"contract": ["CONTRACT-100"]})["total"] == 1
+        assert queue.retry_details(job, selected={"contract": {"exclude": ["CONTRACT-100"]}})["total"] == 100
+        assert queue.retry_details(job, selected={"suspected": ["1"]})["total"] == 101
+        assert queue.retry_details(job, selected={"state": []})["total"] == 0
+        assert queue.retry_details(job, distinct="state", selected={"contract": ["CONTRACT-000"]})["values"] == ["retried"]
+        with pytest.raises(ValueError):
+            queue.retry_details(job, sort="contract DESC; DROP TABLE jobs")
+        with pytest.raises(ValueError):
+            queue.retry_details(job, selected={"suspected": [1]})
+        with pytest.raises(ValueError):
+            queue.retry_details(job, limit=101)
+        with pytest.raises(ValueError):
+            queue.retry_details(999)
+    finally:
+        queue.close()
+    reopened = DownloadQueue(root, tmp_path / "underlying", lambda *args: None, start_worker=False)
+    try:
+        assert reopened.retry_details(job)["rows"][0]["state"] == "retried"
+        assert reopened.retry_details(job)["rows"][1]["state"] == "interrupted"
+    finally:
+        reopened.close()
+
+
+def test_contract_events_are_persisted_filtered_and_sorted_across_pages(tmp_path):
+    root = tmp_path / "store"
+    queue = DownloadQueue(root, tmp_path / "underlying", lambda *args: None, start_worker=False)
+    try:
+        job = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='running' WHERE id=?", (job,))
+        entries = [{"expiry": "2020-01-02", "contract": f"CONTRACT-{i:03}", "reason": "Data available; skipped",
+                    "fields": "", "suspected": 0, "examples": "", "reference": "not checked",
+                    "state": "skipped", "skipped_at": f"2026-01-02T09:{i // 60:02}:{i % 60:02}+05:30"}
+                   for i in range(101)]
+        queue._report(job, "contract candles", 0, {"retry_details": entries})
+        first = queue.contract_events(job, limit=100, sort="contract", order="desc")
+        second = queue.contract_events(job, offset=100, sort="contract", order="desc")
+        assert first["total"] == 101
+        assert first["rows"][0]["contract"] == "CONTRACT-100"
+        assert second["rows"][0]["contract"] == "CONTRACT-000"
+        filtered = queue.contract_events(job, filters={"contract": "contract-05", "status": "skip"})
+        assert filtered["total"] == 10
+        assert all(row["action"] == "skip" and row["event_time"] for row in filtered["rows"])
+        choices = queue.contract_events(job, distinct="contract")["values"]
+        assert len(choices) == 101 and "CONTRACT-100" in choices
+        selected = queue.contract_events(job, selected={"contract": ["CONTRACT-000", "CONTRACT-100"], "status": ["skipped"]})
+        assert {row["contract"] for row in selected["rows"]} == {"CONTRACT-000", "CONTRACT-100"}
+        excluded = queue.contract_events(job, selected={"contract": {"exclude": ["CONTRACT-000"]}})
+        assert excluded["total"] == 100
+        assert all(row["contract"] != "CONTRACT-000" for row in excluded["rows"])
+        assert queue.contract_events(job, selected={"contract": []})["total"] == 0
+        assert len(queue.contract_events(job, distinct="contract", selected={"contract": ["CONTRACT-000"]})["values"]) == 101
+        with pytest.raises(ValueError):
+            queue.contract_events(job, sort="id DESC; DROP TABLE jobs")
+        with pytest.raises(ValueError):
+            queue.contract_events(job, filters={"unknown": "x"})
+        with pytest.raises(ValueError):
+            queue.contract_events(job, selected={"contract": "invalid"})
+        with pytest.raises(ValueError):
+            queue.contract_events(job, distinct="id DESC; DROP TABLE jobs")
+    finally:
+        queue.close()
+    reopened = DownloadQueue(root, tmp_path / "underlying", lambda *args: None, start_worker=False)
+    try:
+        assert reopened.contract_events(job)["total"] == 101
+    finally:
+        reopened.close()
+
+
 def test_enqueue_is_idempotent_for_a_doubled_post_but_allows_resubmitting_a_finished_job(tmp_path):
     queue = DownloadQueue(tmp_path / "store", tmp_path / "underlying", lambda *args: None, start_worker=False)
     try:
@@ -144,8 +231,11 @@ def test_local_download_passes_retry_option_to_fetcher(tmp_path, monkeypatch):
     monkeypatch.setattr(run_local, "_init_local_env", lambda **kwargs: None)
     monkeypatch.setattr(run_local, "BrokerAuth", Auth)
     monkeypatch.setattr(option_download, "HistoryOptionDataFetcher", Fetcher)
+    defaults = option_download.load_download_settings()
+    monkeypatch.setattr(option_download, "load_download_settings",
+                        lambda: {**defaults, "contract_history_days": 42, "retry_missing_greeks": False})
     monkeypatch.setattr(option_download, "load_settings", lambda: {
-        "parallel_calls": 4, "max_calls_per_second": 10, "max_calls_per_minute": 500,
+        "parallel_calls": 4, "max_calls_per_second": 10, "max_calls_per_minute": 500, "max_in_flight": 20,
     })
     option_download.run_download(
         {"symbol": "NIFTY", "start": "2020-01-01", "end": "2020-01-02",
@@ -154,8 +244,9 @@ def test_local_download_passes_retry_option_to_fetcher(tmp_path, monkeypatch):
     )
     assert configurations[0].retry_missing_greeks is True
     assert configurations[0].force_retry_missing_greeks is True
+    assert configurations[0].contract_history_days == 42
     assert (configurations[0].parallel_calls, configurations[0].max_calls_per_second,
-            configurations[0].max_calls_per_minute) == (4, 10, 500)
+            configurations[0].max_calls_per_minute) == (20, 10, 500)
 
 
 def _patch_local_download(monkeypatch, auth, fetcher, **settings):
@@ -165,14 +256,213 @@ def _patch_local_download(monkeypatch, auth, fetcher, **settings):
     monkeypatch.setattr(run_local, "BrokerAuth", auth)
     monkeypatch.setattr(option_download, "HistoryOptionDataFetcher", fetcher)
     monkeypatch.setattr(option_download, "load_settings", lambda: {
-        "parallel_calls": 1, "max_calls_per_second": 1, "max_calls_per_minute": 200, **settings,
+        "parallel_calls": 1, "max_calls_per_second": 1, "max_calls_per_minute": 200, "max_in_flight": 20, **settings,
     })
+
+
+@pytest.mark.parametrize("greek_status", ["", "Greeks not available (contract download)"])
+def test_local_download_records_each_contract_attempt_and_skipped_data(tmp_path, monkeypatch, greek_status):
+    from types import SimpleNamespace
+
+    from local_runner import option_download
+
+    class Auth:
+        def get_fyers_client(self):
+            responses = iter([{"s": "error", "code": -360, "message": "rate limited"},
+                              {"s": "ok", "candles": [[1]]}])
+            return SimpleNamespace(fno_historical_data=lambda data: next(responses))
+
+    class Fetcher:
+        def __init__(self, client, **kwargs):
+            self.client = client
+            self.on_retry = kwargs["on_retry"]
+            self.on_save_check = kwargs["on_save_check"]
+
+        def get_option_chain_data(self, config):
+            self.on_retry("NIFTY", [
+                {"expiry": "2020-01-02", "contract": "NSE:TESTCE", "reason": "Missing values",
+                 "fields": "delta", "suspected": 0, "examples": "", "reference": "not checked", "state": "pending"},
+                {"expiry": "2020-01-02", "contract": "NSE:SAVEDCE", "reason": "Data available; skipped",
+                 "fields": "", "suspected": 0, "examples": "", "reference": "not checked", "state": "skipped",
+                 "skipped_at": "2026-01-02T09:00:00+05:30"},
+            ])
+            request = {"symbol": "NSE:TESTCE", "range_from": "2020-01-01", "range_to": "2020-01-02"}
+            self.client.fno_historical_data(request)
+            self.client.fno_historical_data(request)
+            self.on_save_check("NIFTY", "2020-01-02", "NSE:TESTCE", "saved", greek_status)
+            return SimpleNamespace(ok=True)
+
+    _patch_local_download(monkeypatch, Auth, Fetcher)
+    queue = DownloadQueue(tmp_path / "store", tmp_path / "underlying", lambda *args: None, start_worker=False)
+    try:
+        job = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='running' WHERE id=?", (job,))
+        option_download.run_download(
+            {"symbol": "NIFTY", "start": "2020-01-01", "end": "2020-01-02"},
+            tmp_path / "store", tmp_path / "underlying", lambda: None,
+            lambda phase, calls, detail=None, call_date=None: queue._report(job, phase, calls, detail, call_date),
+        )
+        events = queue.contract_events(job, sort="event_time", order="asc")["rows"]
+        skipped = [event for event in events if event["action"] == "skip"]
+        attempts = sorted((event for event in events if event["action"] == "call"), key=lambda event: event["id"])
+        assert len(skipped) == 1 and skipped[0]["event_time"] == "2026-01-02T09:00:00+05:30"
+        assert [(event["status"], event["code"]) for event in attempts] == [("failed", "-360"), ("success", "")]
+        result = f"saved: {greek_status}" if greek_status else "saved"
+        assert [event["save_check"] for event in attempts] == ["not checked", result]
+        assert skipped[0]["save_check"] == "not applicable"
+        assert all(event["api"] == "fno_historical_data" and event["range_from"] == "2020-01-01"
+                   and event["range_to"] == "2020-01-02" and event["event_time"].endswith("+05:30")
+                   for event in attempts)
+        assert state(queue, job)["calls"] == 2
+    finally:
+        queue.close()
+
+
+def test_contract_save_check_can_finish_after_pause_and_survives_restart(tmp_path):
+    root = tmp_path / "store"
+    underlying = tmp_path / "underlying"
+    queue = DownloadQueue(root, underlying, lambda *args: None, start_worker=False)
+    try:
+        job = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='running' WHERE id=?", (job,))
+        event = {"expiry": "2020-01-02", "contract": "TESTCE", "event_time": "2026-01-02T09:00:00+05:30",
+                 "api": "history", "range_from": "2020-01-01", "range_to": "2020-01-02"}
+        event_id = queue._report(job, "contract candles", 1, {"contract_event_start": event}, "2026-01-02")
+        queue.control(job, "pause")
+        queue._report(job, "contract candles", 1, {"contract_event_finish": {
+            "id": event_id, "status": "success", "code": "", "reason": ""}})
+        queue._report(job, "contract candles", 1, {"contract_save_check": {
+            "expiry": event["expiry"], "contract": event["contract"], "status": "saved",
+            "reason": "Greeks not available (contract download)"}})
+        assert queue.contract_events(job, filters={"save_check": "Greeks not available"})["total"] == 1
+    finally:
+        queue.close()
+    reopened = DownloadQueue(root, underlying, lambda *args: None, start_worker=False)
+    try:
+        assert reopened.contract_events(job)["rows"][0]["save_check"] == (
+            "saved: Greeks not available (contract download)")
+    finally:
+        reopened.close()
+
+
+def test_saved_active_chunk_stays_verified_when_later_chunk_fails(tmp_path):
+    from history_option_data import HistoryOptionDataConfig, OptionDataStore
+    from history_option_data.steps.contract_candles_step import ContractCandlesStep
+
+    root, underlying = tmp_path / "store", tmp_path / "underlying"
+    expiry, contract, symbol = "2026-12-20", "NSE:TESTCE", "NSE:NIFTY50-INDEX"
+    queue = DownloadQueue(root, underlying, lambda *args: None, start_worker=False)
+    try:
+        job_id = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='running' WHERE id=?", (job_id,))
+
+        class Source:
+            calls = 0
+
+            def history(self, request):
+                self.calls += 1
+                event = {"expiry": expiry, "contract": contract, "event_time": "2026-12-01T09:00:00+05:30",
+                         "api": "history", "range_from": request["range_from"], "range_to": request["range_to"]}
+                event_id = queue._report(job_id, "contract candles", self.calls, {"contract_event_start": event},
+                                         "2026-12-01")
+                status = "success" if self.calls == 1 else "failed"
+                queue._report(job_id, "contract candles", self.calls, {"contract_event_finish": {
+                    "id": event_id, "status": status, "code": "", "reason": "",
+                }})
+                return ({"s": "ok", "candles": [[1796096700, 10.5, 11, 10, 10.75, 5, 100]]}
+                        if self.calls == 1 else {"s": "error"})
+
+        config = HistoryOptionDataConfig(symbols=(symbol,), output_dir=str(root), latest_expiries=None,
+                                         from_month=None, to_month=None, retry_missing_greeks=False,
+                                         force_retry_missing_greeks=False)
+        source = Source()
+        step = ContractCandlesStep(
+            source, OptionDataStore(root), config, today=date(2026, 12, 14),
+            on_save_check=lambda _, exp, name, status, reason: queue._report(
+                job_id, "contract candles", source.calls, {"contract_save_check": {
+                    "expiry": exp, "contract": name, "status": status, "reason": reason,
+                }}),
+        )
+        assert step._download_and_check(symbol, expiry, contract, "2026-08-01", "2026-12-02")[1] is None
+    finally:
+        queue.close()
+    reopened = DownloadQueue(root, underlying, lambda *args: None, start_worker=False)
+    try:
+        events = sorted(reopened.contract_events(job_id)["rows"], key=lambda row: row["id"])
+        assert [(event["status"], event["save_check"]) for event in events] == [
+            ("success", "saved: Greeks not available (contract download)"), ("failed", "not checked"),
+        ]
+    finally:
+        reopened.close()
+
+
+def test_unfinished_contract_attempt_is_marked_interrupted_after_restart(tmp_path):
+    root, underlying = tmp_path / "store", tmp_path / "underlying"
+    queue = DownloadQueue(root, underlying, lambda *args: None, start_worker=False)
+    try:
+        job = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='running' WHERE id=?", (job,))
+        queue._report(job, "contract candles", 1, {"contract_event_start": {
+            "expiry": "2020-01-02", "contract": "TESTCE", "event_time": "2026-01-02T09:00:00+05:30",
+            "api": "history", "range_from": "2020-01-01", "range_to": "2020-01-02"}}, "2026-01-02")
+    finally:
+        queue.close()
+    reopened = DownloadQueue(root, underlying, lambda *args: None, start_worker=False)
+    try:
+        event = reopened.contract_events(job)["rows"][0]
+        assert (event["status"], event["save_check"]) == ("interrupted", "not checked")
+    finally:
+        reopened.close()
+
+
+def test_contract_broker_exception_records_failed_attempt(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from local_runner import option_download
+
+    class Auth:
+        def get_fyers_client(self):
+            def fail(data):
+                raise OSError("network failure")
+            return SimpleNamespace(history=fail)
+
+    class Fetcher:
+        def __init__(self, client, **kwargs):
+            self.client = client
+            self.on_retry = kwargs["on_retry"]
+
+        def get_option_chain_data(self, config):
+            self.on_retry("NIFTY", [{"expiry": "2020-01-02", "contract": "TESTCE", "reason": "No saved file",
+                                      "fields": "", "suspected": 0, "examples": "", "reference": "not checked",
+                                      "state": "pending"}])
+            with pytest.raises(OSError):
+                self.client.history({"symbol": "TESTCE"})
+            return SimpleNamespace(ok=True)
+
+    _patch_local_download(monkeypatch, Auth, Fetcher)
+    queue = DownloadQueue(tmp_path / "store", tmp_path / "underlying", lambda *args: None, start_worker=False)
+    try:
+        job = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='running' WHERE id=?", (job,))
+        option_download.run_download(
+            {"symbol": "NIFTY", "start": "2020-01-01", "end": "2020-01-02"},
+            tmp_path / "store", tmp_path / "underlying", lambda: None,
+            lambda phase, calls, detail=None, call_date=None: queue._report(job, phase, calls, detail, call_date),
+        )
+        event = queue.contract_events(job)["rows"][0]
+        assert (event["status"], event["reason"], event["save_check"]) == ("failed", "OSError", "not checked")
+    finally:
+        queue.close()
 
 
 def _used_one_second_limiter(tmp_path):
     from brokers.fyers_rate_limit import SharedCallRateLimiter
 
-    (tmp_path / "fyers-rate-limits.json").write_text('{"max_calls_per_second": 1}', encoding="utf-8")
+    (tmp_path / "download-config.json").write_text('{"max_calls_per_second": 1}', encoding="utf-8")
     now = [0.0]
     limiter = SharedCallRateLimiter(tmp_path, lambda: now[0], lambda seconds: now.__setitem__(0, now[0] + seconds))
     limiter.acquire()
@@ -271,7 +561,7 @@ def test_local_download_counts_parallel_failed_attempts_and_retries(tmp_path, mo
     from brokers.fyers_rate_limit import SharedCallRateLimiter, SharedFyersClient
     from local_runner import option_download
 
-    (tmp_path / "fyers-rate-limits.json").write_text(
+    (tmp_path / "download-config.json").write_text(
         '{"max_calls_per_second": 20, "max_calls_per_minute": 20}', encoding="utf-8",
     )
     attempts, reports = [], []
@@ -433,11 +723,11 @@ def test_pause_resume_and_terminate_preserve_queue_order_and_progress(tmp_path):
     queue = DownloadQueue(tmp_path / "store", tmp_path / "underlying", runner)
     try:
         first = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
-        second = queue.enqueue("SBIN", "2020-01-01", "2020-01-02")["id"]
         wait_for(lambda: state(queue, first)["calls"] == 3)
+        second = queue.enqueue("SBIN", "2020-01-01", "2020-01-02")["id"]
+        wait_for(lambda: state(queue, second)["state"] == "running" and state(queue, second)["calls"] == 3)
         queue.control(first, "pause")
         wait_for(lambda: state(queue, first)["state"] == "paused")
-        wait_for(lambda: state(queue, second)["state"] == "running" and state(queue, second)["calls"] == 3)
         queue.control(second, "terminate")
         wait_for(lambda: state(queue, second)["state"] == "terminated")
         queue.control(first, "resume")
@@ -447,6 +737,133 @@ def test_pause_resume_and_terminate_preserve_queue_order_and_progress(tmp_path):
         assert started == [first, second, first]
         assert state(queue, second)["calls"] == 3
     finally:
+        queue.close()
+
+
+def test_retry_details_survive_pause_and_resume(tmp_path):
+    release = threading.Event()
+    detail = {"expiry": "2020-01-02", "contract": "TESTCE", "reason": "Missing values", "fields": "delta",
+              "suspected": 0, "examples": "", "reference": "unavailable", "state": "pending"}
+
+    def runner(job, store, underlying, check, report):
+        report("contract candles", 0, {"retry_details": [detail]})
+        while not release.wait(0.01):
+            check()
+        check()
+        report("contract candles", 0, {"retry_details": [{**detail, "state": "retried"}]})
+
+    queue = DownloadQueue(tmp_path / "store", tmp_path / "underlying", runner)
+    try:
+        job = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+        wait_for(lambda: bool(queue.retry_details(job)["rows"]))
+        queue.control(job, "pause")
+        wait_for(lambda: state(queue, job)["state"] == "paused")
+        assert queue.retry_details(job)["rows"][0]["state"] == "interrupted"
+        queue.control(job, "resume")
+        wait_for(lambda: queue.retry_details(job)["rows"][0]["state"] == "pending")
+        release.set()
+        wait_for(lambda: state(queue, job)["state"] == "completed")
+        assert queue.retry_details(job)["rows"][0]["state"] == "retried"
+    finally:
+        release.set()
+        queue.close()
+
+
+def test_configured_job_limit_keeps_other_symbols_queued(tmp_path, monkeypatch):
+    from history_option_data.storage import download_queue
+
+    defaults = download_queue.load_download_settings()
+    monkeypatch.setattr(download_queue, "load_download_settings", lambda: {**defaults, "max_running_jobs": 1})
+    release = threading.Event()
+    second_started = threading.Event()
+
+    def runner(job, store, underlying, check, report):
+        if job["symbol"] == "SBIN":
+            second_started.set()
+        assert release.wait(5)
+
+    queue = DownloadQueue(tmp_path / "store", tmp_path / "underlying", runner)
+    try:
+        first = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+        wait_for(lambda: state(queue, first)["state"] == "running")
+        second = queue.enqueue("SBIN", "2020-01-01", "2020-01-02")["id"]
+        assert not second_started.wait(0.3)
+        assert state(queue, second)["state"] == "queued"
+        release.set()
+        assert second_started.wait(5)
+        wait_for(lambda: state(queue, second)["state"] == "completed")
+    finally:
+        release.set()
+        queue.close()
+
+
+def test_distinct_symbols_run_together_and_same_symbol_waits_for_safe_writes(tmp_path):
+    release = threading.Event()
+
+    def runner(job, store, underlying, check, report):
+        while not release.wait(0.01):
+            check()
+        check()
+
+    queue = DownloadQueue(tmp_path / "store", tmp_path / "underlying", runner)
+    try:
+        first = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+        wait_for(lambda: state(queue, first)["state"] == "running")
+        same = queue.enqueue("NIFTY50", "2020-01-03", "2020-01-04")["id"]
+        other = queue.enqueue("SBIN", "2020-01-01", "2020-01-02")["id"]
+        wait_for(lambda: state(queue, other)["state"] == "running")
+        assert state(queue, first)["state"] == "running"
+        assert state(queue, same)["state"] == "queued"
+        queue.control(first, "pause")
+        wait_for(lambda: state(queue, first)["state"] == "paused")
+        wait_for(lambda: state(queue, same)["state"] == "running")
+        assert state(queue, other)["state"] == "running"
+        release.set()
+        wait_for(lambda: state(queue, same)["state"] == "completed")
+        wait_for(lambda: state(queue, other)["state"] == "completed")
+    finally:
+        release.set()
+        queue.close()
+
+
+def test_jobs_share_rate_limit_without_waiting_for_other_calls_to_finish(tmp_path):
+    from brokers.fyers_rate_limit import SharedCallRateLimiter, SharedFyersClient, cancellation_check
+    from types import SimpleNamespace
+
+    rate_dir = tmp_path / "rate"
+    rate_dir.mkdir()
+    (rate_dir / "download-config.json").write_text(
+        '{"max_calls_per_second": 1, "max_calls_per_minute": 200, "max_in_flight": 20}', encoding="utf-8",
+    )
+    release = threading.Event()
+    both_entered = threading.Event()
+    guard = threading.Lock()
+    starts = []
+
+    def history(data):
+        with guard:
+            starts.append(time.monotonic())
+            if len(starts) == 2:
+                both_entered.set()
+        assert release.wait(5)
+
+    client = SharedFyersClient(SimpleNamespace(history=history), SharedCallRateLimiter(rate_dir))
+
+    def runner(job, store, underlying, check, report):
+        with cancellation_check(check):
+            client.history({})
+
+    queue = DownloadQueue(tmp_path / "store", tmp_path / "underlying", runner)
+    try:
+        first = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+        second = queue.enqueue("SBIN", "2020-01-01", "2020-01-02")["id"]
+        assert both_entered.wait(5)
+        assert starts[1] - starts[0] >= 0.95
+        assert state(queue, first)["state"] == state(queue, second)["state"] == "running"
+        release.set()
+        wait_for(lambda: state(queue, first)["state"] == state(queue, second)["state"] == "completed")
+    finally:
+        release.set()
         queue.close()
 
 
@@ -1067,12 +1484,19 @@ def test_local_download_uses_configured_paths_and_selected_dates(tmp_path, monke
         return {expiry: {"futures": [], "options": ["NSE:TESTCE"]}}
 
     monkeypatch.setattr(run_local, "load_active_contracts", active_contracts)
+    defaults = option_download.load_download_settings()
+    monkeypatch.setattr(option_download, "load_download_settings",
+                        lambda: {**defaults, "enable_non_expired_expiries": active})
     store, underlying = tmp_path / "options", tmp_path / "candles"
     progress = []
+    def report(phase, calls, detail=None, call_date=None):
+        progress.append((phase, calls, detail))
+        if detail and "contract_event_start" in detail:
+            return len(progress)
+
     option_download.run_download(
         {"symbol": "NIFTY", "start": start, "end": end, "calls": 4},
-        store, underlying, lambda: None,
-        lambda phase, calls, detail=None, call_date=None: progress.append((phase, calls, detail)),
+        store, underlying, lambda: None, report,
     )
 
     assert underlying_calls == [(underlying, ("NIFTY",), start, end)]

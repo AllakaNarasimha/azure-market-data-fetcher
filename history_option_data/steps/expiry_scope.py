@@ -24,8 +24,11 @@ class ExpiryScope:
     def contract_list_expiries(self, known: Collection[str], active: Collection[str]) -> list[str]:
         """Expiries that get a contract list: the known ones inside the window, plus the upcoming active ones."""
         if self._config.trading_range is None:
-            return sorted(day for day in known if day >= self.start)
-        every = {expiry for expiry in known if expiry < self._today} | set(active)
+            return sorted(day for day in known if day >= self.start
+                          and (self._config.enable_non_expired_expiries or day < self._today))
+        every = {expiry for expiry in known if expiry < self._today}
+        if self._config.enable_non_expired_expiries:
+            every |= set(active)
         return sorted(day for day in every if self.start <= day <= self.end)
 
     def candle_expiries(self, listed: Collection[str], active: Collection[str]) -> list[str]:
@@ -33,13 +36,14 @@ class ExpiryScope:
         if self._config.trading_range is None:
             in_scope = [e for e in listed if e < self._today]
         else:
-            in_scope = [e for e in listed if self.start <= e <= self.end and (e < self._today or e in active)]
+            in_scope = [e for e in listed if self.start <= e <= self.end and
+                        (e < self._today or (self._config.enable_non_expired_expiries and e in active))]
         return self._by_period(in_scope)
 
     def plan_expiries(self, expiries: list[str]) -> list[str]:
         """The expiries shown in the plan once the expiry dates are known."""
         if self._config.trading_range is not None:
-            return expiries
+            return [e for e in expiries if self._config.enable_non_expired_expiries or e < self._today]
         return self._by_period([e for e in expiries if e < self._today])
 
     def _by_period(self, expiries: list[str]) -> list[str]:

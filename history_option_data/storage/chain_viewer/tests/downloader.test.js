@@ -4,6 +4,9 @@ import test from "node:test";
 import { JSDOM } from "jsdom";
 
 const moduleUrl = source => `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
+const defaultSettings = {
+  enable_non_expired_expiries: false, retry_missing_greeks: false, force_retry_missing_greeks: false,
+};
 const mocks = {
   "/static/shared.js": `
     export const $ = id => document.getElementById(id);
@@ -15,6 +18,8 @@ const mocks = {
   "/static/expiry-plan.js": "export const updateExpiryPlan = () => {};",
   "/static/download-tables.js": `
     export const createDownloadTables = () => ({ jobs() {}, availability() {}, brokerCalls() {} });
+    export const createContractEvents = () => () => {};
+    export const createMissingDataDetails = () => job => globalThis.downloaderTest.missingJobs?.push(job);
   `,
 };
 
@@ -29,7 +34,8 @@ for (const outcome of ["complete", "error"]) {
       rejectAvailability = reject;
     });
     globalThis.downloaderTest = {
-      api: path => path === "availability" ? availability : Promise.resolve([]),
+      api: path => path === "availability" ? availability :
+        Promise.resolve(path === "download-settings" ? { settings: defaultSettings } : []),
       post: async () => ({ id: 1, state: "paused" }),
     };
     try {
@@ -56,3 +62,324 @@ for (const outcome of ["complete", "error"]) {
     }
   });
 }
+
+test("viewer loads retry defaults from download config", async () => {
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  const dom = new JSDOM(html, { url: "http://localhost" });
+  globalThis.document = dom.window.document;
+  globalThis.downloaderTest = {
+    api: async path => path === "holidays" ? [] : {
+      settings: { ...defaultSettings, retry_missing_greeks: true, force_retry_missing_greeks: true },
+    },
+    post: async () => ({}),
+  };
+  try {
+    let source = readFileSync(new URL("../downloader.js", import.meta.url), "utf8");
+    for (const [path, mock] of Object.entries(mocks)) source = source.replace(`"${path}"`, `"${moduleUrl(mock)}"`);
+    source = source.replace('"/static/job-view.js"', `"${new URL("../job-view.js", import.meta.url).href}"`);
+    const { loadHolidays } = await import(`${moduleUrl(source)}#download-defaults`);
+    await loadHolidays();
+    assert.equal(document.getElementById("retry-missing-greeks").checked, true);
+    assert.equal(document.getElementById("force-retry-greeks").checked, true);
+    assert.equal(document.getElementById("queue-download").disabled, false);
+  } finally {
+    delete globalThis.downloaderTest;
+    delete globalThis.document;
+    dom.window.close();
+  }
+});
+
+test("updated defaults preserve unrelated retry choices and enforce their dependency", async () => {
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  const dom = new JSDOM(html, { url: "http://localhost" });
+  globalThis.document = dom.window.document;
+  globalThis.downloaderTest = { api: async () => [], post: async () => ({}) };
+  try {
+    let source = readFileSync(new URL("../downloader.js", import.meta.url), "utf8");
+    for (const [path, mock] of Object.entries(mocks)) source = source.replace(`"${path}"`, `"${moduleUrl(mock)}"`);
+    source = source.replace('"/static/job-view.js"', `"${new URL("../job-view.js", import.meta.url).href}"`);
+    const { updateRetryDefaults } = await import(`${moduleUrl(source)}#updated-defaults`);
+    const retry = document.getElementById("retry-missing-greeks");
+    const force = document.getElementById("force-retry-greeks");
+    retry.checked = true;
+    force.checked = true;
+    updateRetryDefaults(
+      { retry_missing_greeks: false, force_retry_missing_greeks: false },
+      { retry_missing_greeks: true, force_retry_missing_greeks: false },
+    );
+    assert.equal(force.checked, true);
+    updateRetryDefaults(
+      { retry_missing_greeks: true, force_retry_missing_greeks: false },
+      { retry_missing_greeks: false, force_retry_missing_greeks: false },
+    );
+    assert.equal(retry.checked, false);
+    assert.equal(force.checked, false);
+  } finally {
+    delete globalThis.downloaderTest;
+    delete globalThis.document;
+    dom.window.close();
+  }
+});
+
+test("changing active-expiry settings invalidates displayed and in-flight availability", async () => {
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  const dom = new JSDOM(html, { url: "http://localhost" });
+  globalThis.document = dom.window.document;
+  let resolvePending, requests = 0;
+  globalThis.downloaderTest = {
+    api: path => {
+      if (path !== "availability") return Promise.resolve([]);
+      requests++;
+      return requests === 1 ? Promise.resolve({ state: "complete", days: [] }) :
+        new Promise(resolve => { resolvePending = resolve; });
+    },
+    post: async () => ({}),
+  };
+  try {
+    const select = document.getElementById("download-symbol");
+    select.add(new dom.window.Option("NIFTY", "NIFTY"));
+    let source = readFileSync(new URL("../downloader.js", import.meta.url), "utf8");
+    for (const [path, mock] of Object.entries(mocks)) source = source.replace(`"${path}"`, `"${moduleUrl(mock)}"`);
+    source = source.replace('"/static/job-view.js"', `"${new URL("../job-view.js", import.meta.url).href}"`);
+    const { applyDownloadSettings } = await import(`${moduleUrl(source)}#availability-settings`);
+    const previous = { enable_non_expired_expiries: false, retry_missing_greeks: false,
+      force_retry_missing_greeks: false };
+    const changed = { ...previous, enable_non_expired_expiries: true };
+
+    await document.getElementById("check-availability").onclick();
+    assert.equal(document.getElementById("availability").hidden, false);
+    applyDownloadSettings(previous, { ...previous });
+    assert.equal(document.getElementById("availability").hidden, false);
+    applyDownloadSettings(previous, changed);
+    assert.equal(document.getElementById("availability").hidden, true);
+    assert.match(document.getElementById("availability-message").textContent, /check availability again/i);
+
+    const pending = document.getElementById("check-availability").onclick();
+    applyDownloadSettings(changed, previous);
+    resolvePending({ state: "complete", days: [] });
+    await pending;
+    assert.equal(document.getElementById("availability").hidden, true);
+    assert.match(document.getElementById("availability-message").textContent, /check availability again/i);
+  } finally {
+    delete globalThis.downloaderTest;
+    delete globalThis.document;
+    dom.window.close();
+  }
+});
+
+test("external settings changes refresh defaults and invalidate availability before queueing", async () => {
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  const dom = new JSDOM(html, { url: "http://localhost" });
+  globalThis.document = dom.window.document;
+  let settings = { ...defaultSettings };
+  const requests = [];
+  globalThis.downloaderTest = {
+    api: async path => path === "download-settings" ? { settings: { ...settings } } :
+      path === "availability" ? { state: "complete", days: [] } : [],
+    post: async (path, body) => { requests.push({ path, body }); return { id: 1, state: "queued" }; },
+  };
+  try {
+    const select = document.getElementById("download-symbol");
+    select.add(new dom.window.Option("NIFTY", "NIFTY"));
+    let source = readFileSync(new URL("../downloader.js", import.meta.url), "utf8");
+    for (const [path, mock] of Object.entries(mocks)) source = source.replace(`"${path}"`, `"${moduleUrl(mock)}"`);
+    source = source.replace('"/static/job-view.js"', `"${new URL("../job-view.js", import.meta.url).href}"`);
+    const { loadHolidays, refreshJobs } = await import(`${moduleUrl(source)}#external-settings`);
+    await loadHolidays();
+    document.getElementById("download-start").value = "2026-12-01";
+    document.getElementById("download-end").value = "2026-12-02";
+    await document.getElementById("check-availability").onclick();
+    assert.equal(document.getElementById("availability").hidden, false);
+    settings = { ...settings, enable_non_expired_expiries: true, retry_missing_greeks: true };
+    await refreshJobs();
+    assert.equal(document.getElementById("availability").hidden, true);
+    assert.match(document.getElementById("availability-message").textContent, /check availability again/i);
+    const retry = document.getElementById("retry-missing-greeks");
+    assert.equal(retry.checked, true);
+
+    retry.checked = false;
+    await refreshJobs();
+    assert.equal(retry.checked, false);
+    settings = { ...settings, force_retry_missing_greeks: true };
+    await document.getElementById("download-form").onsubmit({ preventDefault() {} });
+    assert.equal(requests[0].body.retry_missing_greeks, true);
+    assert.equal(requests[0].body.force_retry_missing_greeks, true);
+  } finally {
+    delete globalThis.downloaderTest;
+    delete globalThis.document;
+    dom.window.close();
+  }
+});
+
+test("an older settings response cannot undo a save in this tab", async () => {
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  const dom = new JSDOM(html, { url: "http://localhost" });
+  globalThis.document = dom.window.document;
+  let settings = { ...defaultSettings }, resolveOld;
+  globalThis.downloaderTest = {
+    api: path => {
+      if (path !== "download-settings") return Promise.resolve([]);
+      if (!resolveOld) return new Promise(resolve => { resolveOld = resolve; });
+      return Promise.resolve({ settings: { ...settings } });
+    },
+    post: async () => ({}),
+  };
+  try {
+    let source = readFileSync(new URL("../downloader.js", import.meta.url), "utf8");
+    for (const [path, mock] of Object.entries(mocks)) source = source.replace(`"${path}"`, `"${moduleUrl(mock)}"`);
+    source = source.replace('"/static/job-view.js"', `"${new URL("../job-view.js", import.meta.url).href}"`);
+    const { applyDownloadSettings, refreshJobs } = await import(`${moduleUrl(source)}#stale-settings-response`);
+    const refresh = refreshJobs();
+    await Promise.resolve();
+    settings = { ...settings, retry_missing_greeks: true };
+    applyDownloadSettings(defaultSettings, settings);
+    resolveOld({ settings: { ...defaultSettings } });
+    await refresh;
+    assert.equal(document.getElementById("retry-missing-greeks").checked, true);
+  } finally {
+    delete globalThis.downloaderTest;
+    delete globalThis.document;
+    dom.window.close();
+  }
+});
+
+test("queueing reports a settings refresh failure instead of submitting stale values", async () => {
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  const dom = new JSDOM(html, { url: "http://localhost" });
+  globalThis.document = dom.window.document;
+  const requests = [];
+  globalThis.downloaderTest = {
+    api: async () => { throw new Error("Settings unavailable"); },
+    post: async (...args) => { requests.push(args); },
+  };
+  try {
+    let source = readFileSync(new URL("../downloader.js", import.meta.url), "utf8");
+    for (const [path, mock] of Object.entries(mocks)) source = source.replace(`"${path}"`, `"${moduleUrl(mock)}"`);
+    source = source.replace('"/static/job-view.js"', `"${new URL("../job-view.js", import.meta.url).href}"`);
+    await import(`${moduleUrl(source)}#settings-refresh-failure`);
+    await document.getElementById("download-form").onsubmit({ preventDefault() {} });
+    assert.equal(requests.length, 0);
+    assert.match(document.getElementById("download-message").textContent, /settings unavailable/i);
+  } finally {
+    delete globalThis.downloaderTest;
+    delete globalThis.document;
+    dom.window.close();
+  }
+});
+
+test("both calendars highlight exactly 100 calendar days before today without enabling closed days", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2027, 0, 15, 12) });
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  const dom = new JSDOM(html, { url: "http://localhost" });
+  globalThis.document = dom.window.document;
+  globalThis.downloaderTest = {
+    api: async path => path === "holidays" ? [] : {
+      settings: { ...defaultSettings, retry_missing_greeks: true },
+    },
+    post: async () => ({}),
+  };
+  try {
+    let source = readFileSync(new URL("../downloader.js", import.meta.url), "utf8");
+    for (const [path, mock] of Object.entries(mocks)) source = source.replace(`"${path}"`, `"${moduleUrl(mock)}"`);
+    source = source.replace('"/static/job-view.js"', `"${new URL("../job-view.js", import.meta.url).href}"`);
+    const { loadHolidays } = await import(`${moduleUrl(source)}#hundred-days`);
+    await loadHolidays();
+
+    for (const id of ["download-start", "download-end"]) {
+      document.getElementById(id).value = "2026-10-01";
+      document.getElementById(`${id}-picker`).click();
+      const panel = document.getElementById(`${id}-calendar`);
+      const highlighted = panel.querySelectorAll(".hundred-days-ago");
+      assert.equal(highlighted.length, 1);
+      assert.equal(highlighted[0].getAttribute("aria-label"), "2026-10-07, 100 days before today");
+      assert.equal(highlighted[0].disabled, false);
+      panel.querySelector('[aria-label="Previous month"]').click();
+      assert.equal(panel.querySelectorAll(".hundred-days-ago").length, 0);
+    }
+
+    t.mock.timers.setTime(new Date(2026, 11, 28, 12).getTime());
+    document.getElementById("download-start-picker").click();
+    document.getElementById("download-start").value = "2026-09-01";
+    document.getElementById("download-start-picker").click();
+    const closedDate = document.querySelector("#download-start-calendar .hundred-days-ago");
+    assert.equal(closedDate.getAttribute("aria-label"), "2026-09-19, 100 days before today");
+    assert.equal(closedDate.disabled, true);
+    assert.match(closedDate.title, /Weekend or known NSE holiday/);
+  } finally {
+    delete globalThis.downloaderTest;
+    delete globalThis.document;
+    dom.window.close();
+  }
+});
+
+test("force retry selects missing-Greeks retry and submits both options", async () => {
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  const dom = new JSDOM(html, { url: "http://localhost" });
+  globalThis.document = dom.window.document;
+  const requests = [];
+  globalThis.downloaderTest = {
+    api: async path => path === "download-settings" ? { settings: defaultSettings } : [],
+    post: async (path, body) => {
+      requests.push({ path, body });
+      return { id: 1, state: "queued" };
+    },
+  };
+  try {
+    let source = readFileSync(new URL("../downloader.js", import.meta.url), "utf8");
+    for (const [path, mock] of Object.entries(mocks)) source = source.replace(`"${path}"`, `"${moduleUrl(mock)}"`);
+    source = source.replace('"/static/job-view.js"', `"${new URL("../job-view.js", import.meta.url).href}"`);
+    const { loadHolidays } = await import(`${moduleUrl(source)}#force-retry`);
+    await loadHolidays();
+
+    const retry = document.getElementById("retry-missing-greeks");
+    const force = document.getElementById("force-retry-greeks");
+    assert.equal(force.disabled, false);
+    force.click();
+    assert.equal(retry.checked, true);
+    assert.equal(force.checked, true);
+    await document.getElementById("download-form").onsubmit({ preventDefault() {} });
+    assert.equal(requests[0].body.retry_missing_greeks, true);
+    assert.equal(requests[0].body.force_retry_missing_greeks, true);
+
+    retry.click();
+    assert.equal(force.checked, false);
+  } finally {
+    delete globalThis.downloaderTest;
+    delete globalThis.document;
+    dom.window.close();
+  }
+});
+
+test("missing-data details follow the selected job", async () => {
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  const dom = new JSDOM(html, { url: "http://localhost" });
+  globalThis.document = dom.window.document;
+  const missingJobs = [];
+  globalThis.downloaderTest = {
+    missingJobs,
+    api: async path => {
+      if (path === "jobs") return [8, 9].map(id => ({ id, symbol: "NIFTY", state: "running", start: "2020-01-01",
+        end: "2020-01-01", expiries: [], daily_calls: [], calls: 0 }));
+      if (path === "download-settings") return { settings: defaultSettings };
+      return [];
+    },
+    post: async () => ({}),
+  };
+  try {
+    let source = readFileSync(new URL("../downloader.js", import.meta.url), "utf8");
+    for (const [path, mock] of Object.entries(mocks)) source = source.replace(`"${path}"`, `"${moduleUrl(mock)}"`);
+    source = source.replace('"/static/job-view.js"', `"${new URL("../job-view.js", import.meta.url).href}"`);
+    const { refreshJobs } = await import(`${moduleUrl(source)}#retry-details`);
+    await refreshJobs();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(missingJobs.at(-1), "8");
+    const select = document.getElementById("retry-job");
+    select.value = "9";
+    select.dispatchEvent(new dom.window.Event("change"));
+    assert.equal(missingJobs.at(-1), "9");
+  } finally {
+    delete globalThis.downloaderTest;
+    delete globalThis.document;
+    dom.window.close();
+  }
+});

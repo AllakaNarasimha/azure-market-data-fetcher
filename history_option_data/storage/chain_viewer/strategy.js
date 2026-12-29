@@ -1,4 +1,4 @@
-import { $, api, fill, fillSymbols, post, table } from "/static/shared.js";
+import { $, api, fillExpiries, fillSymbols, post, table } from "/static/shared.js";
 
 let strategyTicket = 0;
 let strategySelectionTicket = 0;
@@ -46,7 +46,7 @@ export async function loadStrategyExpiries() {
       if (mine !== strategySelectionTicket) return;
     } while (result.state === "pending");
     const expiries = [...(result.days[day] || [])].sort();
-    fill(expiry, expiries, expiries.includes(previous) ? previous : expiries[0]);
+    fillExpiries(expiry, expiries, expiries.includes(previous) ? previous : expiries[0]);
     expiry.disabled = !expiries.length;
     $("strategy-expiry-note").textContent = expiries.length ? "" : "No saved option expiries are available for this symbol and trading day.";
     updateStrategyRunButton();

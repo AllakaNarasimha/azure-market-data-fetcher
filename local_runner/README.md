@@ -24,15 +24,19 @@ underlying candles (100-day windows) -> expiry dates (365-day windows, longer ra
 expiry -> last 100 days of candles per contract. Every step skips what is saved, so a repeat run makes no calls.
 
 With `trading_from` and `trading_to` in `--config`, the expiry window is From through To + 99 calendar days,
-inclusive, with all actual expiries rather than a fixed count. Expired contracts keep their configured history
-windows. Active NSE contracts are discovered from the current Fyers symbol master and downloaded with the
-regular History API for the selected past trading dates, split into requests of at most 100 days.
-Active discovery is refreshed on repeat runs. Regular History has no historical Greeks; they remain null.
+inclusive, with all eligible expiries rather than a fixed count. By default, `enable_non_expired_expiries` is
+`false`, so expiries on or after today are excluded from downloads and availability checks. Set it to `true` to
+include them; active NSE contracts are then discovered from the current Fyers symbol master and downloaded with the
+regular History API for the selected past trading dates, split into requests of at most 100 days. Active discovery
+is refreshed on repeat runs. Regular History has no historical Greeks; they remain null.
 
 Everything the fetcher needs is one `HistoryOptionDataConfig` (frozen dataclass, `from_dict` / `to_dict`): `symbols`,
 `years`, `output_dir`, `latest_expiries`, `expiry_batch_size`, `retry_no_data`, `fetch_underlying`,
 `expiry_dates_window_days`, `contract_history_days`, `trading_from`, `trading_to`, `call_interval_seconds` and the
-rate-limit settings. `--config` takes that as JSON instead of the other option-chain download flags.
+rate-limit settings. The repository's [download-config.json](../download-config.json) supplies download defaults;
+saved user overrides in `download-config.user.json` take precedence.
+`--config` applies the supplied JSON over those defaults instead of the other option-chain download flags.
+For a trading-date range, inherited expiry filters are ignored. Explicit expiry filters in the same JSON are rejected.
 
 ```python
 fetcher = HistoryOptionDataFetcher(fyers_client, underlying_candles=None, symbol_resolver=to_fyers_symbol)
@@ -46,24 +50,27 @@ and viewer supply `load_active_contracts`. Other exchanges fail explicitly rathe
 ## Local Fyers call limits
 
 The local runner and viewer coordinate Fyers calls through one shared sliding-window limiter. Calls wait when either
-limit is full. In-flight calls count until they finish, and then remain counted for the applicable window. This allows
-parallel calls but can reduce throughput; network delays can still affect when Fyers receives requests. Defaults are
-5 calls per second, 200 calls per minute, and one contract-download worker. To change
-them, create `%LOCALAPPDATA%\azure-market-data-fetcher\fyers-rate-limits.json` on Windows:
+start-rate limit or the in-flight limit is full. The limits apply across participating processes, not per job.
+Use **Download configuration** in the Downloader tab's top-right menu to set shared limits, download defaults,
+retry behavior, request timeouts, and viewer job capacity. Saved differences are stored in the Git-ignored
+`download-config.user.json`, leaving [download-config.json](../download-config.json) unchanged. Use **Reset to
+defaults** to remove all overrides. The default limits are 5 calls per second, 200 per minute, and 20 in flight.
+Network delays can affect when Fyers receives requests. All fields are required; invalid settings stop the
+download instead of falling back silently. Keep credentials in `local.settings.json`, not in the download config.
 
-```json
-{
-  "max_calls_per_second": 10,
-  "max_calls_per_minute": 500,
-  "parallel_calls": 4
-}
-```
+The viewer shares one contract-worker pool across jobs, sized by `max_in_flight`. `max_running_jobs` limits
+simultaneous jobs; jobs for the same symbol still run separately. The CLI uses `parallel_calls`, which
+`--parallel-calls` or `--config` can override. Per-download limits can be stricter than the shared limits, but
+cannot override them. The viewer's symbol, date range, and retry checkboxes override config defaults for each job;
+expiry filters apply to CLI downloads rather than date-selected viewer jobs.
 
-All settings must be positive integers. All participating processes read the same file; omitted settings use their
-defaults. The viewer reads the worker count when a job starts. `--parallel-calls` overrides it for the CLI, and
-`--config` can set per-download limits and workers. A per-download limit can be stricter, but cannot override the
-shared limit. Changing a limit applies to subsequent calls; an existing download can still retain its earlier
-per-download limit until restarted.
+Participating processes from this repository read the same defaults and user overrides. The old
+`%LOCALAPPDATA%\azure-market-data-fetcher\fyers-rate-limits.json` is no longer read by the updated code. Restart all
+older running processes before changing the limits so they do not enforce conflicting settings. Different repository
+copies have separate config files; use the same limits in every copy that runs at the same time. Shared limits and
+timeouts are read for subsequent calls. A running job retains its earlier per-download settings; restart the job to
+apply changes. Restart the viewer to apply `max_in_flight` increases to its worker pool or changes to
+`max_running_jobs`. Direct `HistoryOptionDataConfig` defaults are loaded when the process imports the module.
 
 The limiter covers local Fyers clients and authentication, including underlying history, availability discovery,
 and retries. It does not cover other Windows users, other machines, older processes started before this change,
@@ -91,7 +98,7 @@ By default, layout is under `<results root>/contracts/expiry-data/` (see "Where 
 | How many candle days and rows?      | Parquet `_datetime` column                  | One column          |
 | What expiry dates are saved?        | `expiry-dates/<symbol>.json`                | One small JSON file |
 
-Contract candles are saved as `history/<partition>/<contract>.parquet` (IST `datetime`, float32 prices, int32 volume
+Contract candles are saved as `history/<partition>/<contract>.parquet` (IST `datetime`, float32 prices, nullable int32 volume
 and open interest, plus float32 `implied_volatility`, `delta`, `gamma`, `theta` and `vega` as Fyers computes them at each
 candle close). Contracts Fyers has no data for are recorded as `no_data` and not asked again. A manifest saved by an older
 data version (before the Greeks were stored) keeps only its `no_data` entries, so the other contracts are downloaded again.
@@ -149,8 +156,17 @@ What decides each skip:
 
 Re-download rules: an `ok` contract whose parquet file is gone is downloaded again; a contract list fetched on or before
 its expiry day is fetched again (lists without a `fetched_on` stamp are treated as final); `no_data` is final unless
-`retry_no_data` is set in the config; a contract that failed is never recorded, so it is retried. The underlying
+`retry_no_data` or force retry is enabled; a contract that failed is retried. The underlying
 candle window ends today after the 15:30 close, otherwise yesterday, and skips the known NSE holidays.
+
+With `retry_missing_greeks` enabled, the fetcher also checks missing candle fields and option Greeks within the
+selected dates. The viewer supplies saved underlying timestamps for suspected candle-gap checks; without that
+reference, timestamp coverage is unknown. Unfinished requested ranges are downloaded even when saved candles exist.
+Unchanged gaps are skipped after a successful retry, and `force_retry_missing_greeks` retries those gaps and recorded
+`no_data` contracts. Incomplete active downloads first resume through the History API; after the range completes, active
+options with missing Greeks are attempted through the expired F&O API, which Fyers may reject. The configuration names
+are retained for compatibility. See the
+[viewer download instructions](../history_option_data/storage/README.md#download-from-the-viewer) for details.
 
 ## Bulk 1-minute candle download
 

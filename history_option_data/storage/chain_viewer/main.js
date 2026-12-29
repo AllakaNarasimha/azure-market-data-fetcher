@@ -1,7 +1,8 @@
-import { $ } from "/static/shared.js";
+import { $, api, post } from "/static/shared.js";
 import { fail, loadSymbols } from "/static/chain.js";
-import { downloadError, loadDownloadSymbols, loadHolidays, refreshJobs } from "/static/downloader.js";
+import { applyDownloadSettings, downloadError, loadDownloadSymbols, loadHolidays, refreshJobs } from "/static/downloader.js";
 import { strategyDefaults } from "/static/strategy.js";
+import { initDownloadSettings } from "/static/download-settings.js";
 
 const tabs = [...document.querySelectorAll('[role="tab"]')];
 
@@ -12,6 +13,11 @@ function selectTab(tab, focus = false) {
     item.tabIndex = active ? 0 : -1;
     $(item.getAttribute("aria-controls")).hidden = !active;
   });
+  $("app-menu").hidden = tab.id !== "tab-download";
+  if ($("app-menu").hidden) {
+    $("app-menu-options").hidden = true;
+    $("menu-toggle").setAttribute("aria-expanded", "false");
+  }
   if (tab.id === "tab-strategy") strategyDefaults();
   if (focus) tab.focus();
 }
@@ -29,8 +35,15 @@ tabs.forEach((tab, index) => {
   };
 });
 
+initDownloadSettings({
+  load: () => api("download-settings"),
+  save: body => post("download-settings", body),
+  reset: body => post("download-settings/reset", body),
+  onSaved: applyDownloadSettings,
+});
+
 loadSymbols().catch(fail);
 loadDownloadSymbols().catch(downloadError);
-loadHolidays().catch(error => downloadError(new Error(`Unable to load trading holidays: ${error.message}`)));
+loadHolidays().catch(error => downloadError(new Error(`Unable to load download settings or trading holidays: ${error.message}`)));
 refreshJobs().catch(downloadError);
 setInterval(() => refreshJobs().catch(downloadError), 2000);

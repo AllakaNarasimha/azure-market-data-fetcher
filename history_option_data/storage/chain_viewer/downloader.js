@@ -1,16 +1,62 @@
 import { $, api, fillSymbols, post } from "/static/shared.js";
 import { loadSymbols } from "/static/chain.js";
 import { updateExpiryPlan } from "/static/expiry-plan.js";
-import { createDownloadTables } from "/static/download-tables.js";
+import { createContractEvents, createDownloadTables, createMissingDataDetails } from "/static/download-tables.js";
 import { JobView } from "/static/job-view.js";
 
 function downloadInput() {
   return { symbol: $("download-symbol").value.trim(), start: $("download-start").value, end: $("download-end").value };
 }
+let settingsSnapshot = null;
+let settingsVersion = 0;
 export function downloadError(error) { $("download-message").textContent = error.message; }
+export function updateRetryDefaults(previous, settings) {
+  const retry = $("retry-missing-greeks"), force = $("force-retry-greeks");
+  if (previous.retry_missing_greeks !== settings.retry_missing_greeks) {
+    retry.checked = settings.retry_missing_greeks;
+    if (!retry.checked) force.checked = false;
+  }
+  if (previous.force_retry_missing_greeks !== settings.force_retry_missing_greeks) {
+    force.checked = settings.force_retry_missing_greeks;
+    if (force.checked) retry.checked = true;
+  }
+}
+export function applyDownloadSettings(previous, settings) {
+  const baseline = settingsSnapshot || previous;
+  settingsVersion++;
+  updateRetryDefaults(baseline, settings);
+  if (baseline.enable_non_expired_expiries !== settings.enable_non_expired_expiries) {
+    const hadAvailability = availabilityResult !== null || availabilityRequest !== null;
+    invalidateAvailability(hadAvailability ? "Download configuration changed. Check availability again." : "");
+  }
+  settingsSnapshot = settings;
+}
+async function syncDownloadSettings() {
+  while (true) {
+    const version = settingsVersion;
+    const { settings } = await api("download-settings");
+    if (version !== settingsVersion) continue;
+    if (settingsSnapshot === null) {
+      $("retry-missing-greeks").checked = settings.retry_missing_greeks;
+      $("force-retry-greeks").checked = settings.force_retry_missing_greeks;
+      settingsSnapshot = settings;
+      settingsVersion++;
+    } else if (["enable_non_expired_expiries", "retry_missing_greeks", "force_retry_missing_greeks"]
+      .some(key => settingsSnapshot[key] !== settings[key])) {
+      applyDownloadSettings(settingsSnapshot, settings);
+    } else {
+      settingsSnapshot = settings;
+    }
+    return;
+  }
+}
 function availabilityError(error) { $("availability-message").textContent = error.message; }
 const downloadTables = createDownloadTables((id, action) =>
   post(`jobs/${id}/${action}`).then(refreshJobs).catch(downloadError));
+const contractEvents = createContractEvents(params => post("contract-events", params),
+  message => { $("contract-events-message").textContent = message; });
+const missingDataDetails = createMissingDataDetails(params => post("retry-details", params),
+  message => { $("retry-message").textContent = message; });
 let holidays = new Set();
 function utcDate(year, month, day) {
   const date = new Date(0);
@@ -43,6 +89,8 @@ function calendarButton(text, label, action) {
 function showCalendar(id, month) {
   const input = $(id), panel = $(`${id}-calendar`), picker = $(`${id}-picker`);
   const year = month.getUTCFullYear(), index = month.getUTCMonth();
+  const today = new Date();
+  const hundredDaysAgo = dateValue(utcDate(today.getFullYear(), today.getMonth(), today.getDate() - 100));
   const header = document.createElement("div");
   header.className = "calendar-header";
   const title = document.createElement("strong");
@@ -76,13 +124,19 @@ function showCalendar(id, month) {
       picker.focus();
     });
     button.disabled = isClosed(date);
-    if (button.disabled) button.title = "Weekend or known NSE holiday";
+    if (value === hundredDaysAgo) {
+      button.classList.add("hundred-days-ago");
+      button.setAttribute("aria-label", `${value}, 100 days before today`);
+      button.title = "100 days before today";
+    }
+    if (button.disabled) button.title += `${button.title ? "; " : ""}Weekend or known NSE holiday`;
     cell.appendChild(button);
   }
   panel.replaceChildren(header, grid);
 }
 export async function loadHolidays() {
-  holidays = new Set(await api("holidays"));
+  const [closedDays] = await Promise.all([api("holidays"), syncDownloadSettings()]);
+  holidays = new Set(closedDays);
   ["download-start", "download-end"].forEach(id => {
     const input = $(id), panel = $(`${id}-calendar`), picker = $(`${id}-picker`);
     input.disabled = false;
@@ -114,6 +168,13 @@ let availabilityResult = null;
 let currentJobs = [];
 let lastLocalRefresh = 0;
 let localRefreshNeeded = false;
+function invalidateAvailability(message = "") {
+  availabilityTicket++;
+  availabilityRequest = null;
+  availabilityResult = null;
+  $("availability").hidden = true;
+  $("availability-message").textContent = message;
+}
 function renderAvailability() {
   if (!availabilityResult) return;
   const input = downloadInput();
@@ -169,6 +230,27 @@ async function checkAvailability(local = false) {
   }
 }
 let previousStates = new Map();
+let retryJobsSignature = "";
+let preferredRetryJob = "";
+function updateRetryJobs(jobs) {
+  const select = $("retry-job"), previous = select.value, selected = preferredRetryJob || previous;
+  const signature = JSON.stringify(jobs.map(job => [job.id, job.symbol, job.state]));
+  if (signature !== retryJobsSignature) {
+    select.replaceChildren(...jobs.map(job => {
+      const option = document.createElement("option");
+      option.value = String(job.id);
+      option.textContent = `${job.id} - ${job.symbol} (${job.state})`;
+      return option;
+    }));
+    retryJobsSignature = signature;
+  }
+  if (jobs.some(job => String(job.id) === selected)) select.value = selected;
+  preferredRetryJob = "";
+  contractEvents(select.value);
+  missingDataDetails(select.value);
+}
+$("retry-job").onchange = () => { contractEvents($("retry-job").value); missingDataDetails($("retry-job").value); };
+
 function renderBrokerCalls(jobs) {
   const { available, rows } = JobView.callTotals(jobs);
   const visible = available && rows.length > 0;
@@ -183,11 +265,12 @@ function hasNewlyFinishedJob(jobs) {
 }
 
 export async function refreshJobs() {
-  const jobs = await api("jobs");
+  const [jobs] = await Promise.all([api("jobs"), syncDownloadSettings()]);
   const refreshData = hasNewlyFinishedJob(jobs);
   previousStates = new Map(jobs.map(job => [job.id, job.state]));
   currentJobs = jobs;
   downloadTables.jobs(jobs.map(JobView.queueRow));
+  updateRetryJobs(jobs);
   renderBrokerCalls(jobs);
   updateExpiryPlan(JobView.expiryRows(jobs));
   renderAvailability();
@@ -209,21 +292,21 @@ export async function refreshJobs() {
 }
 $("check-availability").onclick = () => checkAvailability().catch(availabilityError);
 $("retry-missing-greeks").onchange = () => {
-  $("force-retry-greeks").disabled = !$("retry-missing-greeks").checked;
-  if ($("force-retry-greeks").disabled) $("force-retry-greeks").checked = false;
+  if (!$("retry-missing-greeks").checked) $("force-retry-greeks").checked = false;
 };
-["download-symbol", "download-start", "download-end", "availability-strikes"].forEach(id => $(id).addEventListener("input", () => {
-  availabilityTicket++;
-  availabilityRequest = null;
-  availabilityResult = null;
-  $("availability").hidden = true;
-}));
+$("force-retry-greeks").onchange = () => {
+  if ($("force-retry-greeks").checked) $("retry-missing-greeks").checked = true;
+};
+["download-symbol", "download-start", "download-end", "availability-strikes"].forEach(id =>
+  $(id).addEventListener("input", () => invalidateAvailability()));
 $("download-form").onsubmit = async event => {
   event.preventDefault();
   try {
+    await syncDownloadSettings();
     const job = await post("jobs", { ...downloadInput(), retry_missing_greeks: $("retry-missing-greeks").checked,
       force_retry_missing_greeks: $("force-retry-greeks").checked });
     $("download-message").textContent = JobView.queueMessage(job);
+    preferredRetryJob = String(job.id);
     await refreshJobs();
     if (!availabilityResult && availabilityRequest === null && $("availability-strikes").checkValidity()) {
       checkAvailability(true).catch(availabilityError);
@@ -234,10 +317,5 @@ $("download-form").onsubmit = async event => {
 export async function loadDownloadSymbols() {
   const previous = $("download-symbol").value;
   fillSymbols($("download-symbol"), await api("download-symbols"));
-  if (previous !== $("download-symbol").value) {
-    availabilityTicket++;
-    availabilityRequest = null;
-    availabilityResult = null;
-    $("availability").hidden = true;
-  }
+  if (previous !== $("download-symbol").value) invalidateAvailability();
 }

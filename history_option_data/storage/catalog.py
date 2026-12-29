@@ -67,6 +67,25 @@ def candle_coverage(cache_root, symbol: str, interval: str = "1") -> dict:
     }
 
 
+def underlying_timestamps(cache_root, symbol: str, start: str, end: str) -> pd.DatetimeIndex | None:
+    folder = symbol_folder(cache_root, symbol) / "interval=1"
+    parts = []
+    for month in pd.period_range(start, end, freq="M"):
+        for file in (folder / f"year={month.year}" / f"month={month.month}").glob("part-*.parquet"):
+            with pq.ParquetFile(file) as parquet:
+                parts.append(parquet.read(columns=["_datetime"]).column(0).to_pandas())
+    if not parts:
+        return None
+    stamps = pd.DatetimeIndex(pd.concat(parts, ignore_index=True))
+    if stamps.hasnans:
+        raise ValueError(f"Invalid underlying timestamps for {symbol}")
+    days = stamps.normalize()
+    stamps = stamps[(days >= pd.Timestamp(start)) & (days <= pd.Timestamp(end))]
+    if stamps.has_duplicates:
+        raise ValueError(f"Duplicate underlying timestamps for {symbol}")
+    return stamps.sort_values() if not stamps.empty else None
+
+
 def expiry_dates_coverage(store: OptionDataStore, symbol: str) -> dict:
     saved = store.load_expiry_dates(symbol) or {}
     return {"from": saved.get("from"), "to": saved.get("to"), "options": len(saved.get("options", [])), "futures": len(saved.get("futures", []))}
@@ -99,7 +118,7 @@ def option_day_expiries(store: OptionDataStore, symbol: str) -> dict[str, list[s
 
 def trading_day_availability(
     store: OptionDataStore, underlying_dir, symbol: str, start: str, end: str, *, discovery: dict | None = None,
-    greek_strikes_each_side: int = DEFAULT_GREEK_STRIKES_EACH_SIDE,
+    greek_strikes_each_side: int = DEFAULT_GREEK_STRIKES_EACH_SIDE, enable_non_expired_expiries: bool = True,
 ) -> list[dict]:
     """Compare each day's observed expiries against discovery in its 99-day window."""
     first, last = date.fromisoformat(start), date.fromisoformat(end)
@@ -117,7 +136,7 @@ def trading_day_availability(
         historical_complete = (expiry_from > historical_end or
                                (discovery.get("from", "9999-12-31") <= expiry_from
                                 and discovery.get("to", "") >= min(expiry_to, historical_end)))
-        active_complete = (expiry_to < today or
+        active_complete = (not enable_non_expired_expiries or expiry_to < today or
                            (discovery.get("active_fetched_on") == today
                             and discovery.get("active_from", "9999-12-31") <= max(expiry_from, today)
                             and discovery.get("active_to", "") >= expiry_to))
@@ -128,7 +147,8 @@ def trading_day_availability(
                          "greek_window_complete": True, "expiries": set(),
                          "_expiry_data": {},
                          "expiry_from": expiry_from, "expiry_to": expiry_to,
-                         "expected_expiries": sorted(expiry for expiry in expected if expiry_from <= expiry <= expiry_to),
+                         "expected_expiries": sorted(expiry for expiry in expected if expiry_from <= expiry <= expiry_to
+                                                    and (enable_non_expired_expiries or expiry < today)),
                          "expiry_discovery_complete": historical_complete and active_complete}
         if current == last:
             break
@@ -152,7 +172,7 @@ def trading_day_availability(
     _, latest_expiry = trading_expiry_window(start, end)
     for folder in history.glob("year=*/month=*/expiry=*"):
         expiry = folder.name.removeprefix("expiry=")
-        if not start <= expiry <= latest_expiry:
+        if not start <= expiry <= latest_expiry or (not enable_non_expired_expiries and expiry >= today):
             continue
         files = [file for file in folder.glob("*.parquet") if file.stem.endswith(("CE", "PE"))]
         windows = _strike_windows(files, spot_values, greek_strikes_each_side)
@@ -261,8 +281,8 @@ def trading_day_availability(
 def greeks_coverage(store: OptionDataStore, symbol: str) -> list[dict]:
     """One row per expiry: option contracts with Greek support, without it, or not downloaded.
 
-    Reads parquet footers and contract provenance. Active History has no historical Greeks even when null
-    columns are stored for reader compatibility. Futures are skipped because Fyers has no Greeks for them.
+    Active History stores null Greek columns, so its files are checked for values rather than schema alone.
+    Futures are skipped because Fyers has no Greeks for them.
     """
     rows = []
     for expiry in store.expiries_with_contracts(symbol):
@@ -275,7 +295,10 @@ def greeks_coverage(store: OptionDataStore, symbol: str) -> list[dict]:
             file = store.history_folder(symbol, expiry) / candle_file_name(name)
             if file.exists():
                 columns = set(pq.read_schema(file).names)
-                if GREEK_COLUMNS <= columns and history_source != "history":
+                has_greeks = GREEK_COLUMNS <= columns and (
+                    history_source != "history" or pd.read_parquet(file, columns=sorted(GREEK_COLUMNS)).notna().any().any()
+                )
+                if has_greeks:
                     with_greeks += 1
                 else:
                     without_greeks += 1

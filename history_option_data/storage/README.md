@@ -28,7 +28,8 @@ npm ci --prefix .\history_option_data\storage\chain_viewer
 
 The viewer serves Bootstrap, Bootstrap Table, jQuery, and the filter-control extension from the local npm install.
 Run `npm ci` again after the viewer's package lock changes. The Downloader's availability, queue, broker-call summary,
-and expiry plan tables support column sorting and filters. Filter and sort selections remain active during refreshes.
+and expiry plan tables support sorting and filtering on every column. Select the filter icon in a header to search and
+choose distinct values. Filter and sort selections remain active during refreshes.
 Node.js 18 or later is required to install and test these dependencies. Run the viewer tests with
 `npm test --prefix .\history_option_data\storage\chain_viewer`.
 If viewer files fail to load after an update, wait for active downloads to finish and restart the viewer.
@@ -41,17 +42,38 @@ results directory is used: an existing legacy OneDrive results folder, then `oid
 `OneDriveCommercial` folder, then `results/` in the repository. Use `--store` and `--underlying` to override either directory.
 Select a symbol and an inclusive trading-date range, then select **Check availability** or **Queue download**.
 The **Downloader** tab keeps downloads and availability checks separate from the **Option Chain Viewer** tab.
-Select **Retry options with missing Greeks** to request saved option contracts again when any Greek value is missing
-from a candle in the selected dates. This can make many extra broker calls. Active contracts are not retried solely
-for Greeks because the History API does not provide them.
-Contracts with no saved candles are not retried by this option, even when recorded as `no_data`.
-After a successful expired-contract retry, unchanged missing candle-and-field combinations are recorded as
-**No improvement after retry**. Later ordinary retries skip those same saved gaps for the same selected date range.
-This does not mean the broker responses were identical or that values will never become available.
-Select **Retry again after no improvement** as well to try them again manually.
-Changes to saved gaps or the selected date range permit another ordinary retry. Failed or empty responses do not
-establish a no-improvement result, nor does a response that omits a previously missing candle time.
-The retry choices persist with queued jobs and across a restart.
+Select **Retry missing candle data and Greeks** to inspect saved contracts for missing OHLC, volume, open interest,
+and option Greek values. Zero is a valid value. Saved underlying timestamps identify suspected missing candles, not
+confirmed errors: an option may not have traded or existed at every underlying candle time. If underlying data is
+unavailable, timestamp coverage is unknown; an incomplete reference can miss gaps.
+When no candles are saved in the selected range and the reference is unavailable, the details report that absence;
+use **Force retry unchanged gaps and no-data results** to request the range again.
+
+The **Contract download details** table records each contract API attempt or skipped fetch with its India-time timestamp,
+API, requested range, response status and reason. Filter and sort across all pages for the selected job. Older attempts
+without recorded timestamps appear as `not recorded`; they cannot be reconstructed. **Missing-data details** retains
+the missing fields, suspected counts and examples, reference availability, and processing status. Its header filters
+and sorting also apply across all pages.
+**After download check** compares returned non-null candle values and timestamps with the saved file. For options, it
+also reports whether the saved rows for all returned timestamps have all, some, or none of the five Greek fields
+(implied volatility, delta, gamma, theta, and vega). Zero is a valid value. It includes values preserved from earlier
+downloads. Active History chunks are checked as each is saved, so their results remain visible if a later request
+fails or is interrupted. Expired F&O attempts for the same contract share the result across returned chunks; futures
+show Greeks as not applicable. Older checks remain unchanged. The check makes no additional broker call and does not
+establish whether the broker returned every expected candle.
+Missing files, failed downloads, and unfinished requested ranges are retried even when saved candles exist.
+Recorded broker `no_data` results are skipped unless forced. A retry
+that produces no improvement, including an expired-contract `no_data` response, records the unchanged gaps for the
+selected date range. Later ordinary retries skip them until the gaps or date range change. A failed request does not
+establish that result. Select **Force retry unchanged gaps and no-data results** to try them again.
+
+Incomplete active downloads and retries for missing active candle data use the History API. Active History has no
+historical Greeks. During gap retries, active options with missing Greeks are then retried using the expired F&O API
+with `include_greeks=1`; Fyers documents this API for expired contracts only, so active requests may fail or return no
+Greeks. A failed Greek retry does not remove candles already saved by History. Empty or failed active Greek requests
+are reported as failures. Returned non-null values replace matching saved values. Candles and values absent from the
+response remain saved. Retry choices and contract details persist across
+pause, resume, and restart.
 The date pickers disable weekends and holidays listed in `MarketCalendar.NSE_HOLIDAYS`; typed dates are checked too.
 That list has incomplete coverage outside 2024-2026 and does not account for special weekend trading sessions.
 Dates within a selected range can include non-trading days.
@@ -62,8 +84,22 @@ is selected initially; an existing selection is preserved when the lists refresh
 The end date must be before today for a download, and a range can span at most 3,660 days.
 Configure local Fyers authentication as for the local runner.
 The viewer and downloader use the same selected directories.
-The viewer shares local Fyers rate limits with the runner. Configure the limits and parallel contract workers as
+The viewer and runner read defaults from [download-config.json](../../download-config.json) and apply saved user
+overrides from the Git-ignored `download-config.user.json`. Configure limits and parallel contract workers as
 described in [Local Fyers call limits](../../local_runner/README.md#local-fyers-call-limits).
+To view or update these values, open the top-right menu on the **Downloader** tab and select **Download configuration**. Each field has
+a help button. Saves and resets are serialized across viewer processes that use the same settings file. The viewer
+validates changes before saving; if another process changes the file while the dialog
+is open, reopen the dialog before saving. **Reset to defaults** immediately removes saved overrides and discards
+unsaved edits without changing the defaults file. New jobs use the updated settings. Shared limits and timeouts apply to
+subsequent calls; viewer job capacity changes and worker-pool increases require a restart after active jobs finish.
+After upgrading to user overrides, restart the viewer after active jobs finish before changing settings; older viewer
+processes write directly to the defaults file.
+Changing **Include active expiries** clears displayed availability in open viewer tabs; select **Check availability**
+to refresh it. Tabs refresh saved settings during queue polling and before submitting a download.
+The date-selected viewer overrides expiry filters, and its retry checkboxes override the retry defaults per job.
+For expired contracts, date-selected downloads extend the configured contract-history window when needed to include
+selected trading dates up to expiry. Longer ranges are split into requests of at most 100 calendar days.
 
 In the viewer, choose a symbol and Day to list expiries with saved option candles on that day. Expiry day is included,
 but expired contracts and futures-only data are not. Days come from all eligible expiries, not just the selected expiry.
@@ -74,8 +110,10 @@ During downloads, the most recent completed index remains available while a new 
 expiries can appear on a later refresh.
 
 Availability checks each calendar day's expiry window from that date through date + 99 days, inclusive.
-It combines saved discovery with missing historical expiries from Fyers and currently listed active expiries from
-the public NSE F&O symbol master. It shows one row per selected date and expiry, with underlying candles, the number
+By default, it excludes expiries on or after today. Set `enable_non_expired_expiries` to `true` in
+[download-config.json](../../download-config.json) to include active expiries. It combines saved discovery with
+missing historical expiries from Fyers and, when enabled, currently listed active expiries from the public NSE F&O
+symbol master. It shows one row per selected date and expiry, with underlying candles, the number
 of option contracts saved for that date, and Greek availability. A row is `complete` when every contract in its saved
 option list has candles for that date, `partial` when some data exists but the contract list or candles are incomplete,
 and `not downloaded` when no option candles are saved for that date. `complete` does not guarantee every minute.
@@ -97,8 +135,10 @@ no missing expected expiry or observed Greek values, but does not prove that eve
 `incomplete` indicates observed data with missing components, Greeks or discovery coverage;
 `unknown` means no data was observed.
 
-The queue persists with the option store. Running jobs resume after an unexpected server interruption; paused jobs
-stay paused until resumed, and terminated jobs do not restart. Submitting the same symbol, dates, and retry options
+The queue persists with the option store. Up to 20 jobs for different underlying symbols can run concurrently;
+jobs targeting the same underlying wait for each other to protect saved data. They share the local Fyers call limits.
+Running jobs resume after an unexpected server interruption; paused jobs stay paused until resumed, and terminated
+jobs do not restart. Submitting the same symbol, dates, and retry options
 returns the existing unfinished job. Resume a paused job from the queue, or wait for a terminating job to finish
 before submitting it again. Pause and terminate take effect between broker
 operations; an in-flight call must return first. Saved data is retained. The queue displays the current stage and
@@ -131,9 +171,9 @@ the new version does not delete them automatically.
 Underlying partition writes replace existing files only after the new file is complete. A corrupt local partition is
 reported as an error rather than treated as empty.
 
-The downloader selects all actual expiries from **From** through **To + 99 calendar days**, inclusive, with no fixed
-expiry count. Expired contracts use Fyers' expired-contract APIs and their configured history windows.
-Active contracts, including those expiring today, come from the current NSE F&O symbol master and use the regular
+The downloader selects eligible expiries from **From** through **To + 99 calendar days**, inclusive, with no fixed
+expiry count. By default only expiries before today are included. Expired contracts use Fyers' expired-contract
+APIs and their configured history windows. When enabled, active contracts, including those expiring today, come from the current NSE F&O symbol master and use the regular
 History API for the selected past trading dates. Requests longer than 100 days are split.
 Active discovery is saved separately with its as-of date and refreshed on subsequent downloads; it does not mark
 future dates as covered by expired-contract discovery.

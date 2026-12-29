@@ -9,6 +9,7 @@ from typing import Callable
 
 from history_option_data.storage import catalog
 from history_option_data.storage.store import OptionDataStore
+from utils.download_config import load_download_settings
 
 ExpiryDiscovery = Callable[[str, str, str], dict]
 
@@ -20,12 +21,12 @@ class AvailabilityChecks:
         self._store, self._expiry_discovery = store, expiry_discovery
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="option-availability")
         self._future: Future[list[dict]] | None = None
-        self._key: tuple[str, str, str, str, int] | None = None
-        self._discovery_key: tuple[str, str, str] | None = None
+        self._key: tuple[str, str, str, str, int, bool] | None = None
+        self._discovery_key: tuple[str, str, str, bool] | None = None
         self._discovery_snapshot: dict | None = None
 
     def poll(self, underlying: Path, symbol: str, start: str, end: str, local: str, count: int) -> dict:
-        key = (symbol, start, end, local, count)
+        key = (symbol, start, end, local, count, load_download_settings()["enable_non_expired_expiries"])
         if self._future is not None and key != self._key:
             if not self._future.done():
                 return {"state": "pending"}
@@ -43,19 +44,25 @@ class AvailabilityChecks:
     def close(self) -> None:
         self._pool.shutdown(wait=True, cancel_futures=True)
 
-    def _check(self, underlying: Path, symbol: str, start: str, end: str, local: str, count: int) -> list[dict]:
-        discovery = self._discovery(symbol, start, end, local == "1")
+    def _check(self, underlying: Path, symbol: str, start: str, end: str, local: str, count: int,
+               enable_non_expired_expiries: bool) -> list[dict]:
+        discovery = self._discovery(symbol, start, end, local == "1", enable_non_expired_expiries)
         return catalog.trading_day_availability(self._store, underlying, symbol, start, end, discovery=discovery,
-                                                greek_strikes_each_side=count)
+                                                greek_strikes_each_side=count,
+                                                enable_non_expired_expiries=enable_non_expired_expiries)
 
-    def _discovery(self, symbol: str, start: str, end: str, saved_only: bool) -> dict | None:
+    def _discovery(self, symbol: str, start: str, end: str, saved_only: bool,
+                   enable_non_expired_expiries: bool | None = None) -> dict | None:
         """The live expiry discovery, or for a saved-only check the one from the last live check of the same range."""
+        if enable_non_expired_expiries is None:
+            enable_non_expired_expiries = load_download_settings()["enable_non_expired_expiries"]
+        key = (symbol, start, end, enable_non_expired_expiries)
         if saved_only:
-            return self._discovery_snapshot if self._discovery_key == (symbol, start, end) else None
+            return self._discovery_snapshot if self._discovery_key == key else None
         if self._expiry_discovery is None:
             return None
         discovery = self._expiry_discovery(symbol, start, end)
-        self._discovery_key, self._discovery_snapshot = (symbol, start, end), discovery
+        self._discovery_key, self._discovery_snapshot = key, discovery
         return discovery
 
 

@@ -34,6 +34,7 @@ class ExpiryManifest:
             "symbol": symbol, "expiry": expiry, "range_from": range_from, "range_to": range_to,
             "data_version": DATA_VERSION, "contracts": contracts, "range_history": history,
             "greek_retries": saved.get("greek_retries", {}),
+            "data_retries": saved.get("data_retries", {}),
         }
 
     @property
@@ -55,8 +56,17 @@ class ExpiryManifest:
         return self.data["greek_retries"].get(f"{start}:{end}", {}).get(contract, {}).get("fingerprint")
 
     def record_greek_retry(self, contract: str, start: str, end: str, fingerprint: str | None) -> None:
+        self._record_retry("greek_retries", contract, start, end, fingerprint)
+
+    def data_retry_fingerprint(self, contract: str, start: str, end: str) -> str | None:
+        return self.data["data_retries"].get(f"{start}:{end}", {}).get(contract, {}).get("fingerprint")
+
+    def record_data_retry(self, contract: str, start: str, end: str, fingerprint: str | None) -> None:
+        self._record_retry("data_retries", contract, start, end, fingerprint)
+
+    def _record_retry(self, section: str, contract: str, start: str, end: str, fingerprint: str | None) -> None:
         key = f"{start}:{end}"
-        retries = self.data["greek_retries"]
+        retries = self.data[section]
         if fingerprint is None:
             if key in retries:
                 retries[key].pop(contract, None)

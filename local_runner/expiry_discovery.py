@@ -8,8 +8,7 @@ from history_option_data.clients.rate_limited_client import RateLimitedFyersClie
 from history_option_data.steps.date_ranges import missing_expiry_ranges, trading_expiry_window
 from history_option_data.steps.expiry_dates import ExpiryDates
 from history_option_data.storage.store import OptionDataStore
-
-EXPIRY_WINDOW_DAYS = 365
+from utils.download_config import load_download_settings
 
 
 class AvailabilityExpiryDiscovery:
@@ -26,8 +25,15 @@ class AvailabilityExpiryDiscovery:
         discovery = dict(saved)
         if first <= historical_end:
             discovery.update(self._historical(symbol, saved, first, historical_end))
-        if last >= self._today.isoformat():
-            discovery.update(self._active(symbol, first, last))
+        if load_download_settings()["enable_non_expired_expiries"]:
+            if last >= self._today.isoformat():
+                discovery.update(self._active(symbol, first, last))
+        else:
+            for kind in ("options", "futures"):
+                if kind in discovery:
+                    discovery[kind] = [expiry for expiry in discovery[kind] if expiry < self._today.isoformat()]
+            for name in ("active_options", "active_futures", "active_from", "active_to", "active_fetched_on"):
+                discovery.pop(name, None)
         return discovery
 
     def _historical(self, symbol: str, saved: dict, first: str, historical_end: str) -> dict:
@@ -37,9 +43,12 @@ class AvailabilityExpiryDiscovery:
         options = set(saved.get("options", []))
         futures = set(saved.get("futures", []))
         if ranges:
-            api = RateLimitedFyersClient(self._api_factory(), HistoryOptionDataConfig(symbols=(symbol,), **load_settings()))
+            config = HistoryOptionDataConfig.from_dict({**load_download_settings(), **load_settings(),
+                                                         "symbols": [symbol]})
+            api = RateLimitedFyersClient(self._api_factory(), config)
             for begin, finish in ranges:
-                found = ExpiryDates.fetch(api, symbol, begin, finish, EXPIRY_WINDOW_DAYS, kinds=("options", "futures"))
+                found = ExpiryDates.fetch(api, symbol, begin, finish, config.expiry_dates_window_days,
+                                          kinds=("options", "futures"))
                 options.update(found.get("options", []))
                 futures.update(found.get("futures", []))
         return {

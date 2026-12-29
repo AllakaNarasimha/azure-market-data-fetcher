@@ -28,7 +28,7 @@ class Clock:
 
 
 def settings(directory, **values):
-    (directory / "fyers-rate-limits.json").write_text(json.dumps(values), encoding="utf-8")
+    (directory / "download-config.json").write_text(json.dumps(values), encoding="utf-8")
 
 
 def test_shared_limiter_waits_for_both_windows_and_counts_across_instances(tmp_path):
@@ -40,6 +40,74 @@ def test_shared_limiter_waits_for_both_windows_and_counts_across_instances(tmp_p
         limiters[index % 2].acquire()
         stamps.append(round(clock.now, 6))
     assert stamps == [0, 0, 0, 1, 1, 60, 60]
+
+
+def test_shared_limiter_enforces_configured_five_per_second_and_200_per_minute(tmp_path):
+    settings(tmp_path, max_calls_per_second=5, max_calls_per_minute=200)
+    clock = Clock()
+    limiters = [SharedCallRateLimiter(tmp_path, clock.read, clock.sleep) for _ in range(2)]
+    stamps = []
+    for index in range(206):
+        limiters[index % 2].acquire()
+        stamps.append(clock.now)
+    assert all(stamps[i] - stamps[i - 5] >= 1 for i in range(5, len(stamps)))
+    assert all(stamps[i] - stamps[i - 200] >= 60 for i in range(200, len(stamps)))
+
+
+def test_shared_limiter_caps_in_flight_calls_across_clients(tmp_path):
+    settings(tmp_path, max_calls_per_second=100, max_calls_per_minute=100, max_in_flight=20)
+    release = threading.Event()
+    twenty_entered = threading.Event()
+    twenty_first_entered = threading.Event()
+    guard = threading.Lock()
+    entered = []
+
+    def history(data):
+        with guard:
+            entered.append(data)
+            if len(entered) == 20:
+                twenty_entered.set()
+            elif len(entered) == 21:
+                twenty_first_entered.set()
+        assert release.wait(10)
+
+    clients = [SharedFyersClient(SimpleNamespace(history=history), SharedCallRateLimiter(tmp_path)) for _ in range(2)]
+    with ThreadPoolExecutor(max_workers=21) as pool:
+        futures = [pool.submit(clients[i % 2].history, i) for i in range(21)]
+        try:
+            assert twenty_entered.wait(10)
+            assert not twenty_first_entered.wait(0.5)
+        finally:
+            release.set()
+        for future in futures:
+            future.result(timeout=10)
+    assert twenty_first_entered.is_set()
+
+
+def test_slow_calls_can_exceed_five_in_flight_after_the_next_second(tmp_path):
+    settings(tmp_path, max_calls_per_second=5, max_calls_per_minute=200, max_in_flight=20)
+    release = threading.Event()
+    sixth_entered = threading.Event()
+    guard = threading.Lock()
+    starts = []
+
+    def history(data):
+        with guard:
+            starts.append(time.monotonic())
+            if len(starts) == 6:
+                sixth_entered.set()
+        assert release.wait(5)
+
+    client = SharedFyersClient(SimpleNamespace(history=history), SharedCallRateLimiter(tmp_path))
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [pool.submit(client.history, i) for i in range(6)]
+        try:
+            assert sixth_entered.wait(5)
+        finally:
+            release.set()
+        for future in futures:
+            future.result(timeout=5)
+    assert starts[5] - starts[0] >= 0.95
 
 
 def test_shared_limiter_applies_updated_settings_and_handles_clock_reset(tmp_path):
@@ -54,6 +122,259 @@ def test_shared_limiter_applies_updated_settings_and_handles_clock_reset(tmp_pat
     clock.now = 0
     limiter.acquire()
     assert clock.now == 1
+
+
+def test_shared_limiter_reads_updates_from_download_config(tmp_path, monkeypatch):
+    from utils import download_config
+
+    path = tmp_path / "settings.json"
+    values = download_config.load_download_settings()
+    values["max_calls_per_second"] = 1
+    path.write_text(json.dumps(values), encoding="utf-8")
+    monkeypatch.setattr(download_config, "CONFIG_PATH", path)
+    clock = Clock()
+    limiter = SharedCallRateLimiter(tmp_path, clock.read, clock.sleep)
+    limiter.acquire()
+    values["max_calls_per_second"] = 2
+    path.write_text(json.dumps(values), encoding="utf-8")
+    limiter.acquire()
+    assert clock.now == 0
+
+
+@pytest.mark.parametrize("change", [
+    {"max_calls_per_second": 0},
+    {"max_in_flight": True},
+    {"read_timeout_seconds": 0},
+    {"enable_non_expired_expiries": "false"},
+    {"force_retry_missing_greeks": True},
+    {"from_month": "2026-13"},
+    {"unexpected_setting": 1},
+])
+def test_invalid_download_config_is_rejected(tmp_path, change):
+    from utils.download_config import load_download_settings
+
+    values = {**load_download_settings(), **change}
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(values), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_download_settings(path)
+
+
+def test_saving_download_settings_validates_and_rejects_stale_changes(tmp_path):
+    from utils.download_config import load_download_settings, save_download_settings
+
+    original = {**load_download_settings(), "latest_expiries": 3}
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(original), encoding="utf-8")
+    updated = {**original, "latest_expiries": None, "from_month": "2025-01",
+               "call_interval_seconds": 0.25, "enable_non_expired_expiries": True}
+    assert save_download_settings(updated, original, path) == updated
+    assert load_download_settings(path) == updated
+    assert json.loads(path.read_text(encoding="utf-8")) == original
+    overrides = json.loads((tmp_path / "config.user.json").read_text(encoding="utf-8"))
+    assert overrides == {key: value for key, value in updated.items() if value != original[key]}
+
+    with pytest.raises(ValueError, match="changed since opening"):
+        save_download_settings(original, original, path)
+    with pytest.raises(ValueError, match="positive integer"):
+        save_download_settings({**updated, "max_in_flight": 0}, updated, path)
+    assert load_download_settings(path) == updated
+
+
+def test_reset_download_settings_restores_defaults_and_retains_optimistic_locking(tmp_path):
+    from utils import download_config
+
+    original = download_config.load_download_settings()
+    path = tmp_path / "download-config.json"
+    path.write_text(json.dumps(original), encoding="utf-8")
+    updated = {**original, "retry_no_data": not original["retry_no_data"]}
+    download_config.save_download_settings(updated, original, path)
+
+    with pytest.raises(ValueError, match="changed since opening"):
+        download_config.reset_download_settings(original, path)
+    assert download_config.load_download_settings(path) == updated
+    assert download_config.reset_download_settings(updated, path) == original
+    assert download_config.load_download_settings(path) == original
+    assert json.loads(path.read_text(encoding="utf-8")) == original
+    assert json.loads((tmp_path / "download-config.user.json").read_text(encoding="utf-8")) == {}
+
+
+def test_download_settings_override_only_changed_defaults_and_validate_user_file(tmp_path):
+    from utils import download_config
+
+    original = download_config.load_download_settings()
+    path = tmp_path / "download-config.json"
+    path.write_text(json.dumps(original), encoding="utf-8")
+    updated = {**original, "retry_no_data": not original["retry_no_data"]}
+    download_config.save_download_settings(updated, original, path)
+    result = subprocess.run(
+        [sys.executable, "-c", "import json, sys; from pathlib import Path; "
+         "from utils.download_config import load_download_settings; "
+         "print(json.dumps(load_download_settings(Path(sys.argv[1]))))", str(path)],
+        check=True, capture_output=True, text=True,
+    )
+    assert json.loads(result.stdout) == updated
+    changed_defaults = {**original, "years": original["years"] + 1}
+    path.write_text(json.dumps(changed_defaults), encoding="utf-8")
+    assert download_config.load_download_settings(path) == {**changed_defaults, "retry_no_data": updated["retry_no_data"]}
+
+    (tmp_path / "download-config.user.json").write_text('{"unknown": 1}', encoding="utf-8")
+    with pytest.raises(ValueError, match="unknown settings"):
+        download_config.load_download_settings(path)
+
+
+def test_failed_settings_replacement_preserves_original(tmp_path, monkeypatch):
+    from utils import download_config
+
+    original = download_config.load_download_settings()
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(original), encoding="utf-8")
+    updated = {**original, "retry_no_data": not original["retry_no_data"]}
+    download_config.save_download_settings(updated, original, path)
+    user_path = tmp_path / "config.user.json"
+    saved = user_path.read_bytes()
+
+    def fail_replace(source, destination):
+        raise OSError("replacement failed")
+
+    monkeypatch.setattr(download_config, "replace_file", fail_replace)
+    with pytest.raises(OSError, match="replacement failed"):
+        download_config.save_download_settings(original, updated, path)
+    with pytest.raises(OSError, match="replacement failed"):
+        download_config.reset_download_settings(updated, path)
+    assert download_config.load_download_settings(path) == updated
+    assert json.loads(path.read_text(encoding="utf-8")) == original
+    assert user_path.read_bytes() == saved
+    assert set(tmp_path.iterdir()) == {path, user_path, tmp_path / "config.json.lock.sqlite"}
+
+
+def test_concurrent_settings_saves_reject_the_stale_snapshot(tmp_path):
+    from utils.download_config import load_download_settings, save_download_settings
+
+    original = load_download_settings()
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(original), encoding="utf-8")
+    start = threading.Barrier(2)
+
+    def save(value):
+        start.wait(timeout=5)
+        try:
+            return save_download_settings({**original, "max_in_flight": value}, original, path)
+        except ValueError as error:
+            return str(error)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(save, (1, 2)))
+    assert sum(isinstance(result, dict) for result in results) == 1
+    assert any("changed since opening" in result for result in results if isinstance(result, str))
+    assert load_download_settings(path) in results
+
+
+@pytest.mark.parametrize(("first_action", "second_action"), [
+    ("save", "save"), ("save", "reset"), ("reset", "save"),
+])
+def test_settings_writes_are_serialized_across_processes(tmp_path, first_action, second_action):
+    from utils import download_config
+
+    defaults = download_config.load_download_settings()
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(defaults), encoding="utf-8")
+    previous = {**defaults, "retry_no_data": not defaults["retry_no_data"]}
+    download_config.save_download_settings(previous, defaults, path)
+    script = """
+import sys
+from pathlib import Path
+from utils import download_config as config
+path, action, role = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+previous = config.load_download_settings(path)
+if role == "first":
+    write = config._write_overrides
+    def wait_before_write(*args):
+        print("ready", flush=True)
+        sys.stdin.readline()
+        write(*args)
+    config._write_overrides = wait_before_write
+else:
+    print("ready", flush=True)
+try:
+    if action == "reset":
+        config.reset_download_settings(previous, path)
+    else:
+        config.save_download_settings({**previous, "max_in_flight": previous["max_in_flight"] +
+                                       (1 if role == "first" else 2)}, previous, path)
+except ValueError as error:
+    print(f"stale: {error}", flush=True)
+else:
+    print("saved", flush=True)
+"""
+    processes = []
+    try:
+        first = subprocess.Popen(
+            [sys.executable, "-u", "-c", script, str(path), first_action, "first"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        processes.append(first)
+        assert first.stdout.readline().strip() == "ready"
+        second = subprocess.Popen(
+            [sys.executable, "-u", "-c", script, str(path), second_action, "second"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        processes.append(second)
+        assert second.stdout.readline().strip() == "ready"
+        with pytest.raises(subprocess.TimeoutExpired):
+            second.wait(timeout=1)
+        first_output, first_error = first.communicate(input="\n", timeout=10)
+        second_output, second_error = second.communicate(timeout=10)
+        assert first.returncode == 0, first_error
+        assert second.returncode == 0, second_error
+        assert first_output.strip() == "saved"
+        assert "changed since opening" in second_output
+        expected = defaults if first_action == "reset" else {
+            **previous, "max_in_flight": previous["max_in_flight"] + 1,
+        }
+        assert download_config.load_download_settings(path) == expected
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
+
+
+def test_settings_lock_is_released_when_writer_exits(tmp_path):
+    from utils import download_config
+
+    defaults = download_config.load_download_settings()
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(defaults), encoding="utf-8")
+    script = (
+        "import sys; from pathlib import Path; from utils.download_config import _settings_write_lock; "
+        "lock = _settings_write_lock(Path(sys.argv[1])); lock.__enter__(); "
+        "print('locked', flush=True); sys.stdin.readline()"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-u", "-c", script, str(path)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        assert process.stdout.readline().strip() == "locked"
+    finally:
+        process.terminate()
+        process.communicate(timeout=5)
+    updated = {**defaults, "retry_no_data": not defaults["retry_no_data"]}
+    assert download_config.save_download_settings(updated, defaults, path) == updated
+    assert download_config.load_download_settings(path) == updated
+
+
+def test_shared_limiter_migrates_existing_in_flight_schema(tmp_path):
+    with sqlite3.connect(tmp_path / "fyers-calls.sqlite3") as db:
+        db.execute("CREATE TABLE calls (at REAL NOT NULL)")
+        db.execute("CREATE TABLE in_flight (id TEXT PRIMARY KEY)")
+    limiter = SharedCallRateLimiter(tmp_path)
+    limiter.acquire()
+    with sqlite3.connect(tmp_path / "fyers-calls.sqlite3") as db:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(in_flight)")}
+        assert "started" in columns
+        assert db.execute("SELECT COUNT(*) FROM calls").fetchone()[0] == 1
 
 
 def test_shared_limiter_serializes_calls_from_separate_processes(tmp_path):
@@ -161,7 +482,7 @@ def test_reporting_delay_does_not_allow_calls_to_burst(tmp_path):
     assert abs(calls[1] - calls[0]) >= 0.95
 
 
-def test_in_flight_call_keeps_its_slot_until_dispatch_finishes(tmp_path):
+def test_long_in_flight_call_does_not_block_the_next_time_window(tmp_path):
     settings(tmp_path, max_calls_per_second=1)
     entered = threading.Event()
     release = threading.Event()
@@ -180,7 +501,7 @@ def test_in_flight_call_keeps_its_slot_until_dispatch_finishes(tmp_path):
         try:
             assert entered.wait(5)
             second = pool.submit(client.history, {"first": False})
-            assert not second_called.wait(1.2)
+            assert second_called.wait(2)
         finally:
             release.set()
         first.result(timeout=5)
@@ -201,17 +522,17 @@ def test_in_flight_calls_can_run_in_parallel_when_both_windows_allow(tmp_path):
             future.result(timeout=6)
 
 
-def test_finished_call_is_counted_from_completion_in_both_windows(tmp_path):
+def test_finished_call_is_counted_from_dispatch_in_both_windows(tmp_path):
     settings(tmp_path, max_calls_per_second=1, max_calls_per_minute=1)
     clock = Clock()
     limiter = SharedCallRateLimiter(tmp_path, clock.read, clock.sleep)
     with limiter.slot():
         clock.now = 90
     limiter.acquire()
-    assert clock.now == 150
+    assert clock.now == 90
 
 
-def test_failed_call_still_counts_from_completion(tmp_path):
+def test_failed_call_is_counted_from_dispatch(tmp_path):
     settings(tmp_path, max_calls_per_second=1)
     clock = Clock()
     limiter = SharedCallRateLimiter(tmp_path, clock.read, clock.sleep)
@@ -224,7 +545,7 @@ def test_failed_call_still_counts_from_completion(tmp_path):
     with pytest.raises(OSError, match="broker unavailable"):
         client.history({})
     limiter.acquire()
-    assert clock.now == 6
+    assert clock.now == 5
 
 
 def test_process_death_recovers_in_flight_slot_conservatively(tmp_path):
@@ -254,8 +575,8 @@ def test_process_death_recovers_in_flight_slot_conservatively(tmp_path):
     with sqlite3.connect(tmp_path / "fyers-calls.sqlite3") as db:
         assert db.execute("SELECT COUNT(*) FROM in_flight").fetchone()[0] == 0
         stamps = [row[0] for row in db.execute("SELECT at FROM calls ORDER BY at")]
-    assert len(stamps) == 2
-    assert stamps[1] - stamps[0] >= 1
+    assert len(stamps) == 3
+    assert stamps[-1] - stamps[-2] >= 1
 
 
 @pytest.mark.parametrize(("limits", "delay", "window"), [
@@ -535,7 +856,9 @@ def test_shared_session_timeout_releases_its_in_flight_slot(tmp_path, monkeypatc
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
-    monkeypatch.setattr(fyers_rate_limit, "FYERS_TIMEOUT", (1, 0.1))
+    defaults = fyers_rate_limit.load_download_settings()
+    monkeypatch.setattr(fyers_rate_limit, "load_download_settings",
+                        lambda: {**defaults, "connect_timeout_seconds": 1, "read_timeout_seconds": 0.1})
     monkeypatch.setattr(fyers_rate_limit, "SharedCallRateLimiter", lambda: SharedCallRateLimiter(tmp_path))
     try:
         with pytest.raises(requests.ReadTimeout):
@@ -708,7 +1031,7 @@ def test_cli_parallel_override_does_not_ignore_zero(monkeypatch, tmp_path):
     from local_runner import run_local
 
     monkeypatch.setattr(run_local, "load_settings", lambda: {
-        "parallel_calls": 4, "max_calls_per_second": 10, "max_calls_per_minute": 500,
+        "parallel_calls": 4, "max_calls_per_second": 10, "max_calls_per_minute": 500, "max_in_flight": 20,
     })
     args = SimpleNamespace(
         config=None, symbols=["NIFTY"], years=1, latest_expiries=None, from_month=None, to_month=None,
@@ -719,3 +1042,67 @@ def test_cli_parallel_override_does_not_ignore_zero(monkeypatch, tmp_path):
     args.parallel_calls = 0
     with pytest.raises(ValueError, match="parallel_calls"):
         run_local.build_option_data_config(args)
+
+
+def test_cli_uses_download_config_unless_options_override_it(monkeypatch):
+    from local_runner import run_local
+
+    defaults = run_local.load_download_settings()
+    monkeypatch.setattr(run_local, "load_download_settings",
+                        lambda: {**defaults, "years": 7, "contract_history_days": 45, "fetch_underlying": False})
+    args = SimpleNamespace(config=None, symbols=["NIFTY"], years=None, latest_expiries=None, from_month=None,
+                           to_month=None, batch_size=None, parallel_calls=None, skip_underlying=False)
+    config = run_local.build_option_data_config(args)
+    assert (config.years, config.contract_history_days, config.fetch_underlying) == (7, 45, False)
+    args.years = 2
+    assert run_local.build_option_data_config(args).years == 2
+
+
+def test_cli_date_range_config_ignores_only_inherited_expiry_filters(monkeypatch, tmp_path):
+    from local_runner import run_local
+
+    defaults = run_local.load_download_settings()
+    monkeypatch.setattr(run_local, "load_download_settings", lambda: {
+        **defaults, "latest_expiries": 2, "from_month": "2025-01", "to_month": "2025-12",
+        "contract_history_days": 45,
+    })
+    monkeypatch.setattr(run_local, "_init_local_env", lambda: None)
+    monkeypatch.setenv("TEST_MODE", "true")
+    path = tmp_path / "date-range.json"
+    path.write_text(json.dumps({"symbols": ["NIFTY"], "trading_from": "2026-12-01",
+                                "trading_to": "2026-12-02"}), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["run_local.py", "option-chain-data", "--config", str(path)])
+    received = []
+    monkeypatch.setattr(run_local, "download_option_chain_data", lambda config: received.append(config) or True)
+
+    assert run_local.main() == 0
+    config = received[0]
+    assert config.trading_range == ("2026-12-01", "2026-12-02")
+    assert (config.latest_expiries, config.from_month, config.to_month) == (None, None, None)
+    assert config.contract_history_days == 45
+
+    path.write_text(json.dumps({"symbols": ["NIFTY"]}), encoding="utf-8")
+    assert run_local.main() == 0
+    config = received[1]
+    assert (config.latest_expiries, config.from_month, config.to_month) == (2, "2025-01", "2025-12")
+
+
+@pytest.mark.parametrize(("extra", "message"), [
+    ({"latest_expiries": 1}, "cannot be combined"),
+    ({"from_month": "2026-01"}, "cannot be combined"),
+    ({"to_month": "2026-12"}, "cannot be combined"),
+    ({"trading_to": None}, "must be provided together"),
+    ({"trading_from": None}, "must be provided together"),
+])
+def test_cli_date_range_config_rejects_explicit_conflicts_and_incomplete_ranges(monkeypatch, tmp_path, extra, message):
+    from local_runner import run_local
+
+    defaults = run_local.load_download_settings()
+    monkeypatch.setattr(run_local, "load_download_settings", lambda: {
+        **defaults, "latest_expiries": 2, "from_month": "2025-01", "to_month": "2025-12",
+    })
+    path = tmp_path / "date-range.json"
+    path.write_text(json.dumps({"trading_from": "2026-12-01", "trading_to": "2026-12-02", **extra}),
+                    encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        run_local.build_option_data_config(SimpleNamespace(config=str(path)))

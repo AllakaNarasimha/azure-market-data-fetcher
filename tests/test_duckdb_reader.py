@@ -2,6 +2,7 @@ import json
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import date
 from http.server import HTTPServer
@@ -469,7 +470,8 @@ def test_viewer_serves_page_with_its_static_files(reader, store, tmp_path, monke
         assert 'href="/static/style.css"' in page
         assert '<script type="module" src="/static/main.js"' in page
         assert 'id="download-form"' in page and 'id="strategy-form"' in page
-        assert 'id="expiry-status"' in page
+        assert 'id="expiry-plan-table"' in page
+        assert 'id="expiry-status"' not in page
         modules = ("main.js", "shared.js", "chain.js", "downloader.js", "download-tables.js", "expiry-plan.js", "strategy.js")
         for name, content_type in (("style.css", "text/css"), *((module, "text/javascript") for module in modules)):
             with urllib.request.urlopen(f"{base}/static/{name}", timeout=2) as response:
@@ -852,7 +854,44 @@ def test_availability_does_not_claim_complete_when_expiry_discovery_is_missing(r
     assert result["status"] == "incomplete"
 
 
-def test_availability_uses_fresh_expiry_discovery_without_modifying_saved_data(reader, store):
+@pytest.fixture
+def enable_active_availability(monkeypatch):
+    from history_option_data.storage import chain_jobs
+
+    settings = chain_jobs.load_download_settings()
+    monkeypatch.setattr(chain_jobs, "load_download_settings",
+                        lambda: {**settings, "enable_non_expired_expiries": True})
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_availability_filters_saved_and_discovered_non_expired_expiries(reader, store, monkeypatch, enabled):
+    from history_option_data.storage import catalog
+
+    class FrozenDate(date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 12, 14)
+
+    monkeypatch.setattr(catalog, "date", FrozenDate)
+    for expiry in ("2026-12-14", "2026-12-20"):
+        _save_option_day(store, SYMBOL, expiry, "NSE:NIFTY24000CE", "2026-12-07")
+    discovery = {"from": "2026-12-07", "to": "2026-12-13",
+                 "options": [EXPIRY, "2026-12-14", "2026-12-20"],
+                 "active_options": ["2026-12-14", "2026-12-20"],
+                 "active_from": "2026-12-14", "active_to": "2027-03-16",
+                 "active_fetched_on": "2026-12-14"}
+    [result] = catalog.trading_day_availability(
+        store, reader.underlying_dir, SYMBOL, "2026-12-07", "2026-12-07",
+        discovery=discovery, enable_non_expired_expiries=enabled,
+    )
+    expected = [EXPIRY, "2026-12-14", "2026-12-20"] if enabled else [EXPIRY]
+    assert result["expected_expiries"] == expected
+    assert result["expiries"] == expected
+    assert [row["expiry"] for row in result["expiry_details"]] == expected
+    assert result["expiry_discovery_complete"] is True
+
+
+def test_availability_uses_fresh_expiry_discovery_without_modifying_saved_data(reader, store, enable_active_availability):
     stored = {"from": "2026-01-01", "to": "2026-12-07", "options": [EXPIRY], "futures": []}
     store.save_expiry_dates(SYMBOL, stored)
     calls = []
@@ -898,7 +937,7 @@ def test_availability_reports_discovery_failure(reader, store):
         api.close()
 
 
-def test_local_availability_refresh_reuses_discovery_and_detects_saved_contracts(reader, store):
+def test_local_availability_refresh_reuses_discovery_and_detects_saved_contracts(reader, store, enable_active_availability):
     calls = []
 
     def discover(symbol, start, end):
@@ -929,7 +968,7 @@ def test_local_availability_refresh_reuses_discovery_and_detects_saved_contracts
         api.close()
 
 
-def test_local_availability_uses_saved_discovery_without_calling_broker(reader, store):
+def test_local_availability_uses_saved_discovery_without_calling_broker(reader, store, enable_active_availability):
     store.save_expiry_dates(SYMBOL, {"from": "2026-01-01", "to": "2027-03-16",
                                      "options": [EXPIRY, "2026-12-29"], "futures": []})
     def discover(*args):
@@ -977,7 +1016,7 @@ def test_availability_waits_for_previous_selection_before_local_refresh(reader, 
         api.close()
 
 
-def test_availability_endpoint_combines_fresh_discovery_with_saved_candles(reader, store, monkeypatch):
+def test_availability_endpoint_combines_fresh_discovery_with_saved_candles(reader, store, monkeypatch, enable_active_availability):
     from local_runner import run_local
 
     calls = []
@@ -1066,6 +1105,71 @@ def test_slow_availability_check_does_not_block_queue_requests(reader, store, tm
         api.close()
 
 
+def test_retry_details_route_serves_only_requested_job_and_validates_pages(reader, store, tmp_path):
+    api = ChainApi(reader, OptionChainView(reader), store)
+    queue = DownloadQueue(store.root, tmp_path / "queue-underlying", lambda *args: None, start_worker=False)
+    api.queue = queue
+    job = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+    with queue._guard, queue._db:
+        queue._db.execute("UPDATE jobs SET state='running' WHERE id=?", (job,))
+    queue._report(job, "contract candles", 0, {"retry_details": [{
+        "expiry": "2020-01-02", "contract": "TESTCE", "reason": "Missing values", "fields": "delta",
+        "suspected": 1, "examples": "2020-01-01T09:15", "reference": "saved underlying", "state": "pending"}]})
+    server = HTTPServer(("127.0.0.1", 0), make_handler(api))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    try:
+        with urllib.request.urlopen(f"{base}/api/retry-details?job_id={job}&offset=0", timeout=2) as response:
+            result = json.load(response)
+        assert result["total"] == 1
+        assert result["rows"][0]["fields"] == "delta"
+        request = urllib.request.Request(
+            f"{base}/api/retry-details",
+            data=json.dumps({"job_id": str(job), "selected": json.dumps({"suspected": ["1"]})}).encode(),
+            headers={"Content-Type": "application/json", "Origin": base},
+        )
+        with urllib.request.urlopen(request, timeout=2) as response:
+            assert json.load(response)["rows"][0]["contract"] == "TESTCE"
+        request = urllib.request.Request(
+            f"{base}/api/retry-details", data=json.dumps({"job_id": str(job), "distinct": "suspected"}).encode(),
+            headers={"Content-Type": "application/json", "Origin": base},
+        )
+        with urllib.request.urlopen(request, timeout=2) as response:
+            assert json.load(response)["values"] == ["1"]
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(f"{base}/api/retry-details?job_id={job}&offset=-1", timeout=2)
+        assert error.value.code == 400
+        with urllib.request.urlopen(
+            f"{base}/api/contract-events?job_id={job}&contract=TEST&sort=contract&order=asc", timeout=2
+        ) as response:
+            events = json.load(response)
+        assert events["total"] == 1
+        assert events["rows"][0]["action"] == "not recorded"
+        assert events["rows"][0]["event_time"] == ""
+        with urllib.request.urlopen(f"{base}/api/contract-events?job_id={job}&distinct=contract", timeout=2) as response:
+            assert json.load(response)["values"] == ["TESTCE"]
+        selection = urllib.parse.urlencode({"job_id": job, "selected": json.dumps({"contract": ["TESTCE"]})})
+        with urllib.request.urlopen(f"{base}/api/contract-events?{selection}", timeout=2) as response:
+            assert json.load(response)["total"] == 1
+        selected = json.dumps({"contract": ["TESTCE", *[f"CONTRACT-{i:04}" for i in range(500)]]})
+        request = urllib.request.Request(
+            f"{base}/api/contract-events", data=json.dumps({"job_id": str(job), "selected": selected}).encode(),
+            headers={"Content-Type": "application/json", "Origin": base},
+        )
+        with urllib.request.urlopen(request, timeout=2) as response:
+            assert json.load(response)["total"] == 1
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(f"{base}/api/contract-events?job_id={job}&sort=invalid", timeout=2)
+        assert error.value.code == 400
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+        queue.close()
+        api.close()
+
+
 def test_queue_changes_refresh_cached_candles_and_discover_new_symbols(reader, store, tmp_path):
     api = ChainApi(reader, OptionChainView(reader), store)
     queue = DownloadQueue(store.root, tmp_path / "queue-underlying", lambda *args: None, start_worker=False)
@@ -1130,6 +1234,99 @@ def test_server_rejects_cross_origin_controls_and_accepts_local_requests(reader,
             urllib.request.urlopen(invalid)
         assert error.value.code == 400
         assert len(api.queue.jobs()) == 2
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+        api.queue.close()
+
+
+def test_download_settings_http_round_trip_and_rejections(reader, store, tmp_path, monkeypatch):
+    from utils import download_config
+
+    original = download_config.load_download_settings()
+    path = tmp_path / "download-config.json"
+    path.write_text(json.dumps(original), encoding="utf-8")
+    monkeypatch.setattr(download_config, "CONFIG_PATH", path)
+    server = HTTPServer(("127.0.0.1", 0), make_handler(ChainApi(reader, OptionChainView(reader), store)))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    url = f"{origin}/api/download-settings"
+
+    def submit(values, previous, request_origin=origin):
+        payload = json.dumps({"settings": values, "previous": previous}).encode()
+        request = urllib.request.Request(url, data=payload,
+            headers={"Content-Type": "application/json", "Origin": request_origin})
+        return urllib.request.urlopen(request)
+
+    def reset(previous):
+        request = urllib.request.Request(f"{url}/reset", data=json.dumps({"previous": previous}).encode(),
+            headers={"Content-Type": "application/json", "Origin": origin})
+        return urllib.request.urlopen(request)
+
+    try:
+        with urllib.request.urlopen(url) as response:
+            result = json.load(response)
+            assert result["settings"] == original
+            assert result["storage"] == "user-overrides-v1"
+        updated = {**original, "retry_no_data": not original["retry_no_data"], "latest_expiries": None}
+        with pytest.raises(urllib.error.HTTPError) as error:
+            submit(updated, original, "https://example.com")
+        assert error.value.code == 403
+        with pytest.raises(urllib.error.HTTPError) as error:
+            submit({**updated, "max_in_flight": 0}, original)
+        assert error.value.code == 400
+        assert download_config.load_download_settings() == original
+        with submit(updated, original) as response:
+            assert json.load(response)["settings"] == updated
+        with pytest.raises(urllib.error.HTTPError) as error:
+            submit(original, original)
+        assert error.value.code == 400
+        assert "changed since opening" in json.load(error.value)["error"]
+        assert download_config.load_download_settings() == updated
+        assert json.loads(path.read_text(encoding="utf-8")) == original
+        with pytest.raises(urllib.error.HTTPError) as error:
+            reset(original)
+        assert error.value.code == 400
+        with reset(updated) as response:
+            assert json.load(response)["settings"] == original
+        assert download_config.load_download_settings() == original
+        assert json.loads((tmp_path / "download-config.user.json").read_text(encoding="utf-8")) == {}
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+def test_job_request_uses_configured_retry_defaults_and_explicit_overrides(reader, store, tmp_path, monkeypatch):
+    from utils import download_config
+
+    values = download_config.load_download_settings()
+    values.update(retry_missing_greeks=True, force_retry_missing_greeks=True)
+    path = tmp_path / "download-config.json"
+    path.write_text(json.dumps(values), encoding="utf-8")
+    monkeypatch.setattr(download_config, "CONFIG_PATH", path)
+    api = ChainApi(reader, OptionChainView(reader), store)
+    api.queue = DownloadQueue(store.root, tmp_path / "queue-underlying", lambda *args: None, start_worker=False)
+    server = HTTPServer(("127.0.0.1", 0), make_handler(api))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    try:
+        with urllib.request.urlopen(f"{base}/api/config") as response:
+            assert json.load(response)["download"] == {
+                "retry_missing_greeks": True, "force_retry_missing_greeks": True,
+            }
+        for day, override, expected in (("2020-01-01", {}, (1, 1)),
+                                        ("2020-01-02", {"retry_missing_greeks": False,
+                                                        "force_retry_missing_greeks": False}, (0, 0))):
+            payload = json.dumps({"symbol": "NIFTY", "start": day, "end": day, **override}).encode()
+            request = urllib.request.Request(f"{base}/api/jobs", data=payload,
+                                             headers={"Content-Type": "application/json", "Origin": base})
+            with urllib.request.urlopen(request) as response:
+                job = json.load(response)
+            assert (job["retry_missing_greeks"], job["force_retry_missing_greeks"]) == expected
     finally:
         server.shutdown()
         thread.join()

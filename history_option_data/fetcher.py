@@ -1,5 +1,6 @@
 import logging
 import time
+from concurrent.futures import Executor
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Callable, Sequence
@@ -12,6 +13,7 @@ from history_option_data.steps.download_steps import (
     UnderlyingCandlesStep,
 )
 from history_option_data.storage.store import OptionDataStore
+from history_option_data.steps.contract_candles_step import ReferenceCallback, RetryCallback, SaveCheckCallback
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +53,11 @@ class HistoryOptionDataFetcher:
         active_contracts: ActiveContractSource | None = None,
         on_expiry_progress: ProgressCallback = lambda *_: None,
         on_expiry_plan: PlanCallback = lambda *_: None,
+        contract_executor: Executor | None = None,
+        check: Callable[[], None] = lambda: None,
+        on_retry: RetryCallback = lambda *_: None,
+        reference: ReferenceCallback = lambda *_: None,
+        on_save_check: SaveCheckCallback = lambda *_: None,
     ):
         self._api = api
         self._underlying = underlying_candles
@@ -61,6 +68,11 @@ class HistoryOptionDataFetcher:
         self._active_contracts = active_contracts
         self._on_expiry_progress = on_expiry_progress
         self._on_expiry_plan = on_expiry_plan
+        self._contract_executor = contract_executor
+        self._check = check
+        self._on_retry = on_retry
+        self._reference = reference
+        self._on_save_check = on_save_check
 
     def get_option_chain_data(self, config: HistoryOptionDataConfig) -> OptionChainDataResult:
         store = OptionDataStore(config.output_dir)
@@ -75,7 +87,9 @@ class HistoryOptionDataFetcher:
             (expiry_dates, fyers_symbols),
             (ContractListStep(api, store, expiry_dates), fyers_symbols),
         ]
-        candles = ContractCandlesStep(api, store, config, today, self._on_expiry_progress, self._on_expiry_plan)
+        candles = ContractCandlesStep(api, store, config, today, self._on_expiry_progress, self._on_expiry_plan,
+                                      self._contract_executor, self._check, self._on_retry, self._reference,
+                                      self._on_step, self._on_save_check)
 
         result = OptionChainDataResult()
         for number, (step, symbols) in enumerate(steps, 1):

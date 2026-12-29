@@ -9,18 +9,42 @@
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
+<div class="topbar">
 <nav class="tabs" role="tablist" aria-label="Application sections">
   <button id="tab-chain" type="button" role="tab" aria-selected="true" aria-controls="panel-chain">Option Chain Viewer</button>
   <button id="tab-download" type="button" role="tab" aria-selected="false" aria-controls="panel-download" tabindex="-1">Downloader</button>
   <button id="tab-strategy" type="button" role="tab" aria-selected="false" aria-controls="panel-strategy" tabindex="-1">Strategy Runner</button>
 </nav>
+<div id="app-menu" class="app-menu" hidden>
+  <button id="menu-toggle" type="button" aria-label="Open menu" aria-expanded="false" aria-controls="app-menu-options">&#9776;</button>
+  <div id="app-menu-options" class="app-menu-options" hidden>
+    <button id="download-settings-open" type="button">Download configuration</button>
+  </div>
+</div>
+</div>
+<dialog id="download-settings-dialog" aria-labelledby="download-settings-dialog-title">
+  <form id="download-settings-form">
+    <div class="settings-dialog-header">
+      <h2 id="download-settings-dialog-title">Download configuration</h2>
+      <button id="download-settings-close" type="button" aria-label="Close download configuration">&times;</button>
+    </div>
+    <p>Changes apply to new jobs. Shared rate limits and timeouts apply to subsequent calls. Restart the viewer for job capacity changes and increases to the worker pool. Reset to defaults applies immediately and discards unsaved edits.</p>
+    <div id="download-settings-fields"></div>
+    <p id="download-settings-message" role="status" aria-live="polite"></p>
+    <div class="settings-dialog-actions">
+      <button id="download-settings-reset" type="button" disabled>Reset to defaults</button>
+      <button id="download-settings-save" type="submit" disabled>Save settings</button>
+      <button id="download-settings-cancel" type="button">Close</button>
+    </div>
+  </form>
+</dialog>
 <main>
   <p id="viewer-load-error" role="alert" hidden></p>
   <section id="panel-chain" role="tabpanel" aria-labelledby="tab-chain">
     <header>
       <label>Symbol <select id="symbol"></select></label>
       <label>Day <select id="day"></select></label>
-      <label>Expiry <select id="expiry"></select></label>
+      <label>Expiry (orange: not expired) <select id="expiry"></select></label>
       <label>Time <select id="time"></select></label>
       <button id="prev" title="Previous (Left arrow)">&lt;</button>
       <button id="next" title="Next (Right arrow)">&gt;</button>
@@ -33,6 +57,8 @@
   </section>
   <section id="panel-download" class="downloads" role="tabpanel" aria-labelledby="tab-download" hidden>
     <h2 id="download-title">Download option data</h2>
+    <section class="download-section" aria-labelledby="download-settings-title">
+    <h3 id="download-settings-title">Download settings and availability</h3>
     <form id="download-form" class="download-form">
       <label>Symbol <select id="download-symbol" required></select></label>
       <div class="date-field">
@@ -47,8 +73,8 @@
         </label><button id="download-end-picker" type="button" aria-label="Choose to trading date" aria-expanded="false" aria-controls="download-end-calendar" disabled>Calendar</button></div>
         <div id="download-end-calendar" class="calendar" role="group" aria-label="To trading date calendar" hidden></div>
       </div>
-      <label><input id="retry-missing-greeks" type="checkbox"> Retry options with missing Greeks</label>
-      <label><input id="force-retry-greeks" type="checkbox" disabled> Retry again after no improvement</label>
+      <label><input id="retry-missing-greeks" type="checkbox"> Retry missing candle data and Greeks</label>
+      <label><input id="force-retry-greeks" type="checkbox"> Force retry unchanged gaps and no-data results</label>
       <button id="check-availability" type="button" disabled>Check availability</button>
       <button id="queue-download" type="submit" disabled>Queue download</button>
     </form>
@@ -57,71 +83,56 @@
         <input id="availability-strikes" type="number" min="0" step="1" value="20" required aria-describedby="availability-note">
       </label>
     </div>
-    <p id="availability-note">Greek availability uses the ATM strike at each candle time. This setting does not limit downloads or retries. Downloads include all actual expiries through To + 99 days. Check availability discovers expiries for each date's 99-day window; it may contact Fyers. Active History has no historical Greeks. No-improvement and not-provided counts are included in options without Greeks.</p>
-    <p id="holiday-note">Weekends and known NSE holidays are disabled. Holiday information is incomplete outside 2024-2026 and may not include special trading sessions.</p>
+    <p id="availability-note">Greek availability uses the ATM strike at each candle time. This setting does not limit downloads or retries. Downloads include all actual expiries through To + 99 days. Check availability may contact Fyers. Active History has no historical Greeks; retries request them from the expired F&amp;O API, which may reject active contracts or return no Greeks. No-improvement and not-provided counts are included in options without Greeks.</p>
+    <p id="holiday-note">Green marks the date 100 calendar days before today. Weekends and known NSE holidays are disabled. Holiday information is incomplete outside 2024-2026 and may not include special trading sessions.</p>
     <p id="download-message" role="status" aria-live="polite"></p>
     <p id="availability-message" role="status" aria-live="polite"></p>
     <div id="availability" hidden>
-      <div id="availability-filters" class="download-form">
-        <label>Date <input class="bootstrap-table-filter-control-availabilityDay" type="search"></label>
-        <label>Expiry <input class="bootstrap-table-filter-control-availabilityExpiry" type="search"></label>
-        <label>Status <input class="bootstrap-table-filter-control-availabilityStatus" type="search"></label>
-      </div>
       <div class="download-table" role="region" aria-label="Availability results" tabindex="0">
         <table id="availability-table"></table>
       </div>
     </div>
-    <h3>Download queue</h3>
-    <div id="jobs-filters" class="download-form">
-      <label>Job ID <input class="bootstrap-table-filter-control-queueId" type="search"></label>
-      <label>Symbol <input class="bootstrap-table-filter-control-queueSymbol" type="search"></label>
-      <label>State <input class="bootstrap-table-filter-control-queueState" type="search"></label>
-    </div>
+    </section>
+    <section class="download-section" aria-labelledby="download-queue-title">
+    <h3 id="download-queue-title">Download queue</h3>
     <div id="jobs" class="download-table" role="region" aria-label="Download queue" tabindex="0">
       <table id="jobs-table"></table>
     </div>
-    <h3>Broker calls by execution date (India time)</h3>
+    </section>
+    <section class="download-section" aria-labelledby="contract-details-title">
+    <h3 id="contract-details-title">Contract download details</h3>
+    <p>Each row records a broker attempt or a skipped contract. Times are in India time. Earlier jobs may show details without a recorded call time.</p>
+    <label>Job <select id="retry-job" aria-label="Job for contract details"></select></label>
+    <p id="contract-events-message" role="status" aria-live="polite"></p>
+    <div class="download-table" role="region" aria-label="Contract activity" tabindex="0">
+      <table id="contract-events-table"></table>
+    </div>
+    <details>
+    <summary>Missing-data details</summary>
+    <p>Missing timestamps are suspected gaps based on saved underlying candles; an option may not have traded and the reference may be incomplete. Existing candles are retained.</p>
+    <p id="retry-message" role="status" aria-live="polite"></p>
+    <div class="download-table" role="region" aria-label="Contract download details" tabindex="0">
+      <table id="retry-table"></table>
+    </div>
+    </details>
+    </section>
+    <section class="download-section" aria-labelledby="broker-calls-title">
+    <h3 id="broker-calls-title">Broker calls by execution date (India time)</h3>
     <p>Option-history attempts only. Older totals counted successful calls and have unknown dates.</p>
     <p id="broker-call-message" role="status"></p>
     <div id="broker-call-summary" hidden>
-      <div id="broker-calls-filters" class="download-form">
-        <label>Execution date <input class="bootstrap-table-filter-control-callDay" type="search"></label>
-      </div>
       <div class="download-table" role="region" aria-label="Broker calls by execution date" tabindex="0">
         <table id="broker-calls-table"></table>
       </div>
     </div>
-    <h3>Expiry plan</h3>
+    </section>
+    <section class="download-section" aria-labelledby="expiry-plan-title">
+    <h3 id="expiry-plan-title">Expiry plan</h3>
     <p>Each row shows processing for one expiry. Processed contracts can include no-data results, so processing does not guarantee candles were saved.</p>
-    <div id="expiry-filters" class="download-form">
-      <label>Job ID
-        <input class="bootstrap-table-filter-control-jobId" type="search">
-      </label>
-      <label>Symbol
-        <input class="bootstrap-table-filter-control-symbol" type="search">
-      </label>
-      <label>Expiry
-        <input class="bootstrap-table-filter-control-expiry" type="search">
-      </label>
-      <label>Processing status
-        <select id="expiry-status" class="bootstrap-table-filter-control-status">
-          <option value="">All statuses</option>
-          <option value="pending">Pending</option>
-          <option value="running">Running</option>
-          <option value="processed">Processed</option>
-          <option value="failed">Failed</option>
-          <option value="already processed">Already processed</option>
-          <option value="not processed">Not processed</option>
-          <option value="pausing">Pausing</option>
-          <option value="terminating">Terminating</option>
-          <option value="Waiting for expiry discovery">Waiting for expiry discovery</option>
-          <option value="Not recorded for this job">Not recorded for this job</option>
-        </select>
-      </label>
-    </div>
     <div id="job-expiries" class="download-table" role="region" aria-label="Expiry plan" tabindex="0">
       <table id="expiry-plan-table"></table>
     </div>
+    </section>
   </section>
   <section id="panel-strategy" class="strategy" role="tabpanel" aria-labelledby="tab-strategy" hidden>
     <h2>Strategy Runner</h2>
@@ -132,7 +143,7 @@
       <div class="strategy-form">
         <label>Symbol <select id="strategy-symbol" required></select></label>
         <label>Trading day <input id="strategy-day" type="date" required></label>
-        <label>Expiry <select id="strategy-expiry" required disabled aria-describedby="strategy-expiry-note"></select></label>
+        <label>Expiry (orange: not expired) <select id="strategy-expiry" required disabled aria-describedby="strategy-expiry-note"></select></label>
         <label>Entry time <input id="strategy-entry" type="time" value="09:15" required></label>
         <label>End time <input id="strategy-end" type="time" value="15:30" required></label>
         <label>Entry price <select id="strategy-price"><option value="close">Candle close</option><option value="open">Candle open</option></select></label>

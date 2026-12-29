@@ -1,5 +1,7 @@
 import json
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
 
@@ -50,7 +52,8 @@ def make_fetcher(api):
 
 def make_config(tmp_path, **overrides):
     # The call caps are off here: the tests use a no-op sleep, which would make a real-clock limiter spin.
-    overrides = {"max_calls_per_second": None, "max_calls_per_minute": None, **overrides}
+    overrides = {"max_calls_per_second": None, "max_calls_per_minute": None,
+                 "enable_non_expired_expiries": True, **overrides}
     return HistoryOptionDataConfig(symbols=(SYMBOL,), years=0.5, output_dir=str(tmp_path), fetch_underlying=False, **overrides)
 
 
@@ -121,6 +124,56 @@ def test_trading_range_fetches_expiries_after_the_selected_day_and_reuses_histor
     assert len(api.calls) == before
 
 
+@pytest.mark.parametrize("stale_active_list", [False, True])
+def test_disabled_active_expiries_produce_an_empty_successful_plan(tmp_path, stale_active_list):
+    class NoExpired(FakeFyers):
+        def expiry_dates(self, data):
+            return {"s": "ok", "data": {"expiry_dates": {"futures": [], "options": []}}}
+
+    store = OptionDataStore(tmp_path)
+    if stale_active_list:
+        store.save_expiry_dates(SYMBOL, {"from": "2026-12-13", "to": "2026-12-13",
+                                        "options": [], "futures": [], "active_options": ["2026-12-20"]})
+        store.save_contracts(SYMBOL, "2026-12-20", {"futures": [], "options": ["NSE:STALECE"]})
+    plans = []
+
+    def active(*args):
+        pytest.fail("Active contracts must not be discovered when disabled")
+
+    fetcher = HistoryOptionDataFetcher(NoExpired(), sleep=lambda _: None, today=lambda: TODAY,
+                                      active_contracts=active, on_expiry_plan=lambda _, plan: plans.append(plan))
+    config = make_config(tmp_path, trading_from="2026-12-13", trading_to="2026-12-13",
+                         enable_non_expired_expiries=False)
+    assert fetcher.get_option_chain_data(config).ok
+    assert plans and all(plan == [] for plan in plans)
+
+
+def test_disabled_active_expiries_downloads_only_expired_contracts(tmp_path):
+    class NoNewExpiries(FakeFyers):
+        def expiry_dates(self, data):
+            return {"s": "ok", "data": {"expiry_dates": {"futures": [], "options": []}}}
+
+    store = OptionDataStore(tmp_path)
+    store.save_expiry_dates(SYMBOL, {"from": "2026-12-02", "to": "2026-12-13",
+                                    "options": ["2026-12-13", "2026-12-14", "2026-12-20"],
+                                    "futures": [], "active_options": ["2026-12-14", "2026-12-20"]})
+    store.save_contracts(SYMBOL, "2026-12-20", {"futures": [], "options": ["NSE:STALECE"]})
+    plans, api = [], NoNewExpiries()
+
+    def active(*args):
+        pytest.fail("Active contracts must not be discovered when disabled")
+
+    fetcher = HistoryOptionDataFetcher(api, sleep=lambda _: None, today=lambda: TODAY,
+                                      active_contracts=active, on_expiry_plan=lambda _, plan: plans.append(plan))
+    config = make_config(tmp_path, trading_from="2026-12-01", trading_to="2026-12-01",
+                         enable_non_expired_expiries=False)
+    assert fetcher.get_option_chain_data(config).ok
+    assert [call[1] for call in api.calls if call[0] == "contracts"] == ["2026-12-13"]
+    assert all(item["expiry"] == "2026-12-13" for plan in plans for item in plan)
+    assert not store.history_folder(SYMBOL, "2026-12-20").exists()
+    assert store.load_expiry_dates(SYMBOL)["active_options"] == ["2026-12-14", "2026-12-20"]
+
+
 @pytest.mark.parametrize("fail_first", [False, True])
 def test_fetcher_reports_current_expiry_and_processed_contracts(tmp_path, fail_first):
     api = FakeFyers()
@@ -137,7 +190,18 @@ def test_fetcher_reports_current_expiry_and_processed_contracts(tmp_path, fail_f
     assert result.ok is not fail_first
 
 
-def test_availability_discovery_fetches_missing_historical_and_active_expiries_without_writing(tmp_path):
+@pytest.fixture
+def enable_active_discovery(monkeypatch):
+    from local_runner import expiry_discovery
+
+    defaults = expiry_discovery.load_download_settings()
+    monkeypatch.setattr(expiry_discovery, "load_download_settings",
+                        lambda: {**defaults, "enable_non_expired_expiries": True})
+
+
+def test_availability_discovery_fetches_missing_historical_and_active_expiries_without_writing(
+    tmp_path, enable_active_discovery,
+):
     from local_runner.run_local import discover_availability_expiries
 
     store = OptionDataStore(tmp_path)
@@ -165,6 +229,29 @@ def test_availability_discovery_fetches_missing_historical_and_active_expiries_w
     assert result["options"] == ["2026-11-23", "2026-12-22"]
     assert result["active_options"] == ["2026-12-29", "2027-01-25", "2027-02-23"]
     assert result["from"] == "2026-01-01" and result["to"] == "2026-12-25"
+    assert store.load_expiry_dates(SYMBOL) == saved
+
+
+def test_availability_discovery_excludes_saved_active_expiries_when_disabled(tmp_path, monkeypatch):
+    from local_runner import expiry_discovery
+    from local_runner.run_local import discover_availability_expiries
+
+    defaults = expiry_discovery.load_download_settings()
+    monkeypatch.setattr(expiry_discovery, "load_download_settings",
+                        lambda: {**defaults, "enable_non_expired_expiries": False})
+    store = OptionDataStore(tmp_path)
+    saved = {"from": "2026-12-01", "to": "2026-12-13",
+             "options": ["2026-12-12", "2026-12-14", "2026-12-20"],
+             "futures": [], "active_options": ["2026-12-20"]}
+    store.save_expiry_dates(SYMBOL, saved)
+
+    def unexpected(*args):
+        pytest.fail("Active discovery must not run when disabled")
+
+    result = discover_availability_expiries(store, SYMBOL, "2026-12-01", "2026-12-01", today=TODAY,
+                                            api_factory=unexpected, active_contracts=unexpected)
+    assert result["options"] == ["2026-12-12"]
+    assert "active_options" not in result
     assert store.load_expiry_dates(SYMBOL) == saved
 
 
@@ -218,7 +305,7 @@ def test_download_expiry_dates_preserves_additional_expiry_kinds(tmp_path):
     assert OptionDataStore(tmp_path).load_expiry_dates(SYMBOL)["other"] == ["2026-12-08"]
 
 
-def test_availability_discovery_avoids_expired_api_for_fully_active_window(tmp_path):
+def test_availability_discovery_avoids_expired_api_for_fully_active_window(tmp_path, enable_active_discovery):
     from local_runner.run_local import discover_availability_expiries
 
     def unexpected_api():
@@ -264,7 +351,7 @@ def test_trading_range_downloads_active_expiries_using_history_without_future_ca
 
     api = ActiveFyers()
     config = make_config(tmp_path, trading_from="2026-12-01", trading_to="2026-12-02")
-    active_calls = []
+    active_calls, checks = [], []
 
     def active_contracts(symbol, start, end):
         active_calls.append((symbol, start, end))
@@ -277,6 +364,7 @@ def test_trading_range_downloads_active_expiries_using_history_without_future_ca
 
     fetcher = HistoryOptionDataFetcher(
         api, sleep=lambda _: None, today=lambda: TODAY, active_contracts=active_contracts,
+        on_save_check=lambda *args: checks.append(args),
     )
     assert fetcher.get_option_chain_data(config).ok
     assert active_calls == [(SYMBOL, TODAY.isoformat(), "2027-03-11")]
@@ -288,6 +376,8 @@ def test_trading_range_downloads_active_expiries_using_history_without_future_ca
     frame = pd.read_parquet(store.history_folder(SYMBOL, "2026-12-20") / "NSE_FUTURECE.parquet")
     assert frame["implied_volatility"].isna().all()
     assert frame["open_interest"].tolist() == [100, 120]
+    assert (SYMBOL, "2026-12-20", "NSE:FUTURECE", "saved",
+            "Greeks not available (contract download)") in checks
     assert not store.history_folder(SYMBOL, "2027-02-01").exists()
     coverage = next(row for row in catalog.greeks_coverage(store, SYMBOL) if row["expiry"] == "2026-12-20")
     assert coverage["history_source"] == "history"
@@ -385,6 +475,129 @@ def test_merging_contract_history_preserves_old_days_and_existing_greeks(tmp_pat
     assert saved["delta"].notna().sum() == 2
 
 
+def test_verify_saved_candles_detects_missing_or_changed_returned_data(tmp_path):
+    store = OptionDataStore(tmp_path)
+    expiry, contract = "2026-12-08", "NSE:ACE"
+    store.save_candles(SYMBOL, expiry, contract, CANDLES)
+    store.verify_saved_candles(SYMBOL, expiry, contract, CANDLES)
+    file = store.history_folder(SYMBOL, expiry) / layout.candle_file_name(contract)
+    saved = pd.read_parquet(file)
+    changed = saved.copy()
+    changed.loc[0, "close"] += 1
+    changed.to_parquet(file, index=False)
+    with pytest.raises(ValueError, match="values differ"):
+        store.verify_saved_candles(SYMBOL, expiry, contract, CANDLES)
+    saved.iloc[1:].to_parquet(file, index=False)
+    with pytest.raises(ValueError, match="missing returned rows"):
+        store.verify_saved_candles(SYMBOL, expiry, contract, CANDLES)
+
+
+@pytest.mark.parametrize("fail_check", [False, True])
+def test_download_reports_saved_verification_result(tmp_path, monkeypatch, fail_check):
+    checks = []
+    if fail_check:
+        def fail(*args):
+            raise ValueError("Saved values differ")
+        monkeypatch.setattr(OptionDataStore, "verify_saved_candles", fail)
+    fetcher = HistoryOptionDataFetcher(FakeFyers(), sleep=lambda _: None, today=lambda: TODAY,
+                                     active_contracts=lambda *args: {},
+                                     on_save_check=lambda *args: checks.append(args))
+    result = fetcher.get_option_chain_data(make_config(tmp_path))
+    assert result.ok is not fail_check
+    assert checks == [(SYMBOL, "2026-12-08", "NSE:A", "failed" if fail_check else "saved",
+                       "ValueError" if fail_check else "Greeks not applicable")]
+
+
+@pytest.mark.parametrize(("contract", "greeks", "existing_greeks", "expected"), [
+    ("NSE:TESTCE", [[0, 0, 0, 0, 0]] * 2, None, "Greeks available (contract download)"),
+    ("NSE:TESTCE", None, None, "Greeks not available (contract download)"),
+    ("NSE:TESTCE", [[0, None, 0, 0, 0], [None] * 5], None,
+     "Greeks partially available (contract download)"),
+    ("NSE:TESTCE", None, [[1, 0.5, 0.1, -1, 2]] * 2, "Greeks available (contract download)"),
+    ("NSE:TESTFUT", None, None, "Greeks not applicable"),
+])
+def test_after_download_check_reports_saved_greek_availability(tmp_path, contract, greeks, existing_greeks, expected):
+    expiry = "2026-12-08"
+    store = OptionDataStore(tmp_path)
+    store.save_contracts(SYMBOL, expiry, {
+        "futures": [contract] if contract.endswith("FUT") else [],
+        "options": [contract] if contract.endswith("CE") else [],
+    })
+    greek_columns = ["implied_volatility", "delta", "gamma", "theta", "vega"]
+    if existing_greeks:
+        store.save_candles(SYMBOL, expiry, contract, {
+            **CANDLES, "columns": CANDLES["columns"] + greek_columns,
+            "candles": [row + values for row, values in zip(CANDLES["candles"], existing_greeks)],
+        })
+    response = CANDLES if greeks is None else {
+        **CANDLES, "columns": CANDLES["columns"] + greek_columns,
+        "candles": [row + values for row, values in zip(CANDLES["candles"], greeks)],
+    }
+
+    class Source:
+        def fno_historical_data(self, request):
+            return response
+
+    checks = []
+    step = ContractCandlesStep(Source(), store, make_config(tmp_path), today=TODAY,
+                               on_save_check=lambda *args: checks.append(args))
+    assert step.run([SYMBOL]) == []
+    assert checks == [(SYMBOL, expiry, contract, "saved", expected)]
+
+
+def test_after_download_check_combines_greeks_across_contract_chunks(tmp_path):
+    columns = CANDLES["columns"] + ["implied_volatility", "delta", "gamma", "theta", "vega"]
+    row = CANDLES["candles"][0]
+    responses = iter([
+        {"s": "ok", "columns": columns, "candles": [[row[0] - 100 * 86400, *row[1:], 1, 1, 1, 1, 1]]},
+        {"s": "ok", "columns": columns, "candles": [[*row, None, None, None, None, None]]},
+    ])
+
+    class Source:
+        def fno_historical_data(self, request):
+            return next(responses)
+
+    checks = []
+    step = ContractCandlesStep(Source(), OptionDataStore(tmp_path), make_config(tmp_path), today=TODAY,
+                               on_save_check=lambda *args: checks.append(args))
+    step._download_with_greek_comparison(SYMBOL, "2026-12-08", "NSE:TESTCE", "2026-08-01", "2026-12-02")
+    assert checks == [(SYMBOL, "2026-12-08", "NSE:TESTCE", "saved",
+                       "Greeks partially available (contract download)")]
+
+
+def test_missing_fields_and_suspected_candles_keep_zero_values(tmp_path):
+    from history_option_data.storage.store import DATA_COLUMNS, MISSING_CANDLE
+
+    store = OptionDataStore(tmp_path)
+    columns = CANDLES["columns"] + ["implied_volatility", "delta", "gamma", "theta", "vega"]
+    row = [*CANDLES["candles"][0], 0, 0, 0, None, 0]
+    row[1] = None
+    row[5] = None
+    store.save_candles(SYMBOL, "2026-12-08", "NSE:ACE", {"columns": columns, "candles": [row]})
+    moment = pd.Timestamp("2026-12-01 09:15")
+    expected = pd.to_datetime(["2026-12-01 09:15", "2026-12-01 09:16"])
+
+    gaps = store.data_gap_masks(SYMBOL, "2026-12-08", "NSE:ACE", "2026-12-01", "2026-12-01",
+                                expected, include_greeks=True)
+
+    assert gaps[moment] == sum(1 << DATA_COLUMNS.index(field) for field in ("open", "volume", "theta"))
+    assert gaps[expected[1]] == MISSING_CANDLE
+    store.save_candles(SYMBOL, "2026-12-08", "NSE:ACE", CANDLES, merge=True)
+    saved = pd.read_parquet(store.history_folder(SYMBOL, "2026-12-08") / layout.candle_file_name("NSE:ACE"))
+    assert saved["volume"].notna().all()
+    assert saved.loc[0, "delta"] == 0
+
+
+def test_underlying_timestamps_use_only_saved_selected_dates(tmp_path):
+    folder = layout.symbol_folder(tmp_path, SYMBOL) / "interval=1" / "year=2026" / "month=12"
+    folder.mkdir(parents=True)
+    pd.DataFrame({"_datetime": pd.to_datetime(["2026-12-01 09:15", "2026-12-02 09:15"])}).to_parquet(
+        folder / "part-0.parquet", index=False)
+    assert catalog.underlying_timestamps(tmp_path, SYMBOL, "2026-12-01", "2026-12-01").tolist() == [
+        pd.Timestamp("2026-12-01 09:15")]
+    assert catalog.underlying_timestamps(tmp_path, SYMBOL, "2026-11-01", "2026-11-01") is None
+
+
 def test_json_write_preserves_previous_file_when_replace_fails(tmp_path, monkeypatch):
     file = tmp_path / "manifest.json"
     layout.write_json(file, {"old": True})
@@ -443,9 +656,9 @@ def test_contract_progress_is_saved_before_next_contract_finishes(tmp_path, monk
     step = ContractCandlesStep(FakeFyers(), store, make_config(tmp_path))
 
     def outcomes(*args):
-        yield "NSE:A", manifest.NO_DATA, None
+        yield "NSE:A", manifest.NO_DATA, None, None
         assert store.recorded_contracts(SYMBOL, expiry)["NSE:A"]["status"] == manifest.NO_DATA
-        yield "NSE:B", manifest.NO_DATA, None
+        yield "NSE:B", manifest.NO_DATA, None, None
 
     monkeypatch.setattr(step, "_fetch_in_parallel", outcomes)
     assert step.run([SYMBOL]) == []
@@ -506,6 +719,41 @@ def test_expiry_plan_identifies_already_processed_contracts(tmp_path):
     assert plans == [[{"expiry": expiry, "state": "already_processed", "processed": 1, "total": 1, "failed": 0}]]
 
 
+@pytest.mark.parametrize("retry_missing", [False, True])
+def test_missing_data_check_reports_its_phase_before_download(tmp_path, monkeypatch, retry_missing):
+    phases, scan_phases, download_phases = [], [], []
+
+    class CandleFyers(FakeFyers):
+        def history_underlying_symbols(self, data):
+            return {"s": "ok", "data": {"contracts": {"futures": [], "options": ["NSE:TESTCE"]}}}
+
+        def fno_historical_data(self, data):
+            download_phases.append(phases[-1])
+            return CANDLES
+
+    store = OptionDataStore(tmp_path)
+    store.save_candles(SYMBOL, "2026-12-08", "NSE:TESTCE", CANDLES)
+    original = OptionDataStore.data_gap_info
+
+    def observe_scan(self, *args, **kwargs):
+        scan_phases.append(phases[-1])
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(OptionDataStore, "data_gap_info", observe_scan)
+    fetcher = HistoryOptionDataFetcher(CandleFyers(), sleep=lambda _: None, today=lambda: TODAY,
+                                      on_step=phases.append)
+    config = make_config(tmp_path, retry_missing_greeks=retry_missing)
+
+    assert fetcher.get_option_chain_data(config).ok
+    if retry_missing:
+        assert scan_phases[0] == "Checking missing candle data and Greeks"
+    else:
+        assert scan_phases == []
+    assert download_phases == ["contract candles"]
+    assert phases[-1] == "contract candles"
+    assert ("Checking missing candle data and Greeks" in phases) is retry_missing
+
+
 @pytest.mark.parametrize("active", [False, True])
 def test_retry_missing_greeks_only_retries_options_with_gaps_in_selected_dates(tmp_path, active):
     expiry = "2026-12-20" if active else "2026-12-08"
@@ -548,14 +796,128 @@ def test_retry_missing_greeks_only_retries_options_with_gaps_in_selected_dates(t
     step = ContractCandlesStep(NoData(), store, config, today=TODAY,
                                on_plan=lambda symbol, entries: plans.extend(entries),
                                on_progress=lambda *values: progress.append(values))
-    assert step.run([SYMBOL]) == []
-    assert sorted(calls) == ([] if active else sorted(names[:2] + [names[6]]))
-    assert plans[0]["state"] == ("already_processed" if active else "pending")
-    assert (plans[0]["processed"], plans[0]["total"]) == ((7, 7) if active else (4, 7))
-    assert (progress == [] if active else progress[-1] == (SYMBOL, expiry, 7, 7, 0))
+    assert step.run([SYMBOL]) == ([SYMBOL] if active else [])
+    assert sorted(calls) == sorted(names[:2])
+    assert plans[0]["state"] == "pending"
+    assert (plans[0]["processed"], plans[0]["total"]) == (5, 7)
+    assert progress[-1] == (SYMBOL, expiry, 7, 7, 2 if active else 0)
     assert not step.has_pending([SYMBOL])
     assert all(store.recorded_contracts(SYMBOL, expiry)[name]["status"] == manifest.OK for name in names[:4])
     assert store.recorded_contracts(SYMBOL, expiry)[names[6]]["status"] == manifest.NO_DATA
+
+
+def test_retry_downloads_unfinished_expanded_history_without_underlying_reference(tmp_path):
+    expiry, contract = "2026-12-08", "NSE:TESTCE"
+    store = OptionDataStore(tmp_path)
+    store.save_contracts(SYMBOL, expiry, {"futures": [], "options": [contract]})
+    columns = CANDLES["columns"] + ["implied_volatility", "delta", "gamma", "theta", "vega"]
+    row = [int(pd.Timestamp("2026-12-07 09:15", tz="Asia/Kolkata").timestamp()),
+           10.5, 11, 10, 10.75, 5, 100, 14.4, 0.5, 0.0003, -4.2, 1.4]
+    store.save_candles(SYMBOL, expiry, contract, {"columns": columns, "candles": [row]})
+    old_start, end = contract_history_range(expiry, 3)
+    saved = store.expiry_manifest(SYMBOL, expiry, old_start, end)
+    saved.record(contract, manifest.OK)
+    saved.save()
+    earlier = [int(pd.Timestamp("2026-12-01 09:15", tz="Asia/Kolkata").timestamp()), *row[1:]]
+    calls, details, plans = [], [], []
+
+    class Source:
+        def fno_historical_data(self, request):
+            calls.append(request)
+            return {"s": "ok", "columns": columns, "candles": [earlier, row]}
+
+    config = make_config(tmp_path, contract_history_days=8, retry_missing_greeks=True)
+    step = ContractCandlesStep(Source(), store, config, today=TODAY,
+                               on_retry=lambda symbol, entries: details.extend(entries),
+                               on_plan=lambda symbol, entries: plans.extend(entries))
+    assert step.run([SYMBOL]) == []
+    assert plans[0]["state"] == "pending"
+    assert [(call["range_from"], call["range_to"]) for call in calls] == [("2026-12-01", "2026-12-08")]
+    assert store.expiry_manifest(SYMBOL, expiry, "2026-12-01", "2026-12-08").is_done(contract)
+    assert len(pd.read_parquet(store.history_folder(SYMBOL, expiry) / layout.candle_file_name(contract))) == 2
+    assert details[0]["reason"] == "Unfinished download for requested range"
+
+
+@pytest.mark.parametrize("retry_missing", [False, True])
+def test_trading_range_expands_short_expired_history_and_reuses_completed_range(tmp_path, retry_missing):
+    expiry, contract = "2026-12-08", "NSE:TESTCE"
+    store = OptionDataStore(tmp_path)
+    store.save_contracts(SYMBOL, expiry, {"futures": [], "options": [contract]})
+    later = [[row[0] + 6 * 86400, *row[1:]] for row in CANDLES["candles"]]
+    store.save_candles(SYMBOL, expiry, contract, {**CANDLES, "candles": later})
+    old = store.expiry_manifest(SYMBOL, expiry, "2026-12-07", expiry)
+    old.record(contract, manifest.OK)
+    old.save()
+    requests = []
+
+    class Source:
+        def fno_historical_data(self, request):
+            requests.append(request)
+            return {**CANDLES, "candles": CANDLES["candles"] + later}
+
+    config = make_config(tmp_path, contract_history_days=2, trading_from="2026-12-01",
+                         trading_to="2026-12-01", retry_missing_greeks=retry_missing,
+                         force_retry_missing_greeks=False)
+    assert ContractCandlesStep(Source(), store, config, today=TODAY).run([SYMBOL]) == []
+    assert [(request["range_from"], request["range_to"]) for request in requests] == [
+        ("2026-12-01", "2026-12-08")]
+    assert store.expiry_manifest(SYMBOL, expiry, "2026-12-01", expiry).is_done(contract)
+    frame = pd.read_parquet(store.history_folder(SYMBOL, expiry) / layout.candle_file_name(contract))
+    assert set(frame["datetime"].dt.strftime("%Y-%m-%d")) == {"2026-12-01", "2026-12-07"}
+    if not retry_missing:
+        assert ContractCandlesStep(Source(), store, config, today=TODAY).run([SYMBOL]) == []
+        assert len(requests) == 1
+
+
+def test_expanded_expired_history_splits_long_requests(tmp_path):
+    expiry, contract = "2026-04-19", "NSE:TESTCE"
+    store = OptionDataStore(tmp_path)
+    store.save_contracts(SYMBOL, expiry, {"futures": [], "options": [contract]})
+    requests = []
+
+    class Source:
+        def fno_historical_data(self, request):
+            requests.append((request["range_from"], request["range_to"]))
+            stamp = int(pd.Timestamp(f"{request['range_from']} 09:15", tz="Asia/Kolkata").timestamp())
+            return {**CANDLES, "candles": [[stamp, *CANDLES["candles"][0][1:]]]}
+
+    config = make_config(tmp_path, contract_history_days=2, trading_from="2026-01-02",
+                         trading_to="2026-01-10", retry_missing_greeks=False,
+                         force_retry_missing_greeks=False)
+    assert ContractCandlesStep(Source(), store, config, today=TODAY).run([SYMBOL]) == []
+    assert requests == [("2026-01-02", "2026-04-11"), ("2026-04-12", "2026-04-19")]
+    frame = pd.read_parquet(store.history_folder(SYMBOL, expiry) / layout.candle_file_name(contract))
+    assert set(frame["datetime"].dt.strftime("%Y-%m-%d")) == {"2026-01-02", "2026-04-12"}
+
+
+@pytest.mark.parametrize(("response", "expected_calls", "expected_result"), [
+    ({"s": "no_data"}, 1, []),
+    ({"s": "error", "code": -1}, 2, [SYMBOL]),
+])
+def test_unfinished_range_preserves_existing_candles_after_empty_or_failed_download(
+    tmp_path, response, expected_calls, expected_result,
+):
+    expiry, contract = "2026-12-08", "NSE:TESTCE"
+    store = OptionDataStore(tmp_path)
+    store.save_contracts(SYMBOL, expiry, {"futures": [], "options": [contract]})
+    store.save_candles(SYMBOL, expiry, contract, CANDLES)
+    file = store.history_folder(SYMBOL, expiry) / layout.candle_file_name(contract)
+    original = file.read_bytes()
+    config = make_config(tmp_path, contract_history_days=8, retry_missing_greeks=True)
+    calls = []
+
+    class Source:
+        def fno_historical_data(self, request):
+            calls.append(request)
+            return response
+
+    for _ in range(2):
+        assert ContractCandlesStep(Source(), store, config, today=TODAY).run([SYMBOL]) == expected_result
+    assert len(calls) == expected_calls
+    assert file.read_bytes() == original
+    saved = store.expiry_manifest(SYMBOL, expiry, "2026-12-01", "2026-12-08")
+    assert saved.contracts.get(contract, {}).get("status") == (
+        manifest.NO_DATA if response["s"] == "no_data" else None)
 
 
 def test_unchanged_greek_retry_is_persisted_skipped_and_can_be_forced(tmp_path):
@@ -606,7 +968,6 @@ def test_unchanged_greek_retry_is_persisted_skipped_and_can_be_forced(tmp_path):
 
 
 @pytest.mark.parametrize("response", [
-    {"s": "no_data"},
     {"s": "error", "code": -1},
     {**CANDLES, "candles": CANDLES["candles"][:1]},
 ])
@@ -632,6 +993,212 @@ def test_unsuccessful_or_incomplete_greek_retry_does_not_suppress_next_attempt(t
         assert store.expiry_manifest(SYMBOL, expiry, start, end).greek_retry_fingerprint(
             contract, "2026-12-01", "2026-12-01") is None
     assert calls == [contract, contract]
+
+
+def test_no_data_retry_is_remembered_until_forced(tmp_path):
+    expiry, contract = "2026-12-08", "NSE:TESTCE"
+    store = OptionDataStore(tmp_path)
+    store.save_contracts(SYMBOL, expiry, {"futures": [], "options": [contract]})
+    store.save_candles(SYMBOL, expiry, contract, CANDLES)
+    config = make_config(tmp_path, trading_from="2026-12-01", trading_to="2026-12-01", retry_missing_greeks=True)
+    start, end = contract_history_range(expiry, config.contract_history_days)
+    saved = store.expiry_manifest(SYMBOL, expiry, start, end)
+    saved.record(contract, manifest.OK)
+    saved.save()
+    calls = []
+
+    class Source:
+        def fno_historical_data(self, request):
+            calls.append(request["symbol"])
+            return {"s": "no_data"}
+
+    for settings in (config, config, make_config(tmp_path, trading_from="2026-12-01", trading_to="2026-12-01",
+                                                   retry_missing_greeks=True, force_retry_missing_greeks=True)):
+        assert ContractCandlesStep(Source(), store, settings, today=TODAY).run([SYMBOL]) == []
+    assert calls == [contract, contract]
+    assert store.recorded_contracts(SYMBOL, expiry)[contract]["status"] == manifest.OK
+
+
+def test_retry_selects_missing_values_and_suspected_minutes_and_reports_them(tmp_path):
+    expiry = "2026-12-08"
+    complete_name, gap_name, future, no_data, missing_file = (
+        "NSE:COMPLETECE", "NSE:GAPCE", "NSE:TESTFUT", "NSE:NODATAPE", "NSE:FILEPE")
+    store = OptionDataStore(tmp_path)
+    store.save_contracts(SYMBOL, expiry, {"futures": [future], "options": [
+        complete_name, gap_name, no_data, missing_file]})
+    columns = CANDLES["columns"] + ["implied_volatility", "delta", "gamma", "theta", "vega"]
+    complete = {"s": "ok", "columns": columns, "candles": [row + [0, 0, 0, 0, 0] for row in CANDLES["candles"]]}
+    gap = {**complete, "candles": complete["candles"][:1]}
+    missing_volume = {**CANDLES, "candles": [[*CANDLES["candles"][0][:5], None, 100], CANDLES["candles"][1]]}
+    for name, response in ((complete_name, complete), (gap_name, gap), (future, missing_volume)):
+        store.save_candles(SYMBOL, expiry, name, response)
+    config = make_config(tmp_path, trading_from="2026-12-01", trading_to="2026-12-01", retry_missing_greeks=True)
+    start, end = contract_history_range(expiry, config.contract_history_days)
+    saved = store.expiry_manifest(SYMBOL, expiry, start, end)
+    for name in (complete_name, gap_name, future, missing_file):
+        saved.record(name, manifest.OK)
+    saved.record(no_data, manifest.NO_DATA)
+    saved.save()
+    expected = pd.to_datetime(["2026-12-01 09:15", "2026-12-01 09:16"])
+    calls, details = [], []
+
+    class Source:
+        def fno_historical_data(self, request):
+            calls.append(request["symbol"])
+            return {gap_name: gap, future: missing_volume}.get(request["symbol"], {"s": "no_data"})
+
+    def run(settings):
+        step = ContractCandlesStep(Source(), store, settings, today=TODAY,
+                                   reference=lambda *_: expected,
+                                   on_retry=lambda _, rows: details.extend(rows))
+        assert step.run([SYMBOL]) == []
+
+    run(config)
+    assert set(calls) == {gap_name, future, missing_file}
+    planned = {item["contract"]: item for item in details if item["state"] == "pending"}
+    assert planned[gap_name]["suspected"] == 1
+    assert "2026-12-01T09:16" in planned[gap_name]["examples"]
+    assert planned[future]["fields"] == "volume"
+    assert planned[missing_file]["reason"] == "No saved file"
+    assert any(item["contract"] == no_data and item["state"] == "skipped" for item in details)
+    assert {item["contract"] for item in details if item["state"] == "unchanged"} == {gap_name, future}
+    details.clear()
+    run(config)
+    assert len(calls) == 3
+    assert {item["contract"] for item in details if item["state"] == "unchanged"} == {gap_name, future}
+    run(make_config(tmp_path, trading_from="2026-12-01", trading_to="2026-12-01",
+                    retry_missing_greeks=True, force_retry_missing_greeks=True))
+    assert set(calls[3:]) == {gap_name, future, missing_file, no_data}
+
+
+def test_missing_underlying_reference_is_reported_without_inventing_gaps(tmp_path):
+    expiry, contract = "2026-12-08", "NSE:TESTFUT"
+    store = OptionDataStore(tmp_path)
+    store.save_contracts(SYMBOL, expiry, {"futures": [contract], "options": []})
+    store.save_candles(SYMBOL, expiry, contract, CANDLES)
+    config = make_config(tmp_path, trading_from="2026-12-01", trading_to="2026-12-01", retry_missing_greeks=True)
+    start, end = contract_history_range(expiry, config.contract_history_days)
+    saved = store.expiry_manifest(SYMBOL, expiry, start, end)
+    saved.record(contract, manifest.OK)
+    saved.save()
+    details = []
+    api = FakeFyers()
+    step = ContractCandlesStep(api, store, config, today=TODAY, on_retry=lambda _, rows: details.extend(rows))
+
+    assert step.run([SYMBOL]) == []
+    assert api.calls == []
+    assert details[0]["reason"] == "Timestamp coverage unknown"
+    assert details[0]["reference"] == "unavailable"
+    assert details[0]["suspected"] == 0
+
+
+@pytest.mark.parametrize("active", [False, True])
+@pytest.mark.parametrize("option", [False, True])
+@pytest.mark.parametrize("response", ["ok", "no_data", "error"])
+def test_force_retry_fetches_missing_selected_rows_without_underlying_reference(tmp_path, active, option, response):
+    expiry = "2026-12-20" if active else "2026-12-08"
+    contract = "NSE:TESTCE" if option else "NSE:TESTFUT"
+    store = OptionDataStore(tmp_path)
+    store.save_contracts(SYMBOL, expiry, {
+        "futures": [] if option else [contract], "options": [contract] if option else [],
+    })
+    store.save_expiry_dates(SYMBOL, {
+        "active_futures": [expiry] if active and not option else [],
+        "active_options": [expiry] if active and option else [],
+    })
+    outside = {**CANDLES, "candles": [[row[0] + 86400, *row[1:]] for row in CANDLES["candles"]]}
+    store.save_candles(SYMBOL, expiry, contract, outside)
+    file = store.history_folder(SYMBOL, expiry) / layout.candle_file_name(contract)
+    original = file.read_bytes()
+    base = dict(trading_from="2026-12-01", trading_to="2026-12-01", retry_missing_greeks=True)
+    config = make_config(tmp_path, **base, force_retry_missing_greeks=False)
+    start, end = ContractCandlesStep(FakeFyers(), store, config, today=TODAY)._history_range(expiry)
+    saved = store.expiry_manifest(SYMBOL, expiry, start, end)
+    saved.record(contract, manifest.OK)
+    saved.save()
+    calls, details = [], []
+
+    class Source:
+        def _fetch(self, api, request):
+            calls.append((api, request["symbol"]))
+            return CANDLES if response == "ok" else {"s": response}
+
+        def history(self, request):
+            return self._fetch("history", request)
+
+        def fno_historical_data(self, request):
+            return self._fetch("fno", request)
+
+    step = ContractCandlesStep(Source(), store, config, today=TODAY,
+                               on_retry=lambda _, entries: details.extend(entries))
+    assert step.run([SYMBOL]) == []
+    assert calls == []
+    assert details[0]["reason"] == "No saved candles in selected range"
+    assert details[0]["reference"] == "unavailable"
+    assert details[0]["state"] == "not checked"
+
+    details.clear()
+    force = make_config(tmp_path, **base, force_retry_missing_greeks=True)
+    step = ContractCandlesStep(Source(), store, force, today=TODAY,
+                               on_retry=lambda _, entries: details.extend(entries))
+    assert step.run([SYMBOL]) == ([SYMBOL] if response == "error" else [])
+    apis = ["history" if active else "fno"]
+    if active and option and response == "ok":
+        apis.append("fno")
+    assert calls == [(api, contract) for api in apis]
+    assert details[0]["reason"] == "No saved candles in selected range"
+    assert details[0]["state"] == "pending"
+    assert store.expiry_manifest(SYMBOL, expiry, start, end).contracts[contract]["status"] == manifest.OK
+    if response == "ok":
+        frame = pd.read_parquet(file)
+        assert set(frame["datetime"].dt.strftime("%Y-%m-%d")) == {"2026-12-01", "2026-12-02"}
+    else:
+        assert file.read_bytes() == original
+
+
+def test_skipped_contract_does_not_claim_data_was_checked_when_retry_disabled(tmp_path):
+    expiry, contract = "2026-12-08", "NSE:TESTFUT"
+    store = OptionDataStore(tmp_path)
+    store.save_contracts(SYMBOL, expiry, {"futures": [contract], "options": []})
+    store.save_candles(SYMBOL, expiry, contract, CANDLES)
+    config = make_config(tmp_path, retry_missing_greeks=False, force_retry_missing_greeks=False)
+    start, end = ContractCandlesStep(FakeFyers(), store, config, today=TODAY)._history_range(expiry)
+    saved = store.expiry_manifest(SYMBOL, expiry, start, end)
+    saved.record(contract, manifest.OK)
+    saved.save()
+    details = []
+
+    step = ContractCandlesStep(FakeFyers(), store, config, today=TODAY,
+                               on_retry=lambda _, entries: details.extend(entries))
+    assert step.run([SYMBOL]) == []
+    assert details[0]["reason"] == "Previously processed; data not checked"
+    assert details[0]["reference"] == "not checked"
+
+
+def test_failed_forced_retry_allows_an_ordinary_retry(tmp_path):
+    expiry, contract = "2026-12-08", "NSE:TESTCE"
+    store = OptionDataStore(tmp_path)
+    store.save_contracts(SYMBOL, expiry, {"futures": [], "options": [contract]})
+    store.save_candles(SYMBOL, expiry, contract, CANDLES)
+    config = make_config(tmp_path, trading_from="2026-12-01", trading_to="2026-12-01", retry_missing_greeks=True)
+    start, end = contract_history_range(expiry, config.contract_history_days)
+    saved = store.expiry_manifest(SYMBOL, expiry, start, end)
+    saved.record(contract, manifest.OK)
+    saved.save()
+    responses = iter([CANDLES, {"s": "error", "code": -1}, CANDLES])
+    calls = []
+
+    class Source:
+        def fno_historical_data(self, request):
+            calls.append(request["symbol"])
+            return next(responses)
+
+    assert ContractCandlesStep(Source(), store, config, today=TODAY).run([SYMBOL]) == []
+    force = make_config(tmp_path, trading_from="2026-12-01", trading_to="2026-12-01",
+                        retry_missing_greeks=True, force_retry_missing_greeks=True)
+    assert ContractCandlesStep(Source(), store, force, today=TODAY).run([SYMBOL]) == [SYMBOL]
+    assert ContractCandlesStep(Source(), store, config, today=TODAY).run([SYMBOL]) == []
+    assert calls == [contract, contract, contract]
 
 
 def test_improved_greek_retry_remains_eligible_for_another_retry(tmp_path):
@@ -716,7 +1283,166 @@ def test_retry_with_same_gap_count_but_filled_gap_is_not_suppressed(tmp_path):
     assert calls == [contract, contract]
 
 
-def test_active_contract_is_initially_downloaded_with_force_retry_enabled(tmp_path):
+def test_interrupted_active_history_resumes_history_before_greek_retry(tmp_path):
+    expiry, contract = "2026-12-20", "NSE:TESTCE"
+    store = OptionDataStore(tmp_path)
+    store.save_contracts(SYMBOL, expiry, {"futures": [], "options": [contract], "history_source": "history"})
+    store.save_expiry_dates(SYMBOL, {"active_options": [expiry], "active_futures": []})
+    config = make_config(tmp_path, trading_from="2026-08-01", trading_to="2026-12-02",
+                         retry_missing_greeks=True)
+    early = [int(pd.Timestamp("2026-10-01 09:15", tz="Asia/Kolkata").timestamp()), *CANDLES["candles"][0][1:]]
+    calls = []
+
+    class Source:
+        def history(self, request):
+            calls.append(("history", request["range_from"], request["range_to"]))
+            if len(calls) == 2:
+                return {"s": "error", "code": -1}
+            rows = [early] if request["range_from"] == "2026-08-01" else CANDLES["candles"]
+            return {"s": "ok", "candles": rows}
+
+        def fno_historical_data(self, request):
+            calls.append(("fno", request["range_from"], request["range_to"]))
+            return {"s": "error", "code": -50}
+
+    source = Source()
+    assert ContractCandlesStep(source, store, config, today=TODAY).run([SYMBOL]) == [SYMBOL]
+    assert not store.expiry_manifest(SYMBOL, expiry, "2026-08-01", "2026-12-02").is_done(contract)
+    assert ContractCandlesStep(source, store, config, today=TODAY).run([SYMBOL]) == []
+    assert calls == [
+        ("history", "2026-08-01", "2026-11-08"), ("history", "2026-11-09", "2026-12-02"),
+        ("history", "2026-08-01", "2026-11-08"), ("history", "2026-11-09", "2026-12-02"),
+    ]
+    assert store.expiry_manifest(SYMBOL, expiry, "2026-08-01", "2026-12-02").is_done(contract)
+    assert len(pd.read_parquet(store.history_folder(SYMBOL, expiry) / layout.candle_file_name(contract))) == 3
+
+
+@pytest.mark.parametrize("failure", ["error", "exception", "interrupt"])
+def test_active_history_verifies_saved_chunks_before_later_failure(tmp_path, failure):
+    from history_option_data.storage.download_queue import DownloadInterrupted
+
+    expiry, contract = "2026-12-20", "NSE:TESTCE"
+    store = OptionDataStore(tmp_path)
+    checks, calls = [], []
+    expected = (SYMBOL, expiry, contract, "saved", "Greeks not available (contract download)")
+
+    class Source:
+        def history(self, request):
+            calls.append(request)
+            if len(calls) == 1:
+                return CANDLES
+            assert checks == [expected]
+            if failure == "interrupt":
+                raise DownloadInterrupted()
+            if failure == "exception":
+                raise OSError("history failed")
+            return {"s": "error", "code": -1}
+
+    step = ContractCandlesStep(Source(), store, make_config(tmp_path), today=TODAY,
+                               on_save_check=lambda *args: checks.append(args))
+    if failure == "error":
+        assert step._download_and_check(SYMBOL, expiry, contract, "2026-08-01", "2026-12-02")[1] is None
+    else:
+        with pytest.raises(DownloadInterrupted if failure == "interrupt" else OSError):
+            step._download_and_check(SYMBOL, expiry, contract, "2026-08-01", "2026-12-02")
+    assert checks[0] == expected
+    assert len(pd.read_parquet(store.history_folder(SYMBOL, expiry) / layout.candle_file_name(contract))) == 2
+
+
+def test_active_history_reports_greek_status_per_saved_chunk(tmp_path):
+    expiry, contract = "2026-12-20", "NSE:TESTCE"
+    store = OptionDataStore(tmp_path)
+    first = [int(pd.Timestamp("2026-10-01 09:15", tz="Asia/Kolkata").timestamp()), *CANDLES["candles"][0][1:]]
+    second = CANDLES["candles"][1]
+    greek_columns = ["implied_volatility", "delta", "gamma", "theta", "vega"]
+    store.save_candles(SYMBOL, expiry, contract, {
+        "columns": CANDLES["columns"] + greek_columns, "candles": [first + [14, 0.5, 0.01, -1, 2]],
+    })
+    responses = iter([{"s": "ok", "candles": [first]}, {"s": "ok", "candles": [second]}])
+
+    class Source:
+        def history(self, request):
+            return next(responses)
+
+    checks = []
+    step = ContractCandlesStep(Source(), store, make_config(tmp_path), today=TODAY,
+                               on_save_check=lambda *args: checks.append(args))
+    assert step._download_and_check(SYMBOL, expiry, contract, "2026-08-01", "2026-12-02")[1] is not None
+    assert checks == [
+        (SYMBOL, expiry, contract, "saved", "Greeks available (contract download)"),
+        (SYMBOL, expiry, contract, "saved", "Greeks not available (contract download)"),
+    ]
+
+
+@pytest.mark.parametrize(("contract", "greeks_complete", "missing_candle", "failure"), [
+    ("NSE:TESTFUT", False, True, None),
+    ("NSE:TESTFUT", False, True, "history"),
+    ("NSE:TESTCE", True, False, None),
+    ("NSE:TESTCE", True, True, None),
+    ("NSE:TESTCE", False, True, None),
+    ("NSE:TESTCE", False, True, "history"),
+    ("NSE:TESTCE", False, True, "fno"),
+])
+def test_active_retry_repairs_candles_before_requesting_missing_greeks(
+    tmp_path, contract, greeks_complete, missing_candle, failure,
+):
+    expiry = "2026-12-20"
+    is_option = contract.endswith("CE")
+    store = OptionDataStore(tmp_path)
+    store.save_contracts(SYMBOL, expiry, {
+        "futures": [] if is_option else [contract], "options": [contract] if is_option else [],
+    })
+    store.save_expiry_dates(SYMBOL, {"active_options": [expiry], "active_futures": [expiry]})
+    greek_columns = ["implied_volatility", "delta", "gamma", "theta", "vega"]
+    row = [*CANDLES["candles"][0][:5], None, CANDLES["candles"][0][6]]
+    columns = CANDLES["columns"] + (greek_columns if greeks_complete else [])
+    rows = [row + ([14, 0.5, 0.01, -1, 2] if greeks_complete else [])]
+    if not missing_candle:
+        rows.append(CANDLES["candles"][1] + ([14, 0.5, 0.01, -1, 2] if greeks_complete else []))
+    store.save_candles(SYMBOL, expiry, contract, {
+        "columns": columns, "candles": rows,
+    })
+    saved = store.expiry_manifest(SYMBOL, expiry, "2026-12-01", "2026-12-01")
+    saved.record(contract, manifest.OK)
+    saved.save()
+    calls, checks = [], []
+
+    class Source:
+        def history(self, request):
+            calls.append("history")
+            if failure == "history":
+                return {"s": "error", "code": -1}
+            return CANDLES
+
+        def fno_historical_data(self, request):
+            calls.append("fno")
+            if failure == "fno":
+                return {"s": "error", "code": -50}
+            return {**CANDLES, "columns": CANDLES["columns"] + greek_columns,
+                    "candles": [values + [14, 0.5, 0.01, -1, 2] for values in CANDLES["candles"]]}
+
+    config = make_config(tmp_path, trading_from="2026-12-01", trading_to="2026-12-01",
+                         retry_missing_greeks=True, force_retry_missing_greeks=False)
+    reference = pd.to_datetime(["2026-12-01 09:15", "2026-12-01 09:16"])
+    step = ContractCandlesStep(Source(), store, config, today=TODAY, reference=lambda *_: reference,
+                               on_save_check=lambda *args: checks.append(args))
+    assert step.run([SYMBOL]) == ([SYMBOL] if failure else [])
+    needs_greeks = is_option and (not greeks_complete or missing_candle)
+    assert calls == (["history", "fno"] if needs_greeks and failure != "history" else ["history"])
+    frame = pd.read_parquet(store.history_folder(SYMBOL, expiry) / layout.candle_file_name(contract))
+    if failure == "history":
+        assert pd.isna(frame.loc[0, "volume"])
+        assert checks[0][3] == "not checked"
+        return
+    assert frame["volume"].tolist() == [5, 7]
+    assert checks[0][3] == "saved"
+    if is_option and failure != "fno":
+        assert frame[greek_columns].notna().all().all()
+    if failure == "fno":
+        assert checks[-1][3] == "not checked"
+
+
+def test_force_retry_active_option_after_initial_history_download(tmp_path):
     expiry, contract = "2026-12-20", "NSE:TESTCE"
     store = OptionDataStore(tmp_path)
     store.save_contracts(SYMBOL, expiry, {"futures": [], "options": [contract], "history_source": "history"})
@@ -727,13 +1453,88 @@ def test_active_contract_is_initially_downloaded_with_force_retry_enabled(tmp_pa
 
     class Source:
         def history(self, request):
-            calls.append(request["symbol"])
+            calls.append(("history", request))
             return CANDLES
+
+        def fno_historical_data(self, request):
+            calls.append(("fno", request))
+            return {**CANDLES, "columns": CANDLES["columns"] + ["implied_volatility", "delta", "gamma", "theta", "vega"],
+                    "candles": [row + [14.4, 0.5, 0.0003, -4.2, 1.4] for row in CANDLES["candles"]]}
 
     for _ in range(2):
         assert ContractCandlesStep(Source(), store, config, today=TODAY).run([SYMBOL]) == []
-    assert calls == [contract]
-    assert store.has_missing_greeks(SYMBOL, expiry, contract, "2026-12-01", "2026-12-01")
+    assert [kind for kind, _ in calls] == ["history", "fno"]
+    assert calls[1][1]["symbol"] == contract
+    assert calls[1][1]["include_greeks"] == 1
+    assert not store.has_missing_greeks(SYMBOL, expiry, contract, "2026-12-01", "2026-12-01")
+    [coverage] = catalog.greeks_coverage(store, SYMBOL)
+    assert (coverage["with_greeks"], coverage["without_greeks"]) == (1, 0)
+
+
+@pytest.mark.parametrize("response", [{"s": "no_data"}, {"s": "error", "code": -50}])
+def test_force_retry_active_option_reports_empty_or_failed_response_and_preserves_data(tmp_path, response):
+    expiry, contract = "2026-12-20", "NSE:TESTCE"
+    store = OptionDataStore(tmp_path)
+    store.save_contracts(SYMBOL, expiry, {"futures": [], "options": [contract]})
+    store.save_expiry_dates(SYMBOL, {"active_options": [expiry], "active_futures": []})
+    store.save_candles(SYMBOL, expiry, contract, CANDLES)
+    saved = store.expiry_manifest(SYMBOL, expiry, "2026-12-01", "2026-12-01")
+    saved.record(contract, manifest.OK)
+    saved.save()
+    file = store.history_folder(SYMBOL, expiry) / layout.candle_file_name(contract)
+    previous = file.read_bytes()
+    requests = []
+
+    class Source:
+        def fno_historical_data(self, request):
+            requests.append(request)
+            return response
+
+    config = make_config(tmp_path, trading_from="2026-12-01", trading_to="2026-12-01",
+                         retry_missing_greeks=True, force_retry_missing_greeks=True)
+    assert ContractCandlesStep(Source(), store, config, today=TODAY).run([SYMBOL]) == [SYMBOL]
+    assert requests[0]["include_greeks"] == 1
+    assert file.read_bytes() == previous
+    assert store.expiry_manifest(SYMBOL, expiry, "2026-12-01", "2026-12-01").contracts[contract]["status"] == manifest.OK
+
+
+@pytest.mark.parametrize("last_response", ["ok", "error", "no_data"])
+def test_force_retry_active_option_splits_ranges_and_retains_data_after_later_failure(tmp_path, last_response):
+    expiry, contract = "2026-12-20", "NSE:TESTCE"
+    store = OptionDataStore(tmp_path)
+    store.save_contracts(SYMBOL, expiry, {"futures": [], "options": [contract]})
+    store.save_expiry_dates(SYMBOL, {"active_options": [expiry], "active_futures": []})
+    store.save_candles(SYMBOL, expiry, contract, CANDLES)
+    saved = store.expiry_manifest(SYMBOL, expiry, "2026-08-01", "2026-12-02")
+    saved.record(contract, manifest.OK)
+    saved.save()
+    file = store.history_folder(SYMBOL, expiry) / layout.candle_file_name(contract)
+    previous = file.read_bytes()
+    requests = []
+    columns = CANDLES["columns"] + ["implied_volatility", "delta", "gamma", "theta", "vega"]
+    october = int(pd.Timestamp("2026-10-01 09:15", tz="Asia/Kolkata").timestamp())
+
+    class Source:
+        def fno_historical_data(self, request):
+            requests.append(request)
+            if len(requests) == 1:
+                return {"s": "ok", "columns": columns, "candles": [[october, *CANDLES["candles"][0][1:], 14, 0.5, 0.01, -1, 2]]}
+            if last_response != "ok":
+                return {"s": last_response, "code": -50}
+            return {"s": "ok", "columns": columns, "candles": [row + [14, 0.5, 0.01, -1, 2] for row in CANDLES["candles"]]}
+
+    config = make_config(tmp_path, trading_from="2026-08-01", trading_to="2026-12-02",
+                         retry_missing_greeks=True, force_retry_missing_greeks=True)
+    assert ContractCandlesStep(Source(), store, config, today=TODAY).run([SYMBOL]) == (
+        [SYMBOL] if last_response != "ok" else []
+    )
+    assert [(request["range_from"], request["range_to"], request["include_greeks"]) for request in requests] == [
+        ("2026-08-01", "2026-11-08", 1), ("2026-11-09", "2026-12-02", 1),
+    ]
+    if last_response != "ok":
+        assert file.read_bytes() == previous
+    else:
+        assert len(pd.read_parquet(file)) == 3
 
 
 def test_retry_missing_greeks_merges_returned_values(tmp_path):
@@ -765,6 +1566,56 @@ def test_retry_missing_greeks_merges_returned_values(tmp_path):
     frame = pd.read_parquet(store.history_folder(SYMBOL, expiry) / layout.candle_file_name(contract))
     assert frame[["implied_volatility", "delta", "gamma", "theta", "vega"]].notna().all().all()
     assert not step.has_pending([SYMBOL])
+
+
+@pytest.mark.parametrize("result", ["partial", "no_data", "error"])
+def test_force_retry_preserves_existing_candles_and_greeks(tmp_path, result):
+    expiry, contract = "2026-12-08", "NSE:TESTCE"
+    store = OptionDataStore(tmp_path)
+    store.save_contracts(SYMBOL, expiry, {"futures": [], "options": [contract]})
+    columns = CANDLES["columns"] + ["implied_volatility", "delta", "gamma", "theta", "vega"]
+    first, second = CANDLES["candles"]
+    original = {"columns": columns, "candles": [
+        first + [None, 0.5, 0.003, -4.0, 1.0],
+        second + [14.0, 0.3, 0.004, -3.0, 1.1],
+        [first[0] + 86400, *first[1:], 13.0, 0.1, 0.002, -2.0, 2.0],
+    ]}
+    store.save_candles(SYMBOL, expiry, contract, original)
+    config = make_config(tmp_path, trading_from="2026-12-01", trading_to="2026-12-01",
+                         retry_missing_greeks=True, force_retry_missing_greeks=True)
+    start, end = contract_history_range(expiry, config.contract_history_days)
+    saved = store.expiry_manifest(SYMBOL, expiry, start, end)
+    saved.record(contract, manifest.OK)
+    fingerprint = store.greek_gap_fingerprint(SYMBOL, expiry, contract, "2026-12-01", "2026-12-01")
+    saved.record_greek_retry(contract, "2026-12-01", "2026-12-01", fingerprint)
+    saved.save()
+    file = store.history_folder(SYMBOL, expiry) / layout.candle_file_name(contract)
+    before = pd.read_parquet(file)
+    calls = []
+
+    class Source:
+        def fno_historical_data(self, request):
+            calls.append(request)
+            if result == "partial":
+                return {"s": "ok", "columns": columns,
+                        "candles": [[first[0], 99, *first[2:], 16.0, 0.6, None, None, None]]}
+            return {"s": result}
+
+    failed = ContractCandlesStep(Source(), store, config, today=TODAY).run([SYMBOL])
+    assert failed == ([SYMBOL] if result == "error" else [])
+    assert len(calls) == 1
+    assert calls[0]["include_greeks"] == 1
+    after = pd.read_parquet(file)
+    if result != "partial":
+        pd.testing.assert_frame_equal(after, before)
+        return
+    pd.testing.assert_frame_equal(after.iloc[1:].reset_index(drop=True), before.iloc[1:].reset_index(drop=True))
+    assert after.loc[0, "open"] == 99
+    assert after.loc[0, "implied_volatility"] == 16
+    assert after.loc[0, "delta"] == pytest.approx(0.6)
+    assert after.loc[0, "gamma"] == before.loc[0, "gamma"]
+    assert after.loc[0, "theta"] == before.loc[0, "theta"]
+    assert after.loc[0, "vega"] == before.loc[0, "vega"]
 
 
 def test_greeks_are_requested_and_stored_and_contracts_saved_without_them_are_downloaded_again(tmp_path):
@@ -909,6 +1760,60 @@ def test_parallel_calls_record_every_contract_and_count_failures(tmp_path):
     manifest_ = store.expiry_manifest(SYMBOL, "2026-10-06", start, end)
     assert set(manifest_.contracts) == {"NSE:A", "NSE:C", "NSE:D"}
     assert manifest_.contracts["NSE:A"]["status"] == "ok" and manifest_.contracts["NSE:C"]["status"] == "no_data"
+
+
+def test_distinct_downloads_share_contract_workers_without_mixing_saved_data(tmp_path):
+    rendezvous = threading.Barrier(2)
+    store = OptionDataStore(tmp_path)
+    other = "NSE:SBIN-EQ"
+    expiry = "2026-10-06"
+    store.save_contracts(SYMBOL, expiry, {"options": ["NSE:A"], "futures": []})
+    store.save_contracts(other, expiry, {"options": ["NSE:B"], "futures": []})
+
+    class Api(FakeFyers):
+        def fno_historical_data(self, data):
+            rendezvous.wait(timeout=5)
+            return CANDLES
+
+    with ThreadPoolExecutor(max_workers=2) as contracts, ThreadPoolExecutor(max_workers=2) as jobs:
+        steps = [ContractCandlesStep(Api(), store, make_config(tmp_path, parallel_calls=2),
+                                     today=TODAY, executor=contracts) for _ in range(2)]
+        futures = [jobs.submit(step.run, [symbol]) for step, symbol in zip(steps, (SYMBOL, other))]
+        assert [future.result(timeout=10) for future in futures] == [[], []]
+    assert set(store.recorded_contracts(SYMBOL, expiry)) == {"NSE:A"}
+    assert set(store.recorded_contracts(other, expiry)) == {"NSE:B"}
+
+
+def test_pausing_a_job_cancels_its_queued_contracts_without_waiting_for_other_jobs(tmp_path, monkeypatch):
+    from history_option_data.storage.download_queue import DownloadInterrupted
+
+    release, waiting, paused = threading.Event(), threading.Event(), threading.Event()
+    downloaded = []
+
+    def check():
+        waiting.set()
+        if paused.is_set():
+            raise DownloadInterrupted()
+
+    with ThreadPoolExecutor(max_workers=1) as contracts, ThreadPoolExecutor(max_workers=1) as jobs:
+        blocker = contracts.submit(release.wait, 5)
+        step = ContractCandlesStep(FakeFyers(), OptionDataStore(tmp_path), make_config(tmp_path, parallel_calls=4),
+                                   executor=contracts, check=check)
+        monkeypatch.setattr(step, "_download_with_greek_comparison", lambda *args: downloaded.append(args))
+        future = jobs.submit(lambda: list(step._fetch_in_parallel(
+            contracts, SYMBOL, "2026-10-06", ["NSE:A", "NSE:B"], "2026-01-01", "2026-01-02",
+        )))
+        try:
+            assert waiting.wait(2)
+            paused.set()
+            with pytest.raises(DownloadInterrupted):
+                future.result(timeout=2)
+            assert not blocker.done()
+            assert downloaded == []
+        finally:
+            release.set()
+        assert blocker.result(timeout=2)
+        assert contracts.submit(lambda: "available").result(timeout=2) == "available"
 
 
 def test_a_missing_candle_file_is_downloaded_again_and_a_stale_contract_list_is_refreshed(tmp_path):

@@ -13,9 +13,9 @@ from pathlib import Path
 
 import requests
 
+from utils.download_config import RATE_SETTINGS, load_download_settings
+from utils.sqlite_schema import ensure_column
 
-DEFAULTS = {"max_calls_per_second": 5, "max_calls_per_minute": 200, "parallel_calls": 1}
-FYERS_TIMEOUT = (10, 120)
 _local = threading.local()
 
 
@@ -25,16 +25,17 @@ def rate_limit_directory() -> Path:
 
 
 def load_settings(directory: Path | None = None) -> dict[str, int]:
-    path = (directory or rate_limit_directory()) / "fyers-rate-limits.json"
-    if not path.exists():
-        return DEFAULTS.copy()
-    values = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(values, dict):
-        raise ValueError(f"{path} must contain a JSON object")
-    unknown = values.keys() - DEFAULTS.keys()
-    if unknown:
-        raise ValueError(f"Unknown Fyers rate settings: {', '.join(sorted(unknown))}")
-    settings = {**DEFAULTS, **values}
+    defaults = load_download_settings()
+    settings = {name: defaults[name] for name in RATE_SETTINGS}
+    path = directory / "download-config.json" if directory is not None else None
+    if path is not None and path.exists():
+        values = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(values, dict):
+            raise ValueError(f"{path} must contain a JSON object")
+        unknown = values.keys() - settings.keys()
+        if unknown:
+            raise ValueError(f"Unknown Fyers rate settings: {', '.join(sorted(unknown))}")
+        settings.update(values)
     for name, value in settings.items():
         if type(value) is not int or value < 1:
             raise ValueError(f"{name} must be a positive integer")
@@ -102,6 +103,7 @@ class SharedCallRateLimiter:
 
     def __init__(self, directory: Path | None = None, clock=time.monotonic, sleep=time.sleep):
         self._directory = directory or rate_limit_directory()
+        self._settings_directory = directory
         self._clock = clock
         self._sleep = sleep
 
@@ -115,15 +117,14 @@ class SharedCallRateLimiter:
             if lease is not None:
                 break
             self._sleep(min(wait, self.BUSY_WAIT))
-        attempted = False
         try:
             _check()
             if before_call is not None:
                 before_call()
-            attempted = True
+            self._start(path, lease)
             yield
         finally:
-            self._finish(path, lease, attempted)
+            self._finish(path, lease)
 
     def acquire(self, before_call=None) -> None:
         with self.slot(before_call):
@@ -135,14 +136,16 @@ class SharedCallRateLimiter:
         try:
             db.execute("BEGIN IMMEDIATE")
             db.execute("CREATE TABLE IF NOT EXISTS calls (at REAL NOT NULL)")
-            db.execute("CREATE TABLE IF NOT EXISTS in_flight (id TEXT PRIMARY KEY)")
+            db.execute("CREATE TABLE IF NOT EXISTS in_flight (id TEXT PRIMARY KEY, started INTEGER NOT NULL DEFAULT 0)")
+            ensure_column(db, "in_flight", "started", "INTEGER NOT NULL DEFAULT 0")
             self._recover(db)
             now = self._clock()
             db.execute("UPDATE calls SET at = ? WHERE at > ?", (now, now))
             db.execute("DELETE FROM calls WHERE at <= ?", (now - 60,))
             calls = [row[0] for row in db.execute("SELECT at FROM calls ORDER BY at")]
             active = db.execute("SELECT COUNT(*) FROM in_flight").fetchone()[0]
-            wait = self._wait_needed(calls, now, load_settings(self._directory), active)
+            pending = db.execute("SELECT COUNT(*) FROM in_flight WHERE started=0").fetchone()[0]
+            wait = self._wait_needed(calls, now, load_settings(self._settings_directory), active, pending)
             if wait <= 0:
                 _check()
                 lease_dir = self._directory / "fyers-in-flight"
@@ -176,33 +179,43 @@ class SharedCallRateLimiter:
                 lease.close()
             path.unlink(missing_ok=True)
 
-    def _finish(self, path, lease, attempted):
+    def _transact(self, path, apply) -> None:
+        """Run apply(db) inside a committed BEGIN IMMEDIATE transaction, retrying while the database is busy."""
+        while True:
+            db = sqlite3.connect(path, timeout=self.BUSY_WAIT)
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                apply(db)
+                db.commit()
+                return
+            except sqlite3.OperationalError as error:
+                if error.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+            finally:
+                db.close()
+            self._sleep(self.BUSY_WAIT)
+
+    def _start(self, path, lease):
+        def apply(db):
+            db.execute("INSERT INTO calls (at) VALUES (?)", (self._clock(),))
+            db.execute("UPDATE in_flight SET started=1 WHERE id=?", (lease.path.name,))
+        self._transact(path, apply)
+
+    def _finish(self, path, lease):
         try:
-            while True:
-                db = sqlite3.connect(path, timeout=self.BUSY_WAIT)
-                try:
-                    db.execute("BEGIN IMMEDIATE")
-                    db.execute("DELETE FROM in_flight WHERE id=?", (lease.path.name,))
-                    if attempted:
-                        db.execute("INSERT INTO calls (at) VALUES (?)", (self._clock(),))
-                    db.commit()
-                    break
-                except sqlite3.OperationalError as error:
-                    if error.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-                        raise
-                finally:
-                    db.close()
-                self._sleep(self.BUSY_WAIT)
+            self._transact(path, lambda db: db.execute("DELETE FROM in_flight WHERE id=?", (lease.path.name,)))
         finally:
             lease.close()
         lease.path.unlink(missing_ok=True)
 
     @staticmethod
-    def _wait_needed(calls: list[float], now: float, settings: dict[str, int], active: int = 0) -> float:
+    def _wait_needed(calls: list[float], now: float, settings: dict[str, int], active: int = 0,
+                     pending: int = 0) -> float:
+        if active >= settings["max_in_flight"]:
+            return SharedCallRateLimiter.BUSY_WAIT
         wait = 0.0
         for window, limit in ((1.0, settings["max_calls_per_second"]), (60.0, settings["max_calls_per_minute"])):
-            # Keep each active call counted until its completion time is recorded.
-            remaining = limit - active
+            remaining = limit - pending
             if remaining <= 0:
                 return SharedCallRateLimiter.BUSY_WAIT
             recent = [at for at in calls if at > now - window]
@@ -238,7 +251,8 @@ class SharedFyersClient:
 class FyersTimeoutSession(requests.Session):
     def request(self, method, url, **kwargs):
         if kwargs.get("timeout") is None:
-            kwargs["timeout"] = FYERS_TIMEOUT
+            settings = load_download_settings()
+            kwargs["timeout"] = (settings["connect_timeout_seconds"], settings["read_timeout_seconds"])
         return super().request(method, url, **kwargs)
 
 
