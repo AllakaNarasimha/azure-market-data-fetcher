@@ -1,7 +1,7 @@
 import logging
 from concurrent.futures import FIRST_COMPLETED, Executor, ThreadPoolExecutor, wait
 from contextlib import closing, nullcontext
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Callable, Sequence
 from zoneinfo import ZoneInfo
 
@@ -10,7 +10,7 @@ import pandas as pd
 from history_option_data.clients.interfaces import FyersOptionDataApi
 from history_option_data.models.config import HistoryOptionDataConfig
 from history_option_data.models.manifest import NO_DATA, OK, ExpiryManifest
-from history_option_data.steps.date_ranges import contract_history_range
+from history_option_data.steps.date_ranges import EXPIRY_LOOKAHEAD_DAYS, contract_history_range
 from history_option_data.steps.expiry_scope import ExpiryScope
 from history_option_data.steps.step_base import PerSymbolStep
 from history_option_data.storage.layout import candle_file_name
@@ -120,12 +120,16 @@ class ContractCandlesStep(PerSymbolStep):
         return self._store.expiry_manifest(
             symbol, expiry, start, end, self._config.retry_no_data or self._config.force_retry_missing_greeks)
 
-    def _retry_window(self, start: str, end: str) -> tuple[str, str]:
-        return self._config.trading_range or (start, end)
+    def _retry_window(self, expiry: str, start: str, end: str) -> tuple[str, str]:
+        if self._config.trading_range is None:
+            return start, end
+        first, last = self._config.trading_range
+        eligible_from = (date.fromisoformat(expiry) - timedelta(days=EXPIRY_LOOKAHEAD_DAYS)).isoformat()
+        return max(first, eligible_from), min(last, expiry)
 
-    def _record_retry(self, manifest: ExpiryManifest, contract: str, start: str, end: str,
+    def _record_retry(self, manifest: ExpiryManifest, expiry: str, contract: str, start: str, end: str,
                        unchanged, greek_unchanged) -> None:
-        first, last = self._retry_window(start, end)
+        first, last = self._retry_window(expiry, start, end)
         manifest.record_data_retry(contract, first, last, unchanged)
         manifest.record_greek_retry(contract, first, last, greek_unchanged)
 
@@ -144,7 +148,7 @@ class ContractCandlesStep(PerSymbolStep):
         key = (symbol, expiry)
         if key in self._pending_contracts:
             return self._pending_contracts[key]
-        first, last = self._retry_window(start, end)
+        first, last = self._retry_window(expiry, start, end)
         expected = self._expected(symbol, expiry, first, last) if self._config.retry_missing_greeks else None
         pending, retries, details = set(), set(), []
         for name in names:
@@ -229,19 +233,19 @@ class ContractCandlesStep(PerSymbolStep):
                         if outcome is None:
                             failed += 1
                             if contract in retries:
-                                self._record_retry(manifest, contract, start, end, unchanged, greek_unchanged)
+                                self._record_retry(manifest, expiry, contract, start, end, unchanged, greek_unchanged)
                                 manifest.save()
                         elif outcome == NO_DATA:
                             if contract in retries:
                                 log.warning("%s: retry returned no candles; existing data is retained", contract)
-                                self._record_retry(manifest, contract, start, end, unchanged, greek_unchanged)
+                                self._record_retry(manifest, expiry, contract, start, end, unchanged, greek_unchanged)
                             else:
                                 manifest.record(contract, NO_DATA)
                             manifest.save()
                         else:
                             manifest.record(contract, OK, *outcome)
                             if contract in retries:
-                                self._record_retry(manifest, contract, start, end, unchanged, greek_unchanged)
+                                self._record_retry(manifest, expiry, contract, start, end, unchanged, greek_unchanged)
                             manifest.save()
                         self._on_retry(symbol, [{**details[contract], "state":
                                                 "failed" if outcome is None else "no data" if outcome == NO_DATA else
@@ -279,7 +283,7 @@ class ContractCandlesStep(PerSymbolStep):
 
     def _download_with_greek_comparison(self, symbol: str, expiry: str, contract: str, start: str, end: str):
         retry = contract in self._greek_retries.get((symbol, expiry), set())
-        first, last = self._retry_window(start, end)
+        first, last = self._retry_window(expiry, start, end)
         expected = self._expected(symbol, expiry, first, last) if retry else None
         before = self._store.data_gap_masks(symbol, expiry, contract, first, last, expected,
                                             include_greeks=contract.endswith(OPTION_SUFFIXES)) if retry else {}

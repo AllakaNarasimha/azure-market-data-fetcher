@@ -45,9 +45,11 @@ results directory is used: an existing legacy OneDrive results folder, then `oid
 Select a symbol and an inclusive trading-date range, then select **Check availability** or **Queue download**.
 The **Downloader** tab keeps downloads and availability checks separate from the **Option Chain Viewer** tab.
 Select **Retry missing candle data and Greeks** to inspect saved contracts for missing OHLC, volume, open interest,
-and option Greek values. Zero is a valid value. Saved underlying timestamps identify suspected missing candles, not
-confirmed errors: an option may not have traded or existed at every underlying candle time. If underlying data is
-unavailable, timestamp coverage is unknown; an incomplete reference can miss gaps.
+and option Greek values. For each selected day, the check includes expiries from that day through 99 days later.
+Active expiries are included only when enabled in the download configuration. All listed contracts for each eligible
+expiry are checked, including missing files. Zero is a valid value. Saved underlying timestamps identify suspected
+missing candles, not confirmed errors: an option may not have traded or existed at every underlying candle time.
+If underlying data is unavailable, timestamp coverage is unknown; an incomplete reference can miss gaps.
 When no candles are saved in the selected range and the reference is unavailable, the details report that absence;
 use **Force retry unchanged gaps and no-data results** to request the range again.
 

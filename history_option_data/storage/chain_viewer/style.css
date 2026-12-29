@@ -28,6 +28,13 @@
   .download-table .fixed-table-container, .table-scroll .fixed-table-container {
     max-height: min(320px, 50vh); overflow: auto;
   }
+  body:has(#panel-chain:not([hidden])) { height: 100dvh; display: flex; flex-direction: column; }
+  body:has(#panel-chain:not([hidden])) > main { display: flex; flex: 1; min-height: 0; flex-direction: column; }
+  #panel-chain:not([hidden]), #chain, #chain .table-scroll, #chain .bootstrap-table {
+    display: flex; flex: 1; min-height: 0; flex-direction: column;
+  }
+  #chain .fixed-table-container { flex: 1 1 auto; min-height: 120px; max-height: none; }
+  #chain .fixed-table-pagination { flex: none; }
   .download-table .bootstrap-table .fixed-table-container .fixed-table-body,
   .table-scroll .bootstrap-table .fixed-table-container .fixed-table-body { overflow: visible; }
   .download-table thead th, .table-scroll thead th { z-index: 1; }

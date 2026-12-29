@@ -869,6 +869,52 @@ def test_trading_range_expands_short_expired_history_and_reuses_completed_range(
         assert len(requests) == 1
 
 
+@pytest.mark.parametrize(("trading_to", "gap_day", "expected_calls", "expected_end"), [
+    ("2026-09-18", "2026-09-13", 0, "2026-09-18"),
+    ("2026-09-18", "2026-09-14", 2, "2026-09-18"),
+    ("2026-09-18", "2026-09-18", 2, "2026-09-18"),
+    ("2026-09-18", "2026-09-19", 0, "2026-09-18"),
+    ("2026-12-23", "2026-12-22", 2, "2026-12-22"),
+    ("2026-12-23", "2026-12-23", 0, "2026-12-22"),
+])
+def test_retry_checks_each_expiry_only_on_selected_days_in_its_99_day_window(
+    tmp_path, trading_to, gap_day, expected_calls, expected_end,
+):
+    expiry, contract = "2026-12-22", "NSE:TESTCE"
+    days = ["2026-09-13", "2026-09-14", "2026-09-18", "2026-09-19", "2026-12-22", "2026-12-23"]
+    columns = CANDLES["columns"] + ["implied_volatility", "delta", "gamma", "theta", "vega"]
+    candles = [[int(pd.Timestamp(f"{day} 09:15", tz="Asia/Kolkata").timestamp()),
+                10.5, 11, 10, 10.75, 5, 100, 14.4, None if day == gap_day else 0.5, 0.0003, -4.2, 1.4]
+               for day in days]
+    response = {"s": "ok", "columns": columns, "candles": candles}
+    store = OptionDataStore(tmp_path)
+    store.save_contracts(SYMBOL, expiry, {"futures": [], "options": [contract]})
+    store.save_candles(SYMBOL, expiry, contract, response)
+    config = make_config(tmp_path, trading_from="2026-09-13", trading_to=trading_to,
+                         retry_missing_greeks=True, force_retry_missing_greeks=False)
+    start, end = contract_history_range(expiry, config.contract_history_days)
+    saved = store.expiry_manifest(SYMBOL, expiry, min(start, config.trading_from), end)
+    saved.record(contract, manifest.OK)
+    saved.save()
+    calls, references = [], []
+
+    class Source:
+        def fno_historical_data(self, request):
+            calls.append(request)
+            return response
+
+    def reference(symbol, first, last):
+        references.append((first, last))
+        return pd.DatetimeIndex([pd.Timestamp(f"{day} 09:15") for day in days if first <= day <= last])
+
+    for _ in range(2):
+        step = ContractCandlesStep(Source(), store, config, today=date(2026, 12, 29), reference=reference)
+        assert step.run([SYMBOL]) == []
+
+    assert len(calls) == expected_calls
+    assert references and all(window == ("2026-09-14", expected_end) for window in references)
+
+
 def test_expanded_expired_history_splits_long_requests(tmp_path):
     expiry, contract = "2026-04-19", "NSE:TESTCE"
     store = OptionDataStore(tmp_path)
