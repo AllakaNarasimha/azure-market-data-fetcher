@@ -328,7 +328,7 @@ test("queueing reports a settings refresh failure instead of submitting stale va
   }
 });
 
-test("both calendars highlight exactly 100 calendar days before today without enabling closed days", async t => {
+test("calendars highlight every 100-day marker back to 3 years, alternating green and orange", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: new Date(2027, 0, 15, 12) });
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
   const dom = new JSDOM(html, { url: "http://localhost" });
@@ -350,13 +350,20 @@ test("both calendars highlight exactly 100 calendar days before today without en
       document.getElementById(id).value = "2026-10-01";
       document.getElementById(`${id}-picker`).click();
       const panel = document.getElementById(`${id}-calendar`);
-      const highlighted = panel.querySelectorAll(".hundred-days-ago");
-      assert.equal(highlighted.length, 1);
-      assert.equal(highlighted[0].getAttribute("aria-label"), "2026-10-07, 100 days before today");
-      assert.equal(highlighted[0].disabled, false);
+      const greenDay = panel.querySelector('[aria-label="2026-10-07, 100 days before today"]');
+      assert.ok(greenDay.classList.contains("hundred-days-ago"));
+      assert.equal(greenDay.disabled, false);
+      assert.equal(panel.querySelectorAll(".hundred-days-ago, .older-period").length, 1);
       panel.querySelector('[aria-label="Previous month"]').click();
-      assert.equal(panel.querySelectorAll(".hundred-days-ago").length, 0);
+      const previousMonth = document.getElementById(`${id}-calendar`);
+      assert.equal(previousMonth.querySelectorAll(".hundred-days-ago, .older-period").length, 0);
     }
+
+    document.getElementById("download-start-picker").click();
+    document.getElementById("download-start").value = "2026-06-01";
+    document.getElementById("download-start-picker").click();
+    const orangeDay = document.querySelector('#download-start-calendar [aria-label="2026-06-29, 200 days before today"]');
+    assert.ok(orangeDay.classList.contains("older-period"));
 
     t.mock.timers.setTime(new Date(2026, 11, 28, 12).getTime());
     document.getElementById("download-start-picker").click();

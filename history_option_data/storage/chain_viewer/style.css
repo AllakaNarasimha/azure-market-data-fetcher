@@ -49,8 +49,8 @@
   .calendar-header { display: flex; align-items: center; justify-content: space-between; }
   .calendar th, .calendar td { position: static; text-align: center; padding: 1px; }
   .calendar td button { min-width: 32px; margin: 0; }
-  .calendar td button.hundred-days-ago { background: #c8e6c9; color: #173b21; border: 1px solid #247a38; }
-  .calendar td button.hundred-days-ago:disabled { border-style: dashed; }
+  .calendar td button.hundred-days-ago { border: 3px solid #247a38; }
+  .calendar td button.older-period { border: 3px solid #e65100; }
   #expiry option.non-expired, #strategy-expiry option.non-expired,
   #expiry:has(option.non-expired:checked), #strategy-expiry:has(option.non-expired:checked) { background: #ffe0ad; color: #422300; }
   [hidden] { display: none !important; }

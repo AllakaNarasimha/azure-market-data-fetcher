@@ -86,11 +86,23 @@ function calendarButton(text, label, action) {
   button.onclick = action;
   return button;
 }
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+function periodHighlight(date, todayUtc, threeYearsAgo) {
+  if (date > todayUtc || date < threeYearsAgo) return null;
+  const daysAgo = Math.round((todayUtc - date) / MS_PER_DAY);
+  if (daysAgo === 0 || daysAgo % 100 !== 0) return null;
+  const multiple = daysAgo / 100;
+  return {
+    className: multiple % 2 === 1 ? "hundred-days-ago" : "older-period",
+    description: `${daysAgo} days before today`,
+  };
+}
 function showCalendar(id, month) {
   const input = $(id), panel = $(`${id}-calendar`), picker = $(`${id}-picker`);
   const year = month.getUTCFullYear(), index = month.getUTCMonth();
   const today = new Date();
-  const hundredDaysAgo = dateValue(utcDate(today.getFullYear(), today.getMonth(), today.getDate() - 100));
+  const todayUtc = utcDate(today.getFullYear(), today.getMonth(), today.getDate());
+  const threeYearsAgo = utcDate(today.getFullYear() - 3, today.getMonth(), today.getDate());
   const header = document.createElement("div");
   header.className = "calendar-header";
   const title = document.createElement("strong");
@@ -124,10 +136,11 @@ function showCalendar(id, month) {
       picker.focus();
     });
     button.disabled = isClosed(date);
-    if (value === hundredDaysAgo) {
-      button.classList.add("hundred-days-ago");
-      button.setAttribute("aria-label", `${value}, 100 days before today`);
-      button.title = "100 days before today";
+    const period = periodHighlight(date, todayUtc, threeYearsAgo);
+    if (period) {
+      button.classList.add(period.className);
+      button.setAttribute("aria-label", `${value}, ${period.description}`);
+      button.title = period.description[0].toUpperCase() + period.description.slice(1);
     }
     if (button.disabled) button.title += `${button.title ? "; " : ""}Weekend or known NSE holiday`;
     cell.appendChild(button);
