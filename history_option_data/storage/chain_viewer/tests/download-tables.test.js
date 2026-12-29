@@ -94,6 +94,9 @@ test("header filters select distinct values independently and survive refresh an
     tables.brokerCalls([{ callDay: "2025-01-02", calls: 10 }, { callDay: "Unknown date", calls: 2 }]);
     updateExpiryPlan([{ jobId: 10, symbol: "NIFTY", expiry: "2025-02-01", status: "processed", processed: 1, total: 2 }]);
     await delay();
+    const latestCallRows = document.querySelectorAll("#broker-calls-table tbody tr.latest-call-row");
+    assert.equal(latestCallRows.length, 1);
+    assert.match(latestCallRows[0].textContent, /2025-01-02/);
     for (const id of ["jobs-table", "availability-table", "broker-calls-table", "expiry-plan-table"]) {
       for (const column of window.jQuery(`#${id}`).bootstrapTable("getOptions").columns.flat()) {
         assert.ok(document.querySelector(`#${id} [aria-label="Filter ${column.title}"]`));

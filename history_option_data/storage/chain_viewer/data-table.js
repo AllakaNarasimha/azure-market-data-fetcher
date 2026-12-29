@@ -192,15 +192,17 @@ export class HeaderFilters {
 export class DataTable {
   #id;
   #columns;
+  #rowStyle;
   #table = null;
   #rows = [];
   #previousRows;
   #focusKey = null;
   #filters;
 
-  constructor({ id, columns }) {
+  constructor({ id, columns, rowStyle }) {
     this.#id = id;
     this.#columns = columns;
+    this.#rowStyle = rowStyle;
     this.#filters = new HeaderFilters(id, columns,
       field => this.#matchingRows(field).map(row => displayValue(this.#column(field), row)),
       () => this.#reload());
@@ -228,6 +230,7 @@ export class DataTable {
     this.#table = window.jQuery(`#${this.#id}`);
     this.#table.bootstrapTable({
       ...PAGINATION_OPTIONS, columns: this.#columns, data: this.#matchingRows(), escape: true,
+      ...(this.#rowStyle ? { rowStyle: this.#rowStyle } : {}),
       onPostHeader: () => this.#filters.attach(),
       onPreBody: () => this.#rememberFocus(),
       onPostBody: () => this.#restoreFocus(),

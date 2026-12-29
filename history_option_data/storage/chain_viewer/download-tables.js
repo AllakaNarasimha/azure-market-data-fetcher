@@ -21,6 +21,14 @@ const BROKER_CALL_COLUMNS = [
   column("brokerCallCount", "Broker calls"),
 ];
 
+function latestCallDay(rows) {
+  return rows.reduce((latest, row) => row.callDay !== "Unknown date" && row.callDay > latest ? row.callDay : latest, "");
+}
+
+function brokerCallRowStyle(row) {
+  return row.callDay === row.latestCallDay ? { classes: "latest-call-row" } : {};
+}
+
 function actionButtons(row, onAction) {
   const actions = document.createElement("span");
   row.actions.forEach(action => {
@@ -57,12 +65,15 @@ export function createDownloadTables(onAction) {
   const tables = {
     availability: new DataTable({ id: "availability-table", columns: AVAILABILITY_COLUMNS }),
     jobs: new DataTable({ id: "jobs-table", columns: jobColumns(onAction) }),
-    brokerCalls: new DataTable({ id: "broker-calls-table", columns: BROKER_CALL_COLUMNS }),
+    brokerCalls: new DataTable({ id: "broker-calls-table", columns: BROKER_CALL_COLUMNS, rowStyle: brokerCallRowStyle }),
   };
   return {
     availability: rows => tables.availability.update(rows),
     jobs: rows => tables.jobs.update(rows.map(row => ({ ...row, actionLabels: row.actions.join(", ") }))),
-    brokerCalls: rows => tables.brokerCalls.update(rows.map(row => ({ ...row, brokerCallCount: row.calls }))),
+    brokerCalls: rows => {
+      const latest = latestCallDay(rows);
+      tables.brokerCalls.update(rows.map(row => ({ ...row, brokerCallCount: row.calls, latestCallDay: latest })));
+    },
   };
 }
 
