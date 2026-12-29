@@ -1,4 +1,5 @@
 import { $, api, fillExpiries, fillSymbols, post, table } from "/static/shared.js";
+import { paginateTable } from "/static/data-table.js";
 
 let strategyTicket = 0;
 let strategySelectionTicket = 0;
@@ -129,6 +130,14 @@ function readConditionGroup(group) {
   });
   return { operator: group.querySelector(":scope > .condition-controls .group-operator").value, rules };
 }
+function resultTable(label, headers, rows) {
+  const region = document.createElement("div");
+  region.className = "table-scroll";
+  region.setAttribute("role", "region");
+  region.setAttribute("aria-label", label);
+  region.appendChild(table(headers, rows));
+  return region;
+}
 $("add-leg").onclick = addStrategyLeg;
 $("strategy-form").addEventListener("input", invalidateStrategy);
 $("strategy-form").addEventListener("change", invalidateStrategy);
@@ -162,15 +171,16 @@ $("strategy-form").onsubmit = async event => {
       entry_price: $("strategy-price").value, legs,
     });
     if (mine !== strategyTicket) return;
-    $("strategy-results").replaceChildren(table(["Date and time", "P&L"],
+    $("strategy-results").replaceChildren(resultTable("Strategy P&L", ["Date and time", "P&L"],
       result.rows.map(row => [row.datetime.replace("T", " "), row.pnl.toFixed(2)])));
     const last = result.rows[result.rows.length - 1];
     let message = last ? `${result.rows.length} complete-price minutes. Last P&L at ${last.datetime.replace("T", " ")}: ${last.pnl.toFixed(2)}.` : "No legs entered in the selected range.";
     if (result.entries) {
-      $("strategy-results").appendChild(table(["Leg", "Status", "Strike", "Signal", "Entry", "Minutes skipped for missing data"],
+      $("strategy-results").appendChild(resultTable("Strategy entries", ["Leg", "Status", "Strike", "Signal", "Entry", "Minutes skipped for missing data"],
         result.entries.map((entry, index) => [index + 1, entry.status, entry.strike ?? "-", entry.signal ?? "-", entry.entry ?? "-", entry.missing_minutes])));
       message += " P&L includes legs that have entered; missing-data minutes are listed below.";
     }
+    $("strategy-results").querySelectorAll("table").forEach(element => paginateTable(element));
     $("strategy-message").textContent = message;
   } catch (error) {
     if (mine === strategyTicket) $("strategy-message").textContent = error.message;

@@ -56,7 +56,7 @@
     <div id="chain"></div>
   </section>
   <section id="panel-download" class="downloads" role="tabpanel" aria-labelledby="tab-download" hidden>
-    <h2 id="download-title">Download option data</h2>
+    <h2 id="download-title">Download market data</h2>
     <section class="download-section" aria-labelledby="download-settings-title">
     <h3 id="download-settings-title">Download settings and availability</h3>
     <form id="download-form" class="download-form">
@@ -78,6 +78,7 @@
       <button id="check-availability" type="button" disabled>Check availability</button>
       <button id="queue-download" type="submit" disabled>Queue download</button>
     </form>
+    <p id="download-symbol-note" role="status" aria-live="polite"></p>
     <div class="download-form">
       <label>Greek availability: strikes each side of ATM
         <input id="availability-strikes" type="number" min="0" step="1" value="20" required aria-describedby="availability-note">
@@ -88,14 +89,14 @@
     <p id="download-message" role="status" aria-live="polite"></p>
     <p id="availability-message" role="status" aria-live="polite"></p>
     <div id="availability" hidden>
-      <div class="download-table" role="region" aria-label="Availability results" tabindex="0">
+      <div class="download-table" role="region" aria-label="Availability results">
         <table id="availability-table"></table>
       </div>
     </div>
     </section>
     <section class="download-section" aria-labelledby="download-queue-title">
     <h3 id="download-queue-title">Download queue</h3>
-    <div id="jobs" class="download-table" role="region" aria-label="Download queue" tabindex="0">
+    <div id="jobs" class="download-table" role="region" aria-label="Download queue">
       <table id="jobs-table"></table>
     </div>
     </section>
@@ -104,14 +105,14 @@
     <p>Each row records a broker attempt or a skipped contract. Times are in India time. Earlier jobs may show details without a recorded call time.</p>
     <label>Job <select id="retry-job" aria-label="Job for contract details"></select></label>
     <p id="contract-events-message" role="status" aria-live="polite"></p>
-    <div class="download-table" role="region" aria-label="Contract activity" tabindex="0">
+    <div class="download-table" role="region" aria-label="Contract activity">
       <table id="contract-events-table"></table>
     </div>
     <details>
     <summary>Missing-data details</summary>
     <p>Missing timestamps are suspected gaps based on saved underlying candles; an option may not have traded and the reference may be incomplete. Existing candles are retained.</p>
     <p id="retry-message" role="status" aria-live="polite"></p>
-    <div class="download-table" role="region" aria-label="Contract download details" tabindex="0">
+    <div class="download-table" role="region" aria-label="Contract download details">
       <table id="retry-table"></table>
     </div>
     </details>
@@ -121,7 +122,7 @@
     <p>Option-history attempts only. Older totals counted successful calls and have unknown dates.</p>
     <p id="broker-call-message" role="status"></p>
     <div id="broker-call-summary" hidden>
-      <div class="download-table" role="region" aria-label="Broker calls by execution date" tabindex="0">
+      <div class="download-table" role="region" aria-label="Broker calls by execution date">
         <table id="broker-calls-table"></table>
       </div>
     </div>
@@ -129,7 +130,7 @@
     <section class="download-section" aria-labelledby="expiry-plan-title">
     <h3 id="expiry-plan-title">Expiry plan</h3>
     <p>Each row shows processing for one expiry. Processed contracts can include no-data results, so processing does not guarantee candles were saved.</p>
-    <div id="job-expiries" class="download-table" role="region" aria-label="Expiry plan" tabindex="0">
+    <div id="job-expiries" class="download-table" role="region" aria-label="Expiry plan">
       <table id="expiry-plan-table"></table>
     </div>
     </section>

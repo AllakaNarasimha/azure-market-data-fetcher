@@ -86,6 +86,14 @@ def underlying_timestamps(cache_root, symbol: str, start: str, end: str) -> pd.D
     return stamps.sort_values() if not stamps.empty else None
 
 
+def index_history_availability(cache_root, symbol: str, start: str, end: str) -> list[dict]:
+    """Report observed index candles without implying complete intraday coverage."""
+    stamps = underlying_timestamps(cache_root, symbol, start, end)
+    observed = set(stamps.date) if stamps is not None else set()
+    return [{"day": day.date().isoformat(), "underlying": day.date() in observed}
+            for day in pd.date_range(start, end)]
+
+
 def expiry_dates_coverage(store: OptionDataStore, symbol: str) -> dict:
     saved = store.load_expiry_dates(symbol) or {}
     return {"from": saved.get("from"), "to": saved.get("to"), "options": len(saved.get("options", [])), "futures": len(saved.get("futures", []))}

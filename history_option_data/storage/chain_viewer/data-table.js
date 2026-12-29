@@ -1,5 +1,17 @@
 const DEPENDENCY_MESSAGE = "Viewer dependencies are missing. Run npm ci in history_option_data/storage/chain_viewer.";
 
+export const PAGINATION_OPTIONS = { pagination: true, pageSize: 100, pageList: [25, 50, 100] };
+
+export function enableTableScrolling(element) {
+  element.closest(".bootstrap-table").querySelector(".fixed-table-container").tabIndex = 0;
+}
+
+export function paginateTable(element, options = {}) {
+  if (!window.jQuery?.fn.bootstrapTable) throw new Error(DEPENDENCY_MESSAGE);
+  window.jQuery(element).bootstrapTable({ ...PAGINATION_OPTIONS, ...options });
+  enableTableScrolling(element);
+}
+
 export function column(field, title, options = {}) {
   return { field, title, sortable: true, ...options };
 }
@@ -215,11 +227,12 @@ export class DataTable {
   #create() {
     this.#table = window.jQuery(`#${this.#id}`);
     this.#table.bootstrapTable({
-      columns: this.#columns, data: this.#matchingRows(), escape: true,
+      ...PAGINATION_OPTIONS, columns: this.#columns, data: this.#matchingRows(), escape: true,
       onPostHeader: () => this.#filters.attach(),
       onPreBody: () => this.#rememberFocus(),
       onPostBody: () => this.#restoreFocus(),
     });
+    enableTableScrolling(this.#table[0]);
   }
 
   #reload() { this.#table.bootstrapTable("load", this.#matchingRows()); }

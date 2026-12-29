@@ -24,9 +24,13 @@
   .download-section > p { margin: 8px 0; }
   .download-section details { margin-top: 12px; }
   .downloads td, .downloads th { text-align: left; }
-  .download-table { max-height: min(320px, 50vh); max-width: 100%; overflow: auto; }
-  .download-table .bootstrap-table .fixed-table-container .fixed-table-body { overflow: visible; }
-  .download-table thead th { z-index: 1; }
+  .download-table, .table-scroll { max-width: 100%; }
+  .download-table .fixed-table-container, .table-scroll .fixed-table-container {
+    max-height: min(320px, 50vh); overflow: auto;
+  }
+  .download-table .bootstrap-table .fixed-table-container .fixed-table-body,
+  .table-scroll .bootstrap-table .fixed-table-container .fixed-table-body { overflow: visible; }
+  .download-table thead th, .table-scroll thead th { z-index: 1; }
   .download-table .bootstrap-table .fixed-table-container .table thead th .th-inner { padding-right: 50px !important; }
   .column-filter-button { position: absolute; right: 22px; top: 50%; transform: translateY(-50%); padding: 1px 5px; border: 0; background: transparent; }
   .column-filter-button.active { color: #075a9c; background: #d7ecff; }

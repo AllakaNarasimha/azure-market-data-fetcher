@@ -131,6 +131,36 @@ test("header filters select distinct values independently and survive refresh an
   }
 });
 
+test("client tables paginate all matching rows and retain their page on refresh", async () => {
+  const dom = setup('<table id="jobs-table"></table><table id="availability-table"></table><table id="broker-calls-table"></table>');
+  try {
+    const { createDownloadTables } = await import("../download-tables.js");
+    const tables = createDownloadTables(() => {});
+    const rows = Array.from({ length: 130 }, (_, index) => ({
+      queueId: index + 1, queueSymbol: index < 110 ? "NIFTY" : "BANKNIFTY",
+      queueState: "running", actions: [],
+    }));
+    tables.jobs(rows);
+    const table = window.jQuery("#jobs-table");
+    assert.equal(table.bootstrapTable("getOptions").pagination, true);
+    assert.equal(document.querySelector("#jobs-table").closest(".bootstrap-table")
+      .querySelector(".fixed-table-container").tabIndex, 0);
+    assert.equal(document.querySelectorAll("#jobs-table tbody tr").length, 100);
+    table.bootstrapTable("selectPage", 2);
+    assert.match(document.querySelector("#jobs-table tbody").textContent, /BANKNIFTY/);
+    tables.jobs(rows.map(row => ({ ...row, progress: "updated" })));
+    assert.equal(table.bootstrapTable("getOptions").pageNumber, 2);
+    assert.match(document.querySelector("#jobs-table tbody").textContent, /updated/);
+    await choose("Symbol", ["BANKNIFTY"]);
+    assert.equal(document.querySelectorAll("#jobs-table tbody tr").length, 20);
+    assert.ok([...document.querySelectorAll("#jobs-table tbody tr")].every(row => row.textContent.includes("BANKNIFTY")));
+  } finally {
+    dom.window.close();
+    delete globalThis.window;
+    delete globalThis.document;
+  }
+});
+
 test("contract header filters use distinct values and exact selections across all pages", async () => {
   const dom = setup(`<table id="contract-events-table"></table>`);
   try {

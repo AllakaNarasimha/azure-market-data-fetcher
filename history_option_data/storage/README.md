@@ -30,6 +30,8 @@ The viewer serves Bootstrap, Bootstrap Table, jQuery, and the filter-control ext
 Run `npm ci` again after the viewer's package lock changes. The Downloader's availability, queue, broker-call summary,
 and expiry plan tables support sorting and filtering on every column. Select the filter icon in a header to search and
 choose distinct values. Filter and sort selections remain active during refreshes.
+All data tables support pagination, with 100 rows per page by default and options for 25 or 50 rows.
+Headers and pagination controls stay visible while you scroll through table rows.
 Node.js 18 or later is required to install and test these dependencies. Run the viewer tests with
 `npm test --prefix .\history_option_data\storage\chain_viewer`.
 If viewer files fail to load after an update, wait for active downloads to finish and restart the viewer.
@@ -78,7 +80,10 @@ The date pickers disable weekends and holidays listed in `MarketCalendar.NSE_HOL
 That list has incomplete coverage outside 2024-2026 and does not account for special weekend trading sessions.
 Dates within a selected range can include non-trading days.
 The download symbol list includes saved symbols and `WATCHLIST_SYMBOLS`, so configured symbols can be downloaded
-before they have saved option candles.
+before they have saved option candles. When configured as `INDIAVIX`, India VIX (`NSE:INDIAVIX-INDEX`) downloads only Fyers index
+candles into the underlying cache; it does not request expiries, contracts, or Greeks. Its availability check reads saved
+candles without contacting the broker. A day with saved candles is not necessarily complete. India VIX history calls
+are not included in the queue's option-history broker-call counts.
 Both symbol lists put NIFTY first, BANKNIFTY second, then other symbols alphabetically. The first available symbol
 is selected initially; an existing selection is preserved when the lists refresh.
 The end date must be before today for a download, and a range can span at most 3,660 days.

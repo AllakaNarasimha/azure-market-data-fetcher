@@ -17,11 +17,72 @@ const mocks = {
   "/static/chain.js": "export const loadSymbols = async () => {};",
   "/static/expiry-plan.js": "export const updateExpiryPlan = () => {};",
   "/static/download-tables.js": `
-    export const createDownloadTables = () => ({ jobs() {}, availability() {}, brokerCalls() {} });
+    export const createDownloadTables = () => ({
+      jobs() {}, availability(rows) { globalThis.downloaderTest.availabilityRows = rows; }, brokerCalls() {},
+    });
     export const createContractEvents = () => () => {};
     export const createMissingDataDetails = () => job => globalThis.downloaderTest.missingJobs?.push(job);
   `,
 };
+
+test("India VIX uses history-only availability and disables option controls", async () => {
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  const dom = new JSDOM(html, { url: "http://localhost" });
+  globalThis.document = dom.window.document;
+  const requests = [];
+  globalThis.downloaderTest = {
+    api: async (path, params) => {
+      if (path === "download-settings") {
+        return { settings: { ...defaultSettings, retry_missing_greeks: true, force_retry_missing_greeks: true } };
+      }
+      if (path === "availability") {
+        assert.equal(params.greek_strikes_each_side, "0");
+        return { state: "complete", history_only: true, days: [
+          { day: "2020-01-02", underlying: true }, { day: "2020-01-03", underlying: false },
+        ] };
+      }
+      return [];
+    },
+    post: async (path, body) => { requests.push({ path, body }); return { id: 1, state: "queued" }; },
+  };
+  try {
+    const select = document.getElementById("download-symbol");
+    select.add(new dom.window.Option("NIFTY", "NIFTY"));
+    select.add(new dom.window.Option("India VIX", "NSE:INDIAVIX-INDEX"));
+    let source = readFileSync(new URL("../downloader.js", import.meta.url), "utf8");
+    for (const [path, mock] of Object.entries(mocks)) source = source.replace(`"${path}"`, `"${moduleUrl(mock)}"`);
+    source = source.replace('"/static/job-view.js"', `"${new URL("../job-view.js", import.meta.url).href}"`);
+    const { loadHolidays } = await import(`${moduleUrl(source)}#vix-history-only`);
+    await loadHolidays();
+    document.getElementById("download-start").value = "2020-01-02";
+    document.getElementById("download-end").value = "2020-01-03";
+    document.getElementById("availability-strikes").value = "-1";
+    select.value = "NSE:INDIAVIX-INDEX";
+    select.dispatchEvent(new dom.window.Event("input"));
+
+    for (const id of ["retry-missing-greeks", "force-retry-greeks", "availability-strikes"]) {
+      assert.equal(document.getElementById(id).disabled, true);
+    }
+    assert.match(document.getElementById("download-symbol-note").textContent, /index candles only/i);
+    await document.getElementById("check-availability").onclick();
+    assert.deepEqual(globalThis.downloaderTest.availabilityRows.map(row => row.availabilityStatus),
+      ["Candles saved", "No candles saved"]);
+    assert.match(document.getElementById("availability-message").textContent, /does not guarantee complete/i);
+    await document.getElementById("download-form").onsubmit({ preventDefault() {} });
+    assert.equal(requests[0].body.retry_missing_greeks, false);
+    assert.equal(requests[0].body.force_retry_missing_greeks, false);
+
+    select.value = "NIFTY";
+    select.dispatchEvent(new dom.window.Event("input"));
+    assert.equal(document.getElementById("retry-missing-greeks").disabled, false);
+    assert.equal(document.getElementById("retry-missing-greeks").checked, true);
+    assert.equal(document.getElementById("availability-strikes").disabled, false);
+  } finally {
+    delete globalThis.downloaderTest;
+    delete globalThis.document;
+    dom.window.close();
+  }
+});
 
 for (const outcome of ["complete", "error"]) {
   test(`availability ${outcome} does not replace a paused queue message`, async () => {

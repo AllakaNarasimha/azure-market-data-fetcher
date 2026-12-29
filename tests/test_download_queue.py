@@ -249,6 +249,114 @@ def test_local_download_passes_retry_option_to_fetcher(tmp_path, monkeypatch):
             configurations[0].max_calls_per_minute) == (20, 10, 500)
 
 
+@pytest.mark.parametrize("symbol", ["INDIAVIX", "NSE:INDIAVIX-INDEX"])
+def test_india_vix_download_saves_index_history_without_option_discovery(tmp_path, monkeypatch, symbol):
+    import pandas as pd
+    import brokers.broker_data_manager as bdm
+    from history_option_data.storage.catalog import index_history_availability
+    from local_runner import option_download, run_local
+
+    calls = []
+
+    class Manager:
+        def get_historical_data(self, instrument, interval, otype, first, last):
+            calls.append((instrument.symbol, interval, first, last))
+            timestamp = int(pd.Timestamp("2020-01-02 09:15", tz="Asia/Kolkata").timestamp())
+            return {"s": "ok", "candles": [[timestamp, 12, 13, 11, 12, 0]]}
+
+    monkeypatch.setattr(run_local, "_init_local_env", lambda **kwargs: None)
+    monkeypatch.setattr(bdm.DhanSecurityMaster, "get_security_id", lambda *args: None)
+    monkeypatch.setattr(option_download, "FyersDataManager", Manager)
+    monkeypatch.setattr(bdm.PreferredBrokers, "managers", lambda: pytest.fail("Index history must use Fyers only"))
+    monkeypatch.setattr(option_download, "HistoryOptionDataFetcher", lambda *args, **kwargs: pytest.fail(
+        "Index history must not construct the option fetcher"))
+    stages = []
+    option_download.run_download(
+        {"symbol": symbol, "start": "2020-01-02", "end": "2020-01-02"},
+        tmp_path / "store", tmp_path / "underlying", lambda: None, lambda *args: stages.append(args),
+    )
+    assert calls == [("NSE:INDIAVIX-INDEX", "1", "2020-01-02", "2020-01-02")]
+    assert stages == [("Index candles", 0)]
+    assert index_history_availability(tmp_path / "underlying", "NSE:INDIAVIX-INDEX", "2020-01-02", "2020-01-02") == [
+        {"day": "2020-01-02", "underlying": True}]
+
+
+def test_india_vix_history_failure_is_reported(tmp_path, monkeypatch):
+    from local_runner import option_download, run_local
+
+    class Source:
+        def __init__(self, path, check, *, managers):
+            pass
+
+        def sync_range(self, symbols, start, end):
+            return list(symbols)
+
+    monkeypatch.setattr(run_local, "_init_local_env", lambda **kwargs: None)
+    monkeypatch.setattr(run_local, "LocalCandleHistory", Source)
+    with pytest.raises(RuntimeError, match="Index candle download failed for INDIAVIX"):
+        option_download.run_download(
+            {"symbol": "NSE:INDIAVIX-INDEX", "start": "2020-01-02", "end": "2020-01-02"},
+            tmp_path / "store", tmp_path / "underlying", lambda: None, lambda *args: None,
+        )
+
+
+def test_india_vix_preserves_saved_chunks_when_later_history_fails(tmp_path, monkeypatch):
+    import pandas as pd
+    import brokers.broker_data_manager as bdm
+    from history_option_data.storage.catalog import index_history_availability
+    from local_runner import option_download, run_local
+
+    calls = []
+
+    class Manager:
+        def get_historical_data(self, instrument, interval, otype, first, last):
+            calls.append((first, last))
+            if len(calls) == 1:
+                timestamp = int(pd.Timestamp("2020-01-02 09:15", tz="Asia/Kolkata").timestamp())
+                return {"s": "ok", "candles": [[timestamp, 12, 13, 11, 12, 0]]}
+            return {"s": "error", "message": "History request failed"}
+
+    monkeypatch.setattr(run_local, "_init_local_env", lambda **kwargs: None)
+    monkeypatch.setattr(bdm.DhanSecurityMaster, "get_security_id", lambda *args: None)
+    monkeypatch.setattr(option_download, "FyersDataManager", Manager)
+    with pytest.raises(RuntimeError, match="Index candle download failed"):
+        option_download.run_download(
+            {"symbol": "NSE:INDIAVIX-INDEX", "start": "2020-01-02", "end": "2020-04-13"},
+            tmp_path / "store", tmp_path / "underlying", lambda: None, lambda *args: None,
+        )
+    assert len(calls) == 2
+    assert index_history_availability(tmp_path / "underlying", "NSE:INDIAVIX-INDEX", "2020-01-02", "2020-01-02") == [
+        {"day": "2020-01-02", "underlying": True}]
+
+
+def test_india_vix_history_honors_queue_interruption(tmp_path, monkeypatch):
+    from history_option_data.storage.download_queue import DownloadInterrupted
+    from local_runner import option_download, run_local
+
+    class Source:
+        def __init__(self, path, check, *, managers):
+            self.check = check
+
+        def sync_range(self, symbols, start, end):
+            self.check()
+
+    checks = 0
+
+    def check():
+        nonlocal checks
+        checks += 1
+        if checks == 3:
+            raise DownloadInterrupted()
+
+    monkeypatch.setattr(run_local, "_init_local_env", lambda **kwargs: None)
+    monkeypatch.setattr(run_local, "LocalCandleHistory", Source)
+    with pytest.raises(DownloadInterrupted):
+        option_download.run_download(
+            {"symbol": "INDIAVIX", "start": "2020-01-02", "end": "2020-01-02"},
+            tmp_path / "store", tmp_path / "underlying", check, lambda *args: None,
+        )
+
+
 def _patch_local_download(monkeypatch, auth, fetcher, **settings):
     from local_runner import option_download, run_local
 

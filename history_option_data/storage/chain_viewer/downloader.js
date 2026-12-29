@@ -2,7 +2,7 @@ import { $, api, fillSymbols, post } from "/static/shared.js";
 import { loadSymbols } from "/static/chain.js";
 import { updateExpiryPlan } from "/static/expiry-plan.js";
 import { createContractEvents, createDownloadTables, createMissingDataDetails } from "/static/download-tables.js";
-import { JobView } from "/static/job-view.js";
+import { isHistoryOnlySymbol, JobView } from "/static/job-view.js";
 
 function downloadInput() {
   return { symbol: $("download-symbol").value.trim(), start: $("download-start").value, end: $("download-end").value };
@@ -178,7 +178,13 @@ function invalidateAvailability(message = "") {
 function renderAvailability() {
   if (!availabilityResult) return;
   const input = downloadInput();
-  const rows = availabilityResult.days.flatMap(day => day.expiry_details.length
+  const rows = availabilityResult.history_only ? availabilityResult.days.map(day => ({
+    availabilityDay: day.day, availabilityExpiry: "Not applicable",
+    availabilityStatus: day.underlying ? "Candles saved" : "No candles saved",
+    underlying: day.underlying ? "Yes" : "No", downloaded: null,
+    withGreeks: "-", withoutGreeks: "-", noImprovement: "-", notProvided: "-",
+    unknownGreeks: "-", window: "-", discovery: "-",
+  })) : availabilityResult.days.flatMap(day => day.expiry_details.length
       ? day.expiry_details.map(expiry => {
         const job = currentJobs.find(item => item.state === "running" && item.progress &&
           item.symbol === input.symbol && item.start <= day.day && day.day <= item.end &&
@@ -209,20 +215,22 @@ async function checkAvailability(local = false) {
   const mine = ++availabilityTicket;
   const input = downloadInput();
   availabilityRequest = mine;
-  if (!local) $("availability-message").textContent = "Discovering expiries and checking saved data...";
+  if (!local) $("availability-message").textContent = isHistoryOnlySymbol(input.symbol)
+    ? "Checking saved index candles..." : "Discovering expiries and checking saved data...";
   try {
     let result;
     do {
       if (mine !== availabilityTicket) return;
       result = await api("availability", { ...input, local: local ? "1" : "0",
-        greek_strikes_each_side: $("availability-strikes").value });
+        greek_strikes_each_side: isHistoryOnlySymbol(input.symbol) ? "0" : $("availability-strikes").value });
       if (mine !== availabilityTicket) return;
       if (result.state === "pending") await new Promise(resolve => setTimeout(resolve, 500));
     } while (result.state === "pending");
     availabilityResult = result;
     renderAvailability();
-    $("availability-message").textContent =
-      "Greek counts cover only candles known to be within the selected ATM range. An incomplete ATM window means some candles could not be checked. Download status still covers all listed options. Active history has no historical Greeks.";
+    $("availability-message").textContent = result.history_only
+      ? "India VIX availability checks saved index candles only. A saved candle does not guarantee complete intraday data."
+      : "Greek counts cover only candles known to be within the selected ATM range. An incomplete ATM window means some candles could not be checked. Download status still covers all listed options. Active history has no historical Greeks.";
   } catch (error) {
     if (mine === availabilityTicket) throw error;
   } finally {
@@ -297,14 +305,23 @@ $("retry-missing-greeks").onchange = () => {
 $("force-retry-greeks").onchange = () => {
   if ($("force-retry-greeks").checked) $("retry-missing-greeks").checked = true;
 };
+function updateSymbolControls() {
+  const historyOnly = isHistoryOnlySymbol(downloadInput().symbol);
+  ["retry-missing-greeks", "force-retry-greeks", "availability-strikes"].forEach(id => { $(id).disabled = historyOnly; });
+  $("download-symbol-note").textContent = historyOnly
+    ? "India VIX downloads index candles only. Options, Greeks and expiry discovery do not apply. Index history calls are not counted in the queue."
+    : "";
+}
 ["download-symbol", "download-start", "download-end", "availability-strikes"].forEach(id =>
   $(id).addEventListener("input", () => invalidateAvailability()));
+$("download-symbol").addEventListener("input", updateSymbolControls);
 $("download-form").onsubmit = async event => {
   event.preventDefault();
   try {
     await syncDownloadSettings();
-    const job = await post("jobs", { ...downloadInput(), retry_missing_greeks: $("retry-missing-greeks").checked,
-      force_retry_missing_greeks: $("force-retry-greeks").checked });
+    const input = downloadInput(), historyOnly = isHistoryOnlySymbol(input.symbol);
+    const job = await post("jobs", { ...input, retry_missing_greeks: !historyOnly && $("retry-missing-greeks").checked,
+      force_retry_missing_greeks: !historyOnly && $("force-retry-greeks").checked });
     $("download-message").textContent = JobView.queueMessage(job);
     preferredRetryJob = String(job.id);
     await refreshJobs();
@@ -318,4 +335,5 @@ export async function loadDownloadSymbols() {
   const previous = $("download-symbol").value;
   fillSymbols($("download-symbol"), await api("download-symbols"));
   if (previous !== $("download-symbol").value) invalidateAvailability();
+  updateSymbolControls();
 }

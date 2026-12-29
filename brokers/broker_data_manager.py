@@ -367,6 +367,7 @@ class InstrumentResolver:
         "NIFTY50": "NSE:NIFTY50-INDEX",
         "BANKNIFTY": "NSE:NIFTYBANK-INDEX",
         "NIFTYBANK": "NSE:NIFTYBANK-INDEX",
+        "INDIAVIX": "NSE:INDIAVIX-INDEX",
     }
 
     @staticmethod

@@ -314,14 +314,15 @@ class DailyScheduler:
             progress.record(task, success)
         return success
 
-    def _sync_history_for_symbol(self, symbol, ranges, candle_cache) -> bool:
+    def _sync_history_for_symbol(self, symbol, ranges, candle_cache, *, managers=None) -> bool:
         try:
             instrument = bdm.InstrumentResolver.resolve(symbol)
         except Exception as ex:
             logging.exception(f"[DailyScheduler] Failed to resolve instrument for {symbol}: {ex!r}")
             return False
         succeeded = False
-        for broker_name, manager in bdm.PreferredBrokers.managers().items():
+        brokers = bdm.PreferredBrokers.managers() if managers is None else managers
+        for broker_name, manager in brokers.items():
             any_ok = False
             for seg_start, seg_end in ranges:
                 if self._out_of_time():

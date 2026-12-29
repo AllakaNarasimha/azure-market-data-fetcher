@@ -9,6 +9,7 @@ from typing import Callable
 
 from history_option_data.storage import catalog
 from history_option_data.storage.store import OptionDataStore
+from history_option_data.symbols import is_history_only_symbol
 from utils.download_config import load_download_settings
 
 ExpiryDiscovery = Callable[[str, str, str], dict]
@@ -39,13 +40,18 @@ class AvailabilityChecks:
         if not self._future.done():
             return {"state": "pending"}
         future, self._future = self._future, None
-        return {"state": "complete", "days": future.result()}
+        result = {"state": "complete", "days": future.result()}
+        if is_history_only_symbol(symbol):
+            result["history_only"] = True
+        return result
 
     def close(self) -> None:
         self._pool.shutdown(wait=True, cancel_futures=True)
 
     def _check(self, underlying: Path, symbol: str, start: str, end: str, local: str, count: int,
                enable_non_expired_expiries: bool) -> list[dict]:
+        if is_history_only_symbol(symbol):
+            return catalog.index_history_availability(underlying, symbol, start, end)
         discovery = self._discovery(symbol, start, end, local == "1", enable_non_expired_expiries)
         return catalog.trading_day_availability(self._store, underlying, symbol, start, end, discovery=discovery,
                                                 greek_strikes_each_side=count,

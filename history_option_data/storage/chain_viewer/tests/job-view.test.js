@@ -53,3 +53,12 @@ test("expiry rows name the state of jobs that have no expiries yet", () => {
   assert.equal(rows[3].processed, null);
   assert.equal(rows[4].failed, "-");
 });
+
+test("index-history jobs do not claim option retries, call counts, or expiry discovery", () => {
+  const vix = job({ symbol: "NSE:INDIAVIX-INDEX", retry_missing_greeks: true });
+  const row = JobView.queueRow(vix);
+  assert.equal(row.retry, "Not applicable");
+  assert.equal(row.calls, "Not counted");
+  assert.equal(row.dailyCalls, "Not counted");
+  assert.equal(JobView.expiryRows([vix])[0].status, "Not applicable (index history only)");
+});

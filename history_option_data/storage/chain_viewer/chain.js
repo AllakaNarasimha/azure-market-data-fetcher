@@ -1,4 +1,5 @@
 import { $, api, escapeHtml, fill, fillExpiries, fillSymbols } from "/static/shared.js";
+import { paginateTable } from "/static/data-table.js";
 import { setStrategySymbols, strategyDefaults } from "/static/strategy.js";
 
 let ticket = 0;
@@ -126,6 +127,8 @@ function cell(row, column) {
   return `<td class="${itm ? "itm" : ""}"${stale}>${body}${stale ? "*" : ""}</td>`;
 }
 function draw(chain) {
+  const previous = $("chain").querySelector(".fixed-table-body > table");
+  const page = previous ? window.jQuery(previous).bootstrapTable("getOptions") : null;
   const head = chain.columns.map(c => `<th class="${c.side === "strike" ? "strike" : ""}">${c.label}</th>`).join("");
   const body = chain.rows.map(row =>
     `<tr class="${row.is_atm ? "atm" : ""}">${chain.columns.map(c => cell(row, c)).join("")}</tr>`).join("");
@@ -135,7 +138,10 @@ function draw(chain) {
     &nbsp;|&nbsp; Spot ${num(chain.spot)} &nbsp; ATM ${chain.atm_strike} &nbsp; Lot size ${chain.lot_size ?? "-"}${chain.lot_size_is_today_value ? ' <span class="muted">(today\'s value, may differ for this expiry)</span>' : ""}
     &nbsp;|&nbsp; Call OI ${num(s.call_oi, 0)} &nbsp; Put OI ${num(s.put_oi, 0)} &nbsp; PCR ${s.pcr == null ? "-" : s.pcr.toFixed(2)} &nbsp; Max pain ${s.max_pain ?? "-"}
     &nbsp;|&nbsp; <span class="muted">Volume and OI are quantity (contracts x lot size); * = last known price</span></p>
-    <table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+    <div class="table-scroll" role="region" aria-label="Option chain">
+      <table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>
+    </div>`;
+  paginateTable($("chain").querySelector("table"), page ? { pageNumber: page.pageNumber, pageSize: page.pageSize } : {});
 }
 
 $("symbol").onchange = () => select(loadDays);

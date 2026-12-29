@@ -22,6 +22,7 @@ from history_option_data.storage.option_chain_view import OptionChainView
 from history_option_data.storage.strike_selector import Leg
 
 SYMBOL = "NSE:NIFTY50-INDEX"
+INDIA_VIX = "NSE:INDIAVIX-INDEX"
 EXPIRY = "2026-12-08"
 MINUTES = ["2026-12-07 09:15", "2026-12-07 09:16", "2026-12-07 09:17"]
 SPOTS = [24040.0, 24060.0, 24080.0]
@@ -168,11 +169,11 @@ def test_chain_api_serves_the_option_chain_object_and_its_dropdown_lists(reader,
 
 def test_download_symbols_include_configured_and_saved_symbols_without_chains(reader, store, monkeypatch):
     monkeypatch.setattr("history_option_data.storage.chain_server.EnvConfig.watchlist_symbols",
-                        lambda: ["NIFTY", "SBIN", "sbin"])
+                        lambda: ["NIFTY", "SBIN", "sbin", "INDIAVIX"])
     store.history_folder("NSE:INFY-EQ", EXPIRY).mkdir(parents=True, exist_ok=True)
     api = ChainApi(reader, OptionChainView(reader), store)
     try:
-        assert api.download_symbols() == [SYMBOL, "NSE:INFY-EQ", "NSE:SBIN-EQ"]
+        assert api.download_symbols() == [SYMBOL, INDIA_VIX, "NSE:INFY-EQ", "NSE:SBIN-EQ"]
         assert api.symbols() == [SYMBOL]
     finally:
         api.close()
@@ -220,6 +221,31 @@ def test_symbol_lists_prioritize_nifty_and_banknifty_before_alphabetical_stocks(
         expected = [SYMBOL, banknifty, axis, sbin]
         assert api.symbols() == expected
         assert api.download_symbols() == expected
+    finally:
+        api.close()
+
+
+def test_india_vix_availability_reads_saved_index_candles_without_expiry_discovery(reader, store):
+    folder = symbol_folder(reader.underlying_dir, INDIA_VIX) / "interval=1" / "year=2026" / "month=12"
+    folder.mkdir(parents=True)
+    pd.DataFrame({"_datetime": pd.to_datetime(["2026-12-07 09:15"])}).to_parquet(folder / "part-0.parquet")
+
+    def discover(*args):
+        pytest.fail("India VIX must not request option expiries")
+
+    api = ChainApi(reader, OptionChainView(reader), store, expiry_discovery=discover)
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            response = api.availability("INDIAVIX", "2026-12-07", "2026-12-08")
+            if response["state"] == "complete":
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail("India VIX availability check did not finish")
+        assert response == {"state": "complete", "history_only": True, "days": [
+            {"day": "2026-12-07", "underlying": True}, {"day": "2026-12-08", "underlying": False},
+        ]}
     finally:
         api.close()
 

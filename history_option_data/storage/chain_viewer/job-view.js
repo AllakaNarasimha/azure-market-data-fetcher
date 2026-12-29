@@ -6,6 +6,10 @@ const ACTIONS_BY_STATE = {
 };
 const FINISHED_STATES = ["completed", "failed", "terminated"];
 
+export function isHistoryOnlySymbol(symbol) {
+  return ["INDIAVIX", "NSE:INDIAVIX-INDEX"].includes(symbol.toUpperCase());
+}
+
 // Turns the jobs returned by the server into the rows the download tables show. It touches no DOM.
 export class JobView {
   static queueMessage(job) {
@@ -41,10 +45,14 @@ export class JobView {
   }
 
   static queueRow(job) {
+    const historyOnly = isHistoryOnlySymbol(job.symbol);
     return { queueId: job.id, queueSymbol: job.symbol, dates: JobView.#dates(job),
-      retry: job.retry_missing_greeks ? "Yes" : "No", forceRetry: job.force_retry_missing_greeks ? "Yes" : "No",
-      queueState: job.state, phase: job.phase, progress: JobView.progress(job), calls: job.calls,
-      dailyCalls: JobView.dailyCalls(job), error: job.error || "-", actions: JobView.actions(job.state) };
+      retry: historyOnly ? "Not applicable" : job.retry_missing_greeks ? "Yes" : "No",
+      forceRetry: historyOnly ? "Not applicable" : job.force_retry_missing_greeks ? "Yes" : "No",
+      queueState: job.state, phase: job.phase, progress: JobView.progress(job),
+      calls: historyOnly ? "Not counted" : job.calls,
+      dailyCalls: historyOnly ? "Not counted" : JobView.dailyCalls(job),
+      error: job.error || "-", actions: JobView.actions(job.state) };
   }
 
   // `available` is false when any job comes from a viewer that does not report calls by date.
@@ -65,7 +73,8 @@ export class JobView {
     return jobs.flatMap(job => job.expiries?.length
       ? job.expiries.map(expiry => JobView.#expiryRow(job, expiry))
       : [{ jobId: job.id, symbol: job.symbol, tradingDates: JobView.#dates(job), expiry: "-",
-        status: ["queued", "running"].includes(job.state) ? "Waiting for expiry discovery" : "Not recorded for this job",
+        status: isHistoryOnlySymbol(job.symbol) ? "Not applicable (index history only)"
+          : ["queued", "running"].includes(job.state) ? "Waiting for expiry discovery" : "Not recorded for this job",
         processed: null, total: null, failed: "-" }]);
   }
 

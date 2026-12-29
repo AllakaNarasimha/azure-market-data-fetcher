@@ -1,4 +1,4 @@
-import { column, DataTable, HeaderFilters } from "./data-table.js";
+import { column, DataTable, enableTableScrolling, HeaderFilters, PAGINATION_OPTIONS } from "./data-table.js";
 
 const AVAILABILITY_COLUMNS = [
   column("availabilityDay", "Date"),
@@ -102,10 +102,11 @@ function createServerTable({ id, columns, fetchRows, onMessage, sort, order, emp
     if (!table) {
       table = window.jQuery(`#${id}`);
       table.bootstrapTable({
-        columns, escape: true, pagination: true, sidePagination: "server", pageSize: 100, pageList: [25, 50, 100],
+        ...PAGINATION_OPTIONS, columns, escape: true, sidePagination: "server",
         sortName: sort, sortOrder: order, ajax: load,
         onPostHeader: () => filters.attach(),
       });
+      enableTableScrolling(table[0]);
     } else if (changed || !pending) {
       table.bootstrapTable("refresh", { silent: true, ...(changed ? { pageNumber: 1 } : {}) });
     }

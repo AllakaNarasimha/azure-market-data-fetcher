@@ -7,8 +7,10 @@ from pathlib import Path
 from typing import Callable
 from zoneinfo import ZoneInfo
 
+from brokers.broker_data_manager import FyersDataManager
 from brokers.fyers_rate_limit import SharedFyersClient, cancellation_check, load_settings
 from history_option_data import HistoryOptionDataConfig, HistoryOptionDataFetcher
+from history_option_data.symbols import is_history_only_symbol
 from utils.download_config import load_download_settings
 
 INDIA_TIME = ZoneInfo("Asia/Kolkata")
@@ -29,6 +31,15 @@ def run_download(job: dict, store: Path, underlying: Path, check: Callable, repo
     with _environment_lock:
         run_local._init_local_env(change_directory=False)
     check()
+    if is_history_only_symbol(job["symbol"]):
+        symbol = index_spot_to_underlying(job["symbol"])
+        report("Index candles", job.get("calls", 0))
+        source = run_local.LocalCandleHistory(underlying, check, managers={"fyers": FyersDataManager()})
+        failed = source.sync_range((symbol,), job["start"], job["end"])
+        check()
+        if failed:
+            raise RuntimeError(f"Index candle download failed for {', '.join(failed)}; see the log")
+        return
     with cancellation_check(check):
         client = run_local.BrokerAuth().get_fyers_client()
     phase = "Starting"

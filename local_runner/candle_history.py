@@ -25,9 +25,10 @@ class LocalCandleHistory:
     cached are skipped, so an interrupted run resumes. Import it only after the environment is ready.
     """
 
-    def __init__(self, cache_dir, check: Callable[[], None] = lambda: None):
+    def __init__(self, cache_dir, check: Callable[[], None] = lambda: None, *, managers=None):
         self._cache_dir = str(cache_dir)
         self._check = check
+        self._managers = managers
 
     def sync(self, symbols: Sequence[str], years: float) -> list[str]:
         """Returns the symbols that failed."""
@@ -88,7 +89,8 @@ class LocalCandleHistory:
             logging.info("=== %s ===", symbol)
             scheduler.had_failed_fetch = False
             with cancellation_check(check):
-                results = [scheduler._sync_history_for_symbol(symbol, [window], candle_cache) for window in ranges]
+                options = {} if self._managers is None else {"managers": self._managers}
+                results = [scheduler._sync_history_for_symbol(symbol, [window], candle_cache, **options) for window in ranges]
             if not all(results) or scheduler.had_failed_fetch:
                 failed.append(symbol)
         logging.info("Candles stored under: %s", candle_cache.cache_dir)
