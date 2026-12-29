@@ -116,44 +116,34 @@ def option_day_expiries(store: OptionDataStore, symbol: str) -> dict[str, list[s
     return {day: sorted(expiries) for day, expiries in sorted(days.items())}
 
 
-def trading_day_availability(
-    store: OptionDataStore, underlying_dir, symbol: str, start: str, end: str, *, discovery: dict | None = None,
-    greek_strikes_each_side: int = DEFAULT_GREEK_STRIKES_EACH_SIDE, enable_non_expired_expiries: bool = True,
-) -> list[dict]:
-    """Compare each day's observed expiries against discovery in its 99-day window."""
-    first, last = date.fromisoformat(start), date.fromisoformat(end)
-    if first > last:
-        raise ValueError("Start date must not be after end date")
-    if isinstance(greek_strikes_each_side, bool) or not isinstance(greek_strikes_each_side, int) or greek_strikes_each_side < 0:
-        raise ValueError("Greek strike count must be a non-negative integer")
-    days = {}
-    discovery = (store.load_expiry_dates(symbol) or {}) if discovery is None else discovery
-    today = date.today().isoformat()
-    historical_end = (date.today() - timedelta(days=1)).isoformat()
-    current = first
-    while current <= last:
-        expiry_from, expiry_to = trading_expiry_window(current.isoformat(), current.isoformat())
-        historical_complete = (expiry_from > historical_end or
-                               (discovery.get("from", "9999-12-31") <= expiry_from
-                                and discovery.get("to", "") >= min(expiry_to, historical_end)))
-        active_complete = (not enable_non_expired_expiries or expiry_to < today or
-                           (discovery.get("active_fetched_on") == today
-                            and discovery.get("active_from", "9999-12-31") <= max(expiry_from, today)
-                            and discovery.get("active_to", "") >= expiry_to))
-        expected = set(discovery.get("options", [])) | set(discovery.get("active_options", []))
-        days[current] = {"day": current.isoformat(), "underlying": False,
-                         "options_with_greeks": 0, "options_without_greeks": 0, "options_unknown_greeks": 0,
-                         "options_no_improvement": 0, "options_greeks_not_provided": 0,
-                         "greek_window_complete": True, "expiries": set(),
-                         "_expiry_data": {},
-                         "expiry_from": expiry_from, "expiry_to": expiry_to,
-                         "expected_expiries": sorted(expiry for expiry in expected if expiry_from <= expiry <= expiry_to
-                                                    and (enable_non_expired_expiries or expiry < today)),
-                         "expiry_discovery_complete": historical_complete and active_complete}
-        if current == last:
-            break
-        current += timedelta(days=1)
+_EMPTY_EXPIRY_STATS = {
+    "options_with_greeks": 0, "options_without_greeks": 0, "options_unknown_greeks": 0,
+    "options_no_improvement": 0, "options_greeks_not_provided": 0, "greek_window_complete": True,
+}
 
+
+def _day_skeleton(current: date, discovery: dict, today: str, historical_end: str,
+                  enable_non_expired_expiries: bool) -> dict:
+    """Build a day's expected-expiry baseline from the discovery record, before any files are read."""
+    expiry_from, expiry_to = trading_expiry_window(current.isoformat(), current.isoformat())
+    historical_complete = (expiry_from > historical_end or
+                           (discovery.get("from", "9999-12-31") <= expiry_from
+                            and discovery.get("to", "") >= min(expiry_to, historical_end)))
+    active_complete = (not enable_non_expired_expiries or expiry_to < today or
+                       (discovery.get("active_fetched_on") == today
+                        and discovery.get("active_from", "9999-12-31") <= max(expiry_from, today)
+                        and discovery.get("active_to", "") >= expiry_to))
+    expected = set(discovery.get("options", [])) | set(discovery.get("active_options", []))
+    return {"day": current.isoformat(), "underlying": False, "_expiry_data": {},
+           "expiry_from": expiry_from, "expiry_to": expiry_to,
+           "expected_expiries": sorted(expiry for expiry in expected if expiry_from <= expiry <= expiry_to
+                                      and (enable_non_expired_expiries or expiry < today)),
+           "expiry_discovery_complete": historical_complete and active_complete,
+           **_EMPTY_EXPIRY_STATS, "expiries": set()}
+
+
+def _mark_underlying_days(underlying_dir, symbol: str, days: dict) -> list:
+    """Flag which days have underlying spot candles and return their close values, raising on duplicate timestamps."""
     underlying = symbol_folder(underlying_dir, symbol) / "interval=1"
     spot_frames = []
     for file in underlying.glob("year=*/month=*/part-*.parquet"):
@@ -166,8 +156,64 @@ def trading_day_availability(
     spots = pd.concat(spot_frames, ignore_index=True).sort_values("_datetime") if spot_frames else pd.DataFrame(columns=["_datetime", "close"])
     if spots["_datetime"].duplicated().any():
         raise ValueError("Underlying candles have duplicate timestamps")
-    spot_values = list(spots.itertuples(index=False, name=None))
+    return list(spots.itertuples(index=False, name=None))
 
+
+def _retry_fingerprints(folder) -> dict:
+    """Index each file's retried day ranges and the fingerprint recorded for each retry."""
+    retries = (read_json(folder / MANIFEST_NAME) or {}).get("greek_retries", {})
+    retry_files = {}
+    for selected_range, contracts in retries.items():
+        range_start, range_end = selected_range.split(":", 1)
+        for name, result in contracts.items():
+            retry_files.setdefault(candle_file_name(name), []).append((range_start, range_end, result["fingerprint"]))
+    return retry_files
+
+
+def _no_greek_reason(day, frame, file_name: str, history_source: str, retry_files: dict, checked_retries: dict):
+    """Explain why a day's options lack greeks: never provided, or retried without improvement."""
+    if history_source == "history":
+        return "options_greeks_not_provided"
+    for range_start, range_end, fingerprint in retry_files.get(file_name, []):
+        if range_start <= day.isoformat() <= range_end:
+            scope = (range_start, range_end)
+            if scope not in checked_retries:
+                checked_retries[scope] = greek_gap_fingerprint(frame, *scope)
+            if checked_retries[scope] == fingerprint:
+                return "options_no_improvement"
+    return None
+
+
+def _accumulate_file_stats(day_info: dict, details: dict, day, candles, bounds, match, have_greeks: bool,
+                           frame, file_name: str, history_source: str, retry_files: dict, checked_retries: dict) -> None:
+    """Classify one file's candles for a single day into greek-availability counters."""
+    known = bounds.notna()
+    if not known.all():
+        details["greek_window_complete"] = False
+        day_info["greek_window_complete"] = False
+    eligible = bounds.map(lambda pair: pair[0] <= int(match.group(1)) <= pair[1] if isinstance(pair, tuple) and match else False)
+    selected = candles.loc[eligible]
+    if not selected.empty and (not have_greeks or selected[list(GREEK_COLUMNS)].isna().any().any()):
+        key = "options_without_greeks"
+    elif not selected.empty and not known.all():
+        key = "options_unknown_greeks"
+    elif not selected.empty:
+        key = "options_with_greeks"
+    else:
+        return
+    day_info[key] += 1
+    details[key] += 1
+    if key == "options_without_greeks":
+        reason = _no_greek_reason(day, frame, file_name, history_source, retry_files, checked_retries)
+        if reason:
+            day_info[reason] += 1
+            details[reason] += 1
+
+
+def _accumulate_expiry_stats(store: OptionDataStore, symbol: str, start: str, end: str, today: str,
+                             enable_non_expired_expiries: bool, greek_strikes_each_side: int,
+                             spot_values: list, days: dict) -> None:
+    """Walk each saved expiry folder and tally greek availability into the matching days."""
     history = symbol_folder(store.history_root, symbol)
     _, latest_expiry = trading_expiry_window(start, end)
     for folder in history.glob("year=*/month=*/expiry=*"):
@@ -178,12 +224,7 @@ def trading_day_availability(
         windows = _strike_windows(files, spot_values, greek_strikes_each_side)
         listing = read_json(store.contracts_file(symbol, expiry)) or {}
         history_source = listing.get("history_source")
-        retries = (read_json(folder / MANIFEST_NAME) or {}).get("greek_retries", {})
-        retry_files = {}
-        for selected_range, contracts in retries.items():
-            range_start, range_end = selected_range.split(":", 1)
-            for name, result in contracts.items():
-                retry_files.setdefault(candle_file_name(name), []).append((range_start, range_end, result["fingerprint"]))
+        retry_files = _retry_fingerprints(folder)
         for file in files:
             match = _OPTION_FILE.search(file.name)
             with pq.ParquetFile(file) as parquet:
@@ -194,87 +235,83 @@ def trading_day_availability(
             for day, candles in frame.groupby(frame["datetime"].dt.date):
                 if day in days and days[day]["expiry_from"] <= expiry <= days[day]["expiry_to"]:
                     days[day]["expiries"].add(expiry)
-                    details = days[day]["_expiry_data"].setdefault(
-                        expiry, {"files": set(), "options_with_greeks": 0, "options_without_greeks": 0,
-                                 "options_unknown_greeks": 0, "options_no_improvement": 0,
-                                 "options_greeks_not_provided": 0, "greek_window_complete": True},
-                    )
+                    details = days[day]["_expiry_data"].setdefault(expiry, {"files": set(), **_EMPTY_EXPIRY_STATS})
                     details["files"].add(file.name)
                     bounds = candles["datetime"].map(windows[match.group(2)]) if match else pd.Series(None, index=candles.index)
-                    known = bounds.notna()
-                    if not known.all():
-                        details["greek_window_complete"] = False
-                        days[day]["greek_window_complete"] = False
-                    eligible = bounds.map(lambda pair: pair[0] <= int(match.group(1)) <= pair[1] if isinstance(pair, tuple) and match else False)
-                    selected = candles.loc[eligible]
-                    if not selected.empty and (not have_greeks or selected[list(GREEK_COLUMNS)].isna().any().any()):
-                        key = "options_without_greeks"
-                    elif not selected.empty and not known.all():
-                        key = "options_unknown_greeks"
-                    elif not selected.empty:
-                        key = "options_with_greeks"
-                    else:
-                        continue
-                    days[day][key] += 1
-                    details[key] += 1
-                    if key == "options_without_greeks":
-                        reason = None
-                        if history_source == "history":
-                            reason = "options_greeks_not_provided"
-                        else:
-                            for range_start, range_end, fingerprint in retry_files.get(file.name, []):
-                                if range_start <= day.isoformat() <= range_end:
-                                    scope = (range_start, range_end)
-                                    if scope not in checked_retries:
-                                        checked_retries[scope] = greek_gap_fingerprint(frame, *scope)
-                                    if checked_retries[scope] == fingerprint:
-                                        reason = "options_no_improvement"
-                                        break
-                        if reason:
-                            days[day][reason] += 1
-                            details[reason] += 1
+                    _accumulate_file_stats(days[day], details, day, candles, bounds, match, have_greeks,
+                                          frame, file.name, history_source, retry_files, checked_retries)
+
+
+def _finalize_day(store: OptionDataStore, symbol: str, info: dict, contract_files: dict) -> None:
+    """Turn one day's raw per-expiry tallies into its public expiry_details and status."""
+    info["expiries"] = sorted(info["expiries"])
+    info["missing_expiries"] = sorted(set(info["expected_expiries"]) - set(info["expiries"]))
+    observed = info.pop("_expiry_data")
+    info["expiry_details"] = []
+    for expiry in sorted(set(info["expected_expiries"]) | set(info["expiries"])):
+        if expiry not in contract_files:
+            listing = read_json(store.contracts_file(symbol, expiry))
+            contract_files[expiry] = (
+                {candle_file_name(name) for name in listing["options"]}
+                if listing is not None and "options" in listing else None
+            )
+        expected_files = contract_files[expiry]
+        details = observed.get(expiry, {"files": set(), **_EMPTY_EXPIRY_STATS, "greek_window_complete": False})
+        saved_files = details["files"]
+        status = ("not downloaded" if not saved_files else
+                  "complete" if expected_files and saved_files == expected_files else "partial")
+        info["expiry_details"].append({
+            "expiry": expiry, "status": status, "options_downloaded": len(saved_files),
+            "options_expected": len(expected_files) if expected_files is not None else None,
+            "options_with_greeks": details["options_with_greeks"],
+            "options_without_greeks": details["options_without_greeks"],
+            "options_unknown_greeks": details["options_unknown_greeks"],
+            "options_no_improvement": details["options_no_improvement"],
+            "options_greeks_not_provided": details["options_greeks_not_provided"],
+            "greek_window_complete": details["greek_window_complete"],
+        })
+    info["greeks_status"] = "unavailable" if info["options_without_greeks"] else (
+        "unknown" if info["options_unknown_greeks"] or not info["greek_window_complete"] else
+        "available" if info["options_with_greeks"] else "unknown")
+    if (info["underlying"] and info["options_with_greeks"] and not info["options_without_greeks"]
+            and not info["options_unknown_greeks"] and info["greek_window_complete"]
+            and not info["missing_expiries"] and info["expiry_discovery_complete"]):
+        info["status"] = "available"
+    elif info["underlying"] or info["expiries"]:
+        info["status"] = "incomplete"
+    else:
+        info["status"] = "unknown"
+
+
+def trading_day_availability(
+    store: OptionDataStore, underlying_dir, symbol: str, start: str, end: str, *, discovery: dict | None = None,
+    greek_strikes_each_side: int = DEFAULT_GREEK_STRIKES_EACH_SIDE, enable_non_expired_expiries: bool = True,
+) -> list[dict]:
+    """Compare each day's observed expiries against discovery in its 99-day window."""
+    first, last = date.fromisoformat(start), date.fromisoformat(end)
+    if first > last:
+        raise ValueError("Start date must not be after end date")
+    if isinstance(greek_strikes_each_side, bool) or not isinstance(greek_strikes_each_side, int) or greek_strikes_each_side < 0:
+        raise ValueError("Greek strike count must be a non-negative integer")
+    discovery = (store.load_expiry_dates(symbol) or {}) if discovery is None else discovery
+    today = date.today().isoformat()
+    historical_end = (date.today() - timedelta(days=1)).isoformat()
+    days = {}
+    current = first
+    while current <= last:
+        days[current] = _day_skeleton(current, discovery, today, historical_end, enable_non_expired_expiries)
+        if current == last:
+            break
+        current += timedelta(days=1)
+
+    spot_values = _mark_underlying_days(underlying_dir, symbol, days)
+
+    _accumulate_expiry_stats(store, symbol, start, end, today, enable_non_expired_expiries,
+                            greek_strikes_each_side, spot_values, days)
 
     contract_files = {}
     for info in days.values():
-        info["expiries"] = sorted(info["expiries"])
-        info["missing_expiries"] = sorted(set(info["expected_expiries"]) - set(info["expiries"]))
-        observed = info.pop("_expiry_data")
-        info["expiry_details"] = []
-        for expiry in sorted(set(info["expected_expiries"]) | set(info["expiries"])):
-            if expiry not in contract_files:
-                listing = read_json(store.contracts_file(symbol, expiry))
-                contract_files[expiry] = (
-                    {candle_file_name(name) for name in listing["options"]}
-                    if listing is not None and "options" in listing else None
-                )
-            expected_files = contract_files[expiry]
-            details = observed.get(expiry, {"files": set(), "options_with_greeks": 0, "options_without_greeks": 0,
-                                            "options_unknown_greeks": 0, "options_no_improvement": 0,
-                                            "options_greeks_not_provided": 0, "greek_window_complete": False})
-            saved_files = details["files"]
-            status = ("not downloaded" if not saved_files else
-                      "complete" if expected_files and saved_files == expected_files else "partial")
-            info["expiry_details"].append({
-                "expiry": expiry, "status": status, "options_downloaded": len(saved_files),
-                "options_expected": len(expected_files) if expected_files is not None else None,
-                "options_with_greeks": details["options_with_greeks"],
-                "options_without_greeks": details["options_without_greeks"],
-                "options_unknown_greeks": details["options_unknown_greeks"],
-                "options_no_improvement": details["options_no_improvement"],
-                "options_greeks_not_provided": details["options_greeks_not_provided"],
-                "greek_window_complete": details["greek_window_complete"],
-            })
-        info["greeks_status"] = "unavailable" if info["options_without_greeks"] else (
-            "unknown" if info["options_unknown_greeks"] or not info["greek_window_complete"] else
-            "available" if info["options_with_greeks"] else "unknown")
-        if (info["underlying"] and info["options_with_greeks"] and not info["options_without_greeks"]
-                and not info["options_unknown_greeks"] and info["greek_window_complete"]
-                and not info["missing_expiries"] and info["expiry_discovery_complete"]):
-            info["status"] = "available"
-        elif info["underlying"] or info["expiries"]:
-            info["status"] = "incomplete"
-        else:
-            info["status"] = "unknown"
+        _finalize_day(store, symbol, info, contract_files)
     return list(days.values())
 
 
