@@ -836,6 +836,16 @@ def test_managed_run_uses_shared_runner_and_exposes_paginated_persistent_journal
     assert finished["run"]["strategy_state"] == {"observations": 75, "valid": 75, "invalid": 0}
     page = _get(base, f"research-run?run_id={run_id}&after=10&limit=5")
     assert [row["event"]["sequence"] for row in page["decisions"]] == [11, 12, 13, 14, 15]
+    journal_page = _post(base, "research-decisions", {"run_id": run_id, "offset": "10", "limit": "5",
+                         "sort": "sequence", "order": "desc", "selected": "{}"})
+    assert journal_page["total"] == 75
+    assert [row["sequence"] for row in journal_page["rows"]] == [65, 64, 63, 62, 61]
+    assert _post(base, "research-decisions", {"run_id": run_id, "distinct": "quality",
+                 "selected": "{}"}) == {"values": ["Valid"]}
+    with pytest.raises(urllib.error.HTTPError) as failure:
+        _post(base, "research-decisions", {"run_id": run_id, "sort": "bad column"})
+    assert failure.value.code == 400
+    failure.value.close()
     assert all(not row["decision"]["trade_eligible"] for row in page["decisions"])
     assert _get(base, "research-runs")["runs"][0]["run_id"] == run_id
     with pytest.raises(urllib.error.HTTPError) as failure:

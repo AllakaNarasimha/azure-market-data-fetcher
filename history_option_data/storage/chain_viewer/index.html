@@ -227,6 +227,17 @@
   </section>
   <section id="panel-strategy" class="strategy" role="tabpanel" aria-labelledby="tab-strategy" hidden>
     <h2>Strategy Runner</h2>
+    <section class="download-section" aria-labelledby="saved-backtest-title">
+      <h3 id="saved-backtest-title">Run a saved options strategy</h3>
+      <p>Runs use the latest saved strategy revision and simulate orders only. Select an inclusive range of up to 51 calendar days.</p>
+      <form id="saved-backtest-form" class="strategy-form">
+        <label>Saved strategy <select id="saved-backtest-strategy" required disabled></select></label>
+        <label>From <input id="saved-backtest-start" type="date" required></label>
+        <label>To <input id="saved-backtest-end" type="date" required></label>
+        <button id="saved-backtest-start-run" type="submit" disabled>Start historical backtest</button>
+      </form>
+      <p id="saved-backtest-message" role="status" aria-live="polite"></p>
+    </section>
     <section class="download-section" aria-labelledby="research-title">
       <h3 id="research-title">Shared research runner</h3>
       <p>Historical research only. Choose md-regime-v1 to run the Markdown regime strategy, or candle-audit to check candle delivery. Neither places orders. The Markdown strategy journals historical warm-up before the selected dates, followed by research decisions. Paper and live trading are not enabled.</p>
@@ -249,10 +260,17 @@
       </div>
       <p>Resume a recovered run only after confirming that no other process owns it. Pausing finishes the current event before saving the checkpoint.</p>
       <p id="research-message" role="status" aria-live="polite"></p>
+      <p id="research-active" role="status" aria-live="polite"></p>
       <p id="research-progress" role="status" aria-live="polite"></p>
       <p id="research-profile"></p>
       <p id="research-simulation" role="status" aria-live="polite"></p>
       <p id="research-regime" role="status" aria-live="polite"></p>
+      <p>Simulated signals and fills show the selected 100-event page.</p>
+      <div class="strategy-form">
+        <button id="research-previous" type="button" disabled>Previous 100 events</button>
+        <button id="research-next" type="button" disabled>Next 100 events</button>
+        <span id="research-page" role="status"></span>
+      </div>
       <div class="download-table" role="region" aria-label="Simulated order signals on this journal page">
         <table id="research-orders-table"></table>
       </div>
@@ -261,11 +279,7 @@
       </div>
       <p>Journal file: <code id="research-journal-path">Not loaded</code></p>
       <h4>Decision journal</h4>
-      <div class="strategy-form">
-        <button id="research-previous" type="button" disabled>Previous 100 events</button>
-        <button id="research-next" type="button" disabled>Next 100 events</button>
-        <span id="research-page" role="status"></span>
-      </div>
+      <p id="research-journal-message" role="status" aria-live="polite"></p>
       <div class="download-table" role="region" aria-label="Shared runner decision journal">
         <table id="research-journal-table"></table>
       </div>

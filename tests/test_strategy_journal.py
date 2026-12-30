@@ -3,7 +3,7 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -141,6 +141,40 @@ def test_reader_is_read_only_and_does_not_create_missing_journals(tmp_path):
         with pytest.raises(sqlite3.OperationalError, match="readonly"):
             reader.execute("DELETE FROM research_runs")
     assert journal.snapshot("run")["cursor"] == 1
+
+
+def test_decision_table_filters_and_sorts_the_entire_run(tmp_path):
+    journal = ResearchJournal(tmp_path / "table.sqlite")
+    journal.open_run("run", {"fixture": "table"}, {})
+    start = datetime(2026, 12, 21, 4, tzinfo=timezone.utc)
+    for sequence in range(1, 126):
+        event = MarketEvent(sequence, f"event-{sequence}", start + timedelta(minutes=sequence), "candle",
+                            json_object({"valid": sequence != 125, "close": sequence}))
+        decision = Decision("skip" if sequence == 125 else "observe",
+                            "Missing" if sequence == 125 else "Normal", "{}",
+                            json_object({"direction": "BULLISH", "research_signal": True}) if sequence == 125 else "{}")
+        journal.commit("run", sequence - 1, "source", event, decision)
+    reader = ResearchJournalReader(journal.path)
+
+    page = reader.decision_table("run", offset=100, limit=25, sort="sequence", order="desc")
+    assert page["total"] == 125
+    assert [row["sequence"] for row in page["rows"]] == list(range(25, 0, -1))
+    filtered = reader.decision_table("run", selected={"reason": ["Missing"]})
+    assert filtered["total"] == 1
+    assert filtered["rows"][0]["sequence"] == 125
+    assert filtered["rows"][0]["quality"] == "Invalid"
+    assert filtered["rows"][0]["direction"] == "BULLISH"
+    assert filtered["rows"][0]["signal"] == "Yes"
+    assert reader.decision_table("run", distinct="reason", selected={"reason": ["Missing"]}) == {
+        "values": ["Missing", "Normal"]}
+    assert reader.decision_table("run", selected={"reason": {"exclude": ["Normal"]}})["total"] == 1
+    assert reader.decision_table("run", selected={"pnl": ["-"]})["total"] == 125
+    with pytest.raises(ValueError, match="Invalid decision journal"):
+        reader.decision_table("run", sort="sequence; DROP TABLE research_runs")
+    with pytest.raises(ValueError, match="Invalid decision journal"):
+        reader.decision_table("run", selected={"reason": "Missing"})
+    with pytest.raises(ValueError, match="Unknown research run"):
+        reader.decision_table("missing")
 
 
 def test_journal_cli_reads_without_running_a_server(tmp_path):

@@ -32,13 +32,14 @@ function catalogue(runs = []) {
       { id: "md-regime-v1", description: "Markdown regime strategy; no orders." }] };
 }
 
-async function setup(t, handler, postHandler = async () => { throw new Error("Unexpected mutation"); }) {
+async function setup(t, handler, postHandler = async () => { throw new Error("Unexpected mutation"); },
+  definitions = async () => ({ definitions: [] })) {
   const dom = new JSDOM(readFileSync(new URL("../index.html", import.meta.url), "utf8"),
     { url: "http://127.0.0.1:8765" });
   globalThis.document = dom.window.document;
   globalThis.window = dom.window;
   globalThis.researchTestApi = (path, params) => path === "market-regime-symbols"
-    ? Promise.resolve(["NSE:NIFTY50-INDEX"]) : handler(path, params);
+    ? Promise.resolve(["NSE:NIFTY50-INDEX"]) : path === "strategy-definitions" ? definitions() : handler(path, params);
   globalThis.researchTestPost = postHandler;
   globalThis.researchTestTables = {};
   const mocks = {
@@ -50,6 +51,11 @@ async function setup(t, handler, postHandler = async () => { throw new Error("Un
         select.replaceChildren(...values.map(value => new window.Option(value, value)));
       };`,
     "/static/data-table.js": `
+      export const column = (field, title) => ({ field, title, sortable: true });
+      export const createServerTable = options => scope => {
+        globalThis.researchTestTables[options.id] = { ...options, scope };
+        document.getElementById(options.id).textContent = scope;
+      };
       export const paginateTable = (table, options) => {
         globalThis.researchTestTables[table.id] = options;
         table.textContent = JSON.stringify(options.data);
@@ -98,8 +104,7 @@ test("starts shared research from the form and reset leaves the saved journal un
   assert.equal(get("research-run").value, "saved-run");
   assert.match(get("research-progress").textContent, /processed: 75/);
   assert.match(get("research-profile").textContent, /execution disabled/);
-  assert.equal(globalThis.researchTestTables["research-journal-table"].data.length, 75);
-  assert.equal(globalThis.researchTestTables["research-journal-table"].escape, true);
+  assert.equal(globalThis.researchTestTables["research-journal-table"].scope, "saved-run");
 
   get("research-interval").value = "30";
   get("research-reset").click();
@@ -107,6 +112,82 @@ test("starts shared research from the form and reset leaves the saved journal un
   assert.equal(get("research-start").value, "");
   assert.equal(get("research-run").value, "saved-run");
   assert.match(get("research-progress").textContent, /processed: 75/);
+});
+
+test("starts the latest selected saved options strategy and identifies the active run", async t => {
+  let runs = [], submitted, revision = 1;
+  const definition = () => ({ name: "Short straddle", symbol: "NSE:NIFTY50-INDEX", revision });
+  const { dom, get } = await setup(t, async (path, params) => {
+    if (path === "research-runs") return catalogue(runs);
+    return report(runs.find(item => item.run_id === params.run_id), params.after);
+  }, async (path, body) => {
+    submitted = { path, body };
+    const saved = run("backtest-1", { state: "running", active: true });
+    saved.profile.configuration = body.definition;
+    saved.profile.strategy = "options-builder";
+    runs = [saved];
+    return report(saved);
+  }, async () => ({ definitions: [
+    { id: "first", revision: 1, definition: { name: "First" } },
+    { id: "selected", revision, definition: definition() },
+  ] }));
+
+  assert.match(get("research-active").textContent, /No strategy is actively running/);
+  get("saved-backtest-strategy").value = "selected";
+  get("saved-backtest-start").value = "2026-12-24";
+  get("saved-backtest-end").value = "2026-12-24";
+  revision = 2;
+  get("saved-backtest-form").dispatchEvent(new dom.window.Event("submit", { cancelable: true }));
+  await tick();
+
+  assert.deepEqual(submitted, { path: "strategy-backtests", body: {
+    definition: { name: "Short straddle", symbol: "NSE:NIFTY50-INDEX", revision: 2 },
+    start: "2026-12-24", end: "2026-12-24",
+  } });
+  assert.equal(get("research-run").value, "backtest-1");
+  assert.match(get("research-run").selectedOptions[0].textContent, /Short straddle.*backtest-1/);
+  assert.match(get("research-active").textContent, /Short straddle.*backtest-1/);
+  assert.match(get("saved-backtest-message").textContent, /Backtest started/);
+});
+
+test("a removed saved strategy fails without starting a backtest", async t => {
+  let available = true, submitted = false;
+  const { dom, get } = await setup(t, async () => catalogue(), async () => {
+    submitted = true;
+  }, async () => ({ definitions: available
+    ? [{ id: "saved", revision: 1, definition: { name: "Saved" } }] : [] }));
+  get("saved-backtest-start").value = "2026-12-24";
+  get("saved-backtest-end").value = "2026-12-24";
+  available = false;
+  get("saved-backtest-form").dispatchEvent(new dom.window.Event("submit", { cancelable: true }));
+  await tick();
+
+  assert.equal(submitted, false);
+  assert.match(get("saved-backtest-message").textContent, /Saved strategy no longer exists/);
+  assert.equal(get("research-start-run").disabled, false);
+  get("research-refresh").click();
+  await tick();
+  assert.match(get("saved-backtest-message").textContent, /No saved options strategies/);
+  assert.equal(get("saved-backtest-start-run").disabled, true);
+});
+
+test("saved-strategy loading errors do not disable the existing research runner", async t => {
+  const { get } = await setup(t, async () => catalogue(), undefined, async () => {
+    throw new Error("Journal unavailable");
+  });
+  assert.match(get("saved-backtest-message").textContent, /Journal unavailable/);
+  assert.equal(get("saved-backtest-start-run").disabled, true);
+  assert.equal(get("research-start-run").disabled, false);
+});
+
+test("saved running state without a local worker is not presented as an active strategy", async t => {
+  const saved = run("interrupted", { state: "running" });
+  saved.profile.configuration = { name: "Interrupted strategy" };
+  const { get } = await setup(t, async (path, params) =>
+    path === "research-runs" ? catalogue([saved]) : report(saved, params.after));
+  assert.match(get("research-active").textContent, /No strategy is actively running on this server/);
+  assert.match(get("research-run").selectedOptions[0].textContent, /Interrupted strategy.*no active worker here/);
+  assert.match(get("research-progress").textContent, /No worker on this server/);
 });
 
 test("pause and resume use saved run identity rather than edited new-run settings", async t => {
@@ -249,11 +330,11 @@ test("late journal responses cannot replace another selected run", async t => {
   get("research-run").value = "B";
   get("research-run").dispatchEvent(new dom.window.Event("change"));
   await tick();
-  assert.equal(globalThis.researchTestTables["research-journal-table"].data[0].reason, "B");
+  assert.equal(globalThis.researchTestTables["research-journal-table"].scope, "B");
   finish(report(runs[0]));
   await tick();
   assert.equal(get("research-run").value, "B");
-  assert.equal(globalThis.researchTestTables["research-journal-table"].data[0].reason, "B");
+  assert.equal(globalThis.researchTestTables["research-journal-table"].scope, "B");
 });
 
 test("old backends show restart guidance and rejected starts do not imply success", async t => {
@@ -295,7 +376,7 @@ test("loading the Markdown strategy prepares a new run without starting or chang
   assert.equal(dom.window.document.activeElement, get("research-start"));
   assert.match(get("research-description").textContent, /Markdown regime/);
   assert.match(get("research-regime").textContent, /BULLISH.*CONFIRMED.*warm-up candles: 100/);
-  assert.equal(globalThis.researchTestTables["research-journal-table"].data[0].direction, "BULLISH");
-  assert.equal(globalThis.researchTestTables["research-journal-table"].data[0].signal, "Yes");
+  assert.ok(globalThis.researchTestTables["research-journal-table"].columns.some(item => item.field === "direction"));
+  assert.ok(globalThis.researchTestTables["research-journal-table"].columns.some(item => item.field === "signal"));
   await assert.rejects(module.loadResearchStrategy(undefined), /Restart the viewer after active downloads finish/);
 });

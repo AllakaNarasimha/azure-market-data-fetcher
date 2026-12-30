@@ -298,3 +298,54 @@ test("missing-data table filters and sorts across pages and escapes contract tex
     delete globalThis.document;
   }
 });
+
+test("decision journal uses the download table filters, sorting and pagination across the whole run", async () => {
+  const dom = setup('<table id="research-journal-table"></table>');
+  try {
+    const { column, createServerTable } = await import("../data-table.js");
+    const queries = [], messages = [];
+    const rows = Array.from({ length: 125 }, (_, index) => ({
+      sequence: index + 1, action: index === 124 ? "skip" : "observe",
+      reason: index === 124 ? "<missing>" : "normal",
+    }));
+    const update = createServerTable({
+      id: "research-journal-table", scopeKey: "run_id", sort: "sequence", order: "asc",
+      columns: [column("sequence", "Event"), column("action", "Decision"), column("reason", "Reason")],
+      label: "decision", empty: "No matching decisions.", onMessage: message => messages.push(message),
+      fetchRows: async query => {
+        queries.push(query);
+        const selected = JSON.parse(query.selected);
+        const matching = rows.filter(row => Object.entries(selected).every(([field, values]) =>
+          field === query.distinct || (Array.isArray(values)
+            ? values.includes(String(row[field])) : !values.exclude.includes(String(row[field])))));
+        if (query.distinct) return { values: [...new Set(matching.map(row => String(row[query.distinct])))] };
+        matching.sort((a, b) => (a[query.sort] > b[query.sort] ? 1 : a[query.sort] < b[query.sort] ? -1 : 0)
+          * (query.order === "asc" ? 1 : -1));
+        return { total: matching.length, rows: matching.slice(Number(query.offset), Number(query.offset) + Number(query.limit)) };
+      },
+    });
+    update("run-1");
+    await delay();
+    assert.equal(document.querySelectorAll("#research-journal-table tbody tr").length, 100);
+    window.jQuery("#research-journal-table").bootstrapTable("selectPage", 2);
+    await delay();
+    assert.equal(queries.at(-1).offset, "100");
+    await choose("Decision", ["skip"]);
+    assert.equal(queries.at(-1).offset, "0");
+    assert.deepEqual(JSON.parse(queries.at(-1).selected), { action: ["skip"] });
+    assert.match(document.querySelector("#research-journal-table tbody").textContent, /125.*<missing>/);
+    assert.equal(document.querySelector("#research-journal-table tbody missing"), null);
+    assert.match(messages.at(-1), /1 matching decision/);
+    document.querySelector('#research-journal-table [aria-label="Sort by Event"]').click();
+    await delay();
+    assert.equal(queries.at(-1).sort, "sequence");
+    update("run-2");
+    await delay();
+    assert.equal(queries.at(-1).run_id, "run-2");
+    assert.deepEqual(JSON.parse(queries.at(-1).selected), { action: ["skip"] });
+  } finally {
+    dom.window.close();
+    delete globalThis.window;
+    delete globalThis.document;
+  }
+});

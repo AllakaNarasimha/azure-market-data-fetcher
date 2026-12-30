@@ -209,6 +209,9 @@ class ChainApi:
     def research_run(self, run_id: str, after: str = "0", limit: str = "100") -> dict:
         return self._research_runs.report(run_id, after, limit)
 
+    def research_decisions(self, **settings) -> dict:
+        return self._research_runs.decision_table(**settings)
+
     def start_research_run(self, server_url: str, **settings) -> dict:
         return self._research_runs.start(server_url, **settings)
 
@@ -471,7 +474,8 @@ def make_handler(api: ChainApi):
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 parts = urlparse(self.path).path.strip("/").split("/")
-                limit = (4 * 1024 * 1024 if parts in (["api", "contract-events"], ["api", "retry-details"]) else
+                limit = (4 * 1024 * 1024 if parts in (["api", "contract-events"], ["api", "retry-details"],
+                                                      ["api", "research-decisions"]) else
                          65536 if parts in (["api", "strategy-definitions"], ["api", "strategy-backtests"]) else
                          16384 if parts == ["api", "strategy"] else 4096)
                 if not 0 < length <= limit:
@@ -512,6 +516,8 @@ def make_handler(api: ChainApi):
                 return api.contract_events(**body)
             if parts == ["api", "retry-details"]:
                 return api.retry_details(**body)
+            if parts == ["api", "research-decisions"]:
+                return api.research_decisions(**body)
             if parts == ["api", "download-settings"]:
                 return api.update_download_settings(**body)
             if parts == ["api", "download-settings", "reset"]:

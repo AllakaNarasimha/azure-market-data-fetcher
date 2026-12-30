@@ -1,4 +1,4 @@
-import { column, DataTable, enableTableScrolling, HeaderFilters, PAGINATION_OPTIONS } from "./data-table.js";
+import { column, createServerTable, DataTable } from "./data-table.js";
 
 const AVAILABILITY_COLUMNS = [
   column("availabilityDay", "Date"),
@@ -74,53 +74,6 @@ export function createDownloadTables(onAction) {
       const latest = latestCallDay(rows);
       tables.brokerCalls.update(rows.map(row => ({ ...row, brokerCallCount: row.calls, latestCallDay: latest })));
     },
-  };
-}
-
-function createServerTable({ id, columns, fetchRows, onMessage, sort, order, empty, label, errorLabel = label }) {
-  let table = null, job = "", ticket = 0, pending = false;
-  const filters = new HeaderFilters(id, columns,
-    (field, selected) => job ? fetchRows({ job_id: job, distinct: field, selected: JSON.stringify(selected) })
-      .then(result => result.values) : Promise.resolve([]),
-    () => table.bootstrapTable("refresh", { silent: true, pageNumber: 1 }));
-  function load(request) {
-    const mine = ++ticket, selectedJob = job, params = request.data;
-    if (!selectedJob) {
-      pending = false;
-      request.success({ total: 0, rows: [] });
-      onMessage("No job selected.");
-      return;
-    }
-    pending = true;
-    const query = { job_id: selectedJob, offset: String(params.offset ?? 0), limit: String(params.limit ?? 100),
-      sort: params.sort || sort, order: params.order || order, selected: JSON.stringify(filters.selections) };
-    fetchRows(query).then(result => {
-      if (mine !== ticket) return;
-      pending = false;
-      request.success(result);
-      onMessage(result.total ? `${result.total} matching ${label} records.` : empty);
-    }).catch(error => {
-      if (mine !== ticket) return;
-      pending = false;
-      request.error(error);
-      onMessage(`Unable to load ${errorLabel}: ${error.message}. Restart the viewer after active jobs finish if needed.`);
-    });
-  }
-  return selectedJob => {
-    const changed = selectedJob !== job;
-    if (changed) filters.close();
-    job = selectedJob;
-    if (!table) {
-      table = window.jQuery(`#${id}`);
-      table.bootstrapTable({
-        ...PAGINATION_OPTIONS, columns, escape: true, sidePagination: "server",
-        sortName: sort, sortOrder: order, ajax: load,
-        onPostHeader: () => filters.attach(),
-      });
-      enableTableScrolling(table[0]);
-    } else if (changed || !pending) {
-      table.bootstrapTable("refresh", { silent: true, ...(changed ? { pageNumber: 1 } : {}) });
-    }
   };
 }
 

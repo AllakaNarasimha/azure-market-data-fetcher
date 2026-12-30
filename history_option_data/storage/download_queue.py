@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Callable
 
 from history_option_data.storage.lot_size import index_spot_to_underlying, underlying_name
+from history_option_data.storage.table_filters import selection_clauses
 from history_option_data.symbols import to_fyers_symbol
 from utils.download_config import load_download_settings
 from utils.sqlite_schema import ensure_column
@@ -51,22 +52,12 @@ def _records_where(job_id: int, filters: dict, selected: dict, columns: set[str]
     if job_id < 1 or any(key not in columns or not isinstance(value, str) or len(value) > 200
                          for key, value in filters.items()):
         raise ValueError(f"Invalid {name} filter")
-    if not isinstance(selected, dict):
-        raise ValueError(f"Invalid {name} selections")
     where, arguments = " WHERE job_id=?", [job_id]
     for key, value in filters.items():
         where += f" AND instr(lower({key}), lower(?)) > 0"
         arguments.append(value)
-    for key, values in selected.items():
-        excluded = isinstance(values, dict) and set(values) == {"exclude"}
-        items = values["exclude"] if excluded else values
-        if key not in columns or not isinstance(items, list) or any(not isinstance(value, str) for value in items):
-            raise ValueError(f"Invalid {name} selections")
-        if key != omit:
-            operator = "NOT IN" if excluded else "IN"
-            where += f" AND CAST({key} AS TEXT) {operator} (SELECT value FROM json_each(?))"
-            arguments.append(json.dumps(items))
-    return where, arguments
+    clause, values = selection_clauses(selected, columns, name, omit)
+    return where + clause, arguments + values
 
 
 def _symbol_key(symbol: str) -> str:

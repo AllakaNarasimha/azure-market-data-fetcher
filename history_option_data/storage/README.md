@@ -171,8 +171,12 @@ fills are not atomic and the runner does not guarantee a completed spread or str
    fail instead of replacing another editor's revision.
 7. Select an inclusive historical range (maximum 51 calendar days) and **Run historical backtest**.
    **Strategy Runner** opens the new run and shows progress, after-cost P&L, open exposure, and
-   missing-input counts. Its bounded decision journal, simulated-order signals, and simulated fills cover the
-   selected 100-event page. Signals show newly queued simulated actions, not confirmed fills or broker orders.
+   missing-input counts. Simulated-order signals and simulated fills cover the selected 100-event page.
+   Signals show newly queued simulated actions, not confirmed fills or broker orders.
+   You can also select a saved options strategy and start a backtest directly from **Strategy Runner**.
+   The runner displays the active strategy and labels saved runs with their strategy names.
+   The decision journal filters, sorts, and paginates all events in the selected run. The separate
+   100-event navigation controls apply to simulated signals and fills.
    Older journal entries created before signal recording do not have a signals list.
    **Pause/Resume** uses the run's immutable definition, not later edits to the builder. Runs created with an
    incompatible older strategy version cannot resume; start a new run instead.
@@ -439,6 +443,7 @@ Additional viewer APIs:
   an empty journal.
 - `POST /api/research-runs` accepts `strategy`, `symbol`, `start`, `end`, and string `interval` to start a new run.
 - `GET /api/research-run?run_id=...&after=0&limit=100` reads a consistent checkpoint and decision page.
+- `POST /api/research-decisions` reads, sorts, filters, and paginates the decision journal for one run.
 - `POST /api/research-runs/control` accepts `run_id` and `action` (`pause` or `resume`).
 
 The historical adapter uses the viewer's HTTP API even for local replay:

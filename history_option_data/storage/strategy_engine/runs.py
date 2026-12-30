@@ -1,5 +1,6 @@
 """Background research run controls and read-only journal queries for the viewer."""
 
+import json
 import logging
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date
@@ -58,6 +59,17 @@ class ResearchRuns:
             raise ValueError("Invalid journal page")
         result = ResearchJournalReader(self.path).report(run_id, int(after), int(limit))
         return {**result, "run": self._decorate(result["run"]), "journal": str(self.path.resolve())}
+
+    def decision_table(self, run_id: str, offset: str = "0", limit: str = "100", *,
+                       sort: str = "sequence", order: str = "asc", selected: str = "{}",
+                       distinct: str = "") -> dict:
+        if not self.path.exists():
+            raise ValueError("No research journal has been created yet")
+        if any(not isinstance(value, str) or not value.isascii() or not value.isdecimal()
+               for value in (offset, limit)):
+            raise ValueError("Invalid decision journal page")
+        return ResearchJournalReader(self.path).decision_table(
+            run_id, int(offset), int(limit), sort=sort, order=order, selected=json.loads(selected), distinct=distinct)
 
     def _check_idle(self) -> None:
         if self._closed:

@@ -7,7 +7,29 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
+from history_option_data.storage.table_filters import selection_clauses
+
 from .models import Decision, MarketEvent, json_object, parse_object
+
+_DECISION_COLUMNS = {"sequence", "as_of", "kind", "quality", "close", "action", "reason", "state",
+                     "candidate", "direction", "confirmation", "volatility", "signal", "pnl", "permission"}
+_DECISION_RECORDS = """WITH records AS (
+    SELECT run_id, sequence, json_extract(event, '$.as_of') AS as_of,
+           json_extract(event, '$.kind') AS kind,
+           CASE json_type(event, '$.data.valid') WHEN 'true' THEN 'Valid' WHEN 'false' THEN 'Invalid'
+                ELSE '-' END AS quality,
+           json_extract(event, '$.data.close') AS close,
+           json_extract(decision, '$.action') AS action, json_extract(decision, '$.reason') AS reason,
+           json_extract(decision, '$.state') AS state,
+           json_extract(decision, '$.details.candidate') AS candidate,
+           json_extract(decision, '$.details.direction') AS direction,
+           json_extract(decision, '$.details.direction_status') AS confirmation,
+           json_extract(decision, '$.details.volatility') AS volatility,
+           CASE json_type(decision, '$.details.research_signal') WHEN 'true' THEN 'Yes'
+                WHEN 'false' THEN 'No' ELSE '-' END AS signal,
+           json_extract(decision, '$.details.pnl') AS pnl, 'Disabled (real trading)' AS permission
+    FROM research_decisions WHERE run_id=?
+) """
 
 
 class RunConflictError(RuntimeError):
@@ -73,6 +95,32 @@ class ResearchJournalReader:
             connection.execute("BEGIN")
             return {"run": self._snapshot(connection, run_id),
                     "decisions": self._decisions(connection, run_id, after, limit)}
+
+    def decision_table(self, run_id: str, offset: int = 0, limit: int = 100, *,
+                       sort: str = "sequence", order: str = "asc", selected: dict | None = None,
+                       distinct: str = "") -> dict:
+        if (type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100
+                or sort not in _DECISION_COLUMNS or order not in ("asc", "desc")
+                or (distinct and distinct not in _DECISION_COLUMNS)):
+            raise ValueError("Invalid decision journal page or sorting")
+        clause, values = selection_clauses(selected if selected is not None else {}, _DECISION_COLUMNS,
+                                           "decision journal", distinct, empty_as_dash=True)
+        where, arguments = " WHERE 1=1" + clause, [run_id, *values]
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN")
+            self._snapshot(connection, run_id)
+            if distinct:
+                rows = connection.execute(
+                    _DECISION_RECORDS + f"SELECT DISTINCT COALESCE(CAST({distinct} AS TEXT), '-') AS value "
+                    f"FROM records{where} ORDER BY value", arguments,
+                ).fetchall()
+                return {"values": [row["value"] for row in rows]}
+            total = connection.execute(_DECISION_RECORDS + "SELECT COUNT(*) FROM records" + where, arguments).fetchone()[0]
+            rows = connection.execute(
+                _DECISION_RECORDS + f"SELECT * FROM records{where} ORDER BY {sort} {order}, sequence ASC LIMIT ? OFFSET ?",
+                [*arguments, limit, offset],
+            ).fetchall()
+        return {"total": total, "offset": offset, "rows": [dict(row) for row in rows]}
 
 
 class ResearchJournal:
