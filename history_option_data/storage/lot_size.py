@@ -50,6 +50,13 @@ def _table_entries(name: str) -> list[dict]:
     return entries if isinstance(entries, list) else []
 
 
+def historical_lot_size(symbol: str, expiry: str) -> int:
+    """Use only the dated local table; never substitute today's broker contract size."""
+    entries = [row for row in _table_entries(underlying_name(symbol)) if row["from_expiry"] <= expiry]
+    if not entries:
+        raise ValueError(f"No dated historical lot size for {symbol}, expiry {expiry}")
+    return int(max(entries, key=lambda row: row["from_expiry"])["lot_size"])
+
 def _master_lot_size(name: str) -> Optional[int]:
     try:
         return FyersSymbolMaster().get_lot_size(name)

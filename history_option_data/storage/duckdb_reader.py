@@ -333,7 +333,17 @@ class OptionDataReader:
                 raise ValueError("these candles were saved without greeks; run option-chain-data again to download them") from error
             raise
 
-    def _candles(self, symbol: str, expiries: list[str]) -> str:
+    def replay_candles(self, symbol: str, expiries: list[str], start: str, end: str) -> pd.DataFrame:
+        """Exact option minutes for isolated replay, with missing optional fields left null."""
+        frame = self._query(
+            f"""SELECT * FROM {self._candles(symbol, expiries, allow_missing=True)}
+                WHERE CAST(datetime AS DATE) BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)
+                ORDER BY datetime, expiry, strike, option_type LIMIT 1000001""", [start, end])
+        if len(frame) > 1000000:
+            raise ValueError("Backtest exceeds 1,000,000 option minutes; use a shorter date range")
+        return frame
+
+    def _candles(self, symbol: str, expiries: list[str], *, allow_missing: bool = False) -> str:
         """SQL source of every option candle of the given expiries, with expiry, strike and option_type columns."""
         files = [self._store.history_folder(symbol, expiry) / "*.parquet" for expiry in expiries]
         found = [file for file in files if any(file.parent.glob("*.parquet"))]
@@ -341,12 +351,16 @@ class OptionDataReader:
             raise ValueError(f"no contract candles saved for {symbol} {', '.join(expiries)}")
         doubles = ", ".join(f"{column}::DOUBLE AS {column}" for column in _DOUBLE_COLUMNS)
         bigints = ", ".join(f"{column}::BIGINT AS {column}" for column in _BIGINT_COLUMNS)
+        parquet = f"read_parquet([{', '.join(_quote(file) for file in found)}], filename = true, hive_partitioning = false, union_by_name = true)"
+        columns = set(self._query(f"DESCRIBE SELECT * FROM {parquet}")["column_name"]) if allow_missing else None
+        selected = ", ".join(column if columns is None or column in columns else f"NULL AS {column}"
+                             for column in (*_DOUBLE_COLUMNS, *_BIGINT_COLUMNS))
         return rf"""(SELECT datetime, {doubles}, {bigints}, expiry, strike, option_type FROM (
-            SELECT datetime, {", ".join(_DOUBLE_COLUMNS)}, {", ".join(_BIGINT_COLUMNS)},
+            SELECT datetime, {selected},
                    TRY_CAST(regexp_extract(filename, 'expiry=([0-9-]+)', 1) AS DATE) AS expiry,
                    TRY_CAST(regexp_extract(filename, '[A-Z_]\d{{2}}(?:[A-Z]{{3}}|[1-9OND]\d{{2}})(\d+)(?:CE|PE)\.parquet$', 1) AS INTEGER) AS strike,
                    regexp_extract(filename, '(CE|PE)\.parquet$', 1) AS option_type
-            FROM read_parquet([{", ".join(_quote(file) for file in found)}], filename = true, hive_partitioning = false, union_by_name = true))
+            FROM {parquet})
             WHERE option_type <> '')"""
 
     def _underlying(self, symbol: str) -> str:

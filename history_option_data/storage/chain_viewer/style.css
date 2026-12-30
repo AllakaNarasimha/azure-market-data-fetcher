@@ -1,4 +1,51 @@
   body { font: 13px/1.4 Segoe UI, Arial, sans-serif; margin: 0; color: #222; background: #f4f5f7; }
+  .builder { --builder-accent: #3424c9; }
+  .builder-heading { display: flex; justify-content: space-between; gap: 12px; align-items: end; flex-wrap: wrap; }
+  .builder h3 { font-size: 24px; color: #171439; }
+  .builder h4 { font-size: 18px; margin-block: 18px 10px; }
+  .builder-panel-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  .builder-settings { position: relative; }
+  #builder-settings-toggle { border: 0; background: transparent; padding: 4px 8px; font-size: 22px; cursor: pointer; }
+  .builder-settings-menu { position: absolute; z-index: 20; right: 0; min-width: 180px; padding: 8px; background: #fff; border: 1px solid #aaa; box-shadow: 0 3px 8px #0003; }
+  .builder-tooltip-toggle { display: flex; flex-direction: row; align-items: center; gap: 6px; margin-block: 8px; color: #333; font-size: 13px; }
+  .builder-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: 14px; }
+  .builder-conditions, .builder-leg { border: 1px solid #d5d4eb; border-radius: 8px; padding: 14px; margin-block: 12px; min-width: 0; }
+  .builder-conditions legend { float: none; width: auto; font-size: 15px; font-weight: 600; padding-inline: 8px; }
+  .builder-leg > summary { background: #eeecff; color: #21145c; font-weight: 600; padding: 10px; margin: -14px -14px 14px; border-radius: 8px; cursor: pointer; }
+  .builder-rule { display: flex; gap: 6px; flex-wrap: wrap; align-items: end; margin-block: 10px; }
+  .builder-rule input { max-width: 160px; }
+  .builder-replacement, .builder-chain-stage { border: 1px solid #d5d4eb; border-radius: 8px; padding: 14px; margin-block: 12px; min-width: 0; }
+  .builder-replacement legend, .builder-chain-stage legend { float: none; width: auto; font-size: 15px; font-weight: 600; padding-inline: 8px; }
+  .builder-replacement small { display: block; color: #8a1f11; }
+  .builder-conditions small { display: block; margin-block-start: 10px; color: #555; }
+  .builder button { border: 1px solid var(--builder-accent); border-radius: 5px; background: white; color: var(--builder-accent); padding: 6px 12px; }
+  .builder #builder-run, .builder #builder-save { background: var(--builder-accent); color: white; }
+  .builder button:disabled { opacity: .5; }
+  .builder :focus-visible, .builder-panel-heading :focus-visible { outline: 3px solid #8175eb; outline-offset: 2px; }
+  .builder-help { position: relative; display: inline-flex; align-self: end; }
+  .builder .builder-help > button { width: 22px; height: 22px; padding: 0; border-radius: 50%; font-size: 12px; }
+  .builder-help [role="tooltip"] { visibility: hidden; position: absolute; z-index: 100; box-sizing: border-box; width: min(320px, calc(100vw - 16px)); max-height: 40vh; overflow: auto; padding: 8px; background: #21374d; color: #fff; border-radius: 4px; font-size: 13px; font-weight: normal; }
+  .builder-exit-help [role="tooltip"] { width: min(440px, calc(100vw - 16px)); max-height: 70vh; }
+  .builder-exit-help table { width: 100%; background: transparent; color: inherit; }
+  .builder-exit-help th, .builder-exit-help td { position: static; padding: 4px; background: transparent; color: inherit; border-bottom: 1px solid #71869b; text-align: left; vertical-align: top; white-space: normal; }
+  .builder-exit-help p { margin: 8px 0 0; }
+  .builder-help:not(.dismissed):hover [role="tooltip"], .builder-help:not(.dismissed):focus-within [role="tooltip"] { visibility: visible; }
+  .builder label[hidden] + .builder-help { display: none; }
+  .builder-linked-pair > label, .builder-leg > label { display: inline-flex; vertical-align: bottom; max-width: calc(100% - 36px); }
+  .builder-linked-pair > label select { max-width: 100%; }
+  .builder-linked-pair > .builder-help, .builder-leg > .builder-help { vertical-align: bottom; margin-inline: 4px 8px; }
+  #builder-fields { min-width: 0; border: 0; padding: 0; margin: 0; }
+  .builder-summary-section { border: 1px solid #d5d4eb; border-radius: 8px; padding: 14px; margin-block: 12px; background: #fff; }
+  .builder .builder-summary-section h4 { margin: 0 0 10px; color: #21145c; }
+  .builder-summary-section h5 { margin: 14px 0 6px; font-size: 14px; }
+  .builder-summary-values { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 10px 16px; margin: 0; }
+  .builder-summary-values div { min-width: 0; }
+  .builder-summary-values dt { color: #555; font-size: 12px; font-weight: normal; }
+  .builder-summary-values dd { margin: 2px 0 0; font-weight: 600; overflow-wrap: anywhere; }
+  .builder-summary-leg-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 12px; }
+  .builder-summary-leg-grid .builder-summary-section { margin: 0; }
+  .builder-summary-conditions ul { margin-block: 4px; padding-inline-start: 20px; }
+  .builder-summary-conditions p { margin: 4px 0; }
   header { background: #fff; padding: 10px 16px; border-bottom: 1px solid #ddd; display: flex; gap: 14px; align-items: end; flex-wrap: wrap; }
   label { display: flex; flex-direction: column; font-size: 11px; color: #666; gap: 2px; }
   select, input, button { font-size: 13px; padding: 4px 8px; }
@@ -58,8 +105,8 @@
   .calendar td button { min-width: 32px; margin: 0; }
   .calendar td button.hundred-days-ago { border: 3px solid #247a38; }
   .calendar td button.older-period { border: 3px solid #e65100; }
-  #expiry option.non-expired, #strategy-expiry option.non-expired,
-  #expiry:has(option.non-expired:checked), #strategy-expiry:has(option.non-expired:checked) { background: #ffe0ad; color: #422300; }
+  #expiry option.non-expired,
+  #expiry:has(option.non-expired:checked) { background: #ffe0ad; color: #422300; }
   #broker-calls-table tr.latest-call-row > td { background: #e8f5e9; }
   [hidden] { display: none !important; }
   .topbar { display: flex; align-items: end; justify-content: space-between; background: #fff; border-bottom: 1px solid #ddd; }
@@ -70,8 +117,8 @@
   #menu-toggle { min-width: 40px; font-size: 20px; border: 0; background: transparent; cursor: pointer; }
   .app-menu-options { position: absolute; right: 0; z-index: 20; min-width: 200px; padding: 4px; background: #fff; border: 1px solid #aaa; box-shadow: 0 3px 8px #0003; }
   .app-menu-options button { width: 100%; text-align: left; }
-  #download-settings-dialog { width: min(760px, calc(100vw - 24px)); max-height: min(85vh, 900px); padding: 20px; border: 1px solid #888; border-radius: 6px; }
-  #download-settings-dialog::backdrop { background: #0008; }
+  #download-settings-dialog, #builder-save-dialog { width: min(760px, calc(100vw - 24px)); max-height: min(85vh, 900px); padding: 20px; border: 1px solid #888; border-radius: 6px; }
+  #download-settings-dialog::backdrop, #builder-save-dialog::backdrop { background: #0008; }
   .settings-dialog-header, .settings-dialog-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
   .settings-dialog-header h2 { margin: 0; font-size: 18px; }
   .settings-dialog-header button { font-size: 22px; border: 0; background: transparent; }
@@ -88,11 +135,7 @@
   .settings-help [role="tooltip"] { visibility: hidden; position: absolute; z-index: 5; bottom: calc(100% + 6px); left: 0; width: min(280px, 100%); padding: 8px; background: #21374d; color: #fff; border-radius: 4px; font-size: 12px; }
   .settings-help:hover [role="tooltip"], .settings-help:focus-within [role="tooltip"] { visibility: visible; }
   #download-settings-message { color: #8a1f11; }
-  .strategy-form, .strategy-leg { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
-  .strategy-leg { margin: 8px 0; }
-  .strategy-leg { display: block; }
-  .strategy-leg-fields, .condition-rule, .condition-controls { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
-  .condition-group { margin: 8px 0 8px 16px; }
-  .strategy-form input, .strategy-leg input { max-width: 150px; }
+  .strategy-form { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
+  .strategy-form input { max-width: 150px; }
   .strategy { background: #fff; padding: 10px; }
   .strategy h2 { font-size: 15px; margin: 0 0 8px; }

@@ -13,7 +13,9 @@
 <nav class="tabs" role="tablist" aria-label="Application sections">
   <button id="tab-chain" type="button" role="tab" aria-selected="true" aria-controls="panel-chain">Option Chain Viewer</button>
   <button id="tab-download" type="button" role="tab" aria-selected="false" aria-controls="panel-download" tabindex="-1">Downloader</button>
+  <button id="tab-builder" type="button" role="tab" aria-selected="false" aria-controls="panel-builder" tabindex="-1">Strategy Builder</button>
   <button id="tab-strategy" type="button" role="tab" aria-selected="false" aria-controls="panel-strategy" tabindex="-1">Strategy Runner</button>
+  <button id="tab-regime" type="button" role="tab" aria-selected="false" aria-controls="panel-regime" tabindex="-1">Market Regime</button>
 </nav>
 <div id="app-menu" class="app-menu" hidden>
   <button id="menu-toggle" type="button" aria-label="Open menu" aria-expanded="false" aria-controls="app-menu-options">&#9776;</button>
@@ -135,41 +137,174 @@
     </div>
     </section>
   </section>
+  <section id="panel-builder" class="strategy" role="tabpanel" aria-labelledby="tab-builder" hidden>
+    <div class="builder-panel-heading">
+      <h2>Strategy Builder</h2>
+      <div class="builder-settings">
+        <button id="builder-settings-toggle" type="button" aria-label="Strategy Builder settings" aria-expanded="false" aria-controls="builder-settings-menu" title="Strategy Builder settings">&#9881;</button>
+        <div id="builder-settings-menu" class="builder-settings-menu" hidden>
+          <label class="builder-tooltip-toggle"><input id="builder-tooltips" type="checkbox"> Enable tooltips</label>
+        </div>
+      </div>
+    </div>
+    <section id="strategy-builder" class="download-section builder" aria-labelledby="builder-title">
+      <div class="builder-heading">
+        <h3 id="builder-title">Options Strategy Builder</h3>
+        <div class="strategy-form">
+          <label>Predefined strategies <select id="builder-preset" disabled></select></label>
+          <button id="builder-preset-load" type="button" disabled>Load preset</button>
+          <label>Saved strategies <select id="builder-saved" disabled></select></label>
+          <button id="builder-load" type="button" disabled>Load selected</button>
+          <button id="builder-reset" type="button" disabled>New / reset to example</button>
+          <button id="builder-edit" type="button" hidden disabled>Edit strategy</button>
+          <button id="builder-cancel-edit" type="button" hidden disabled>Cancel edits</button>
+          <button id="builder-save" type="button" disabled>Save options strategy</button>
+        </div>
+      </div>
+      <dialog id="builder-save-dialog" aria-labelledby="builder-save-dialog-title" aria-describedby="builder-save-dialog-description">
+        <div class="settings-dialog-header">
+          <h2 id="builder-save-dialog-title">Save strategy changes</h2>
+        </div>
+        <p id="builder-save-dialog-description">Overwrite the loaded strategy, or save a separate strategy with a new name.</p>
+        <label>New strategy name <input id="builder-save-copy-name" maxlength="80" required></label>
+        <p id="builder-save-error" role="status" aria-live="polite"></p>
+        <div class="settings-dialog-actions">
+          <button id="builder-save-dialog-cancel" type="button">Cancel</button>
+          <button id="builder-save-overwrite" type="button">Overwrite original</button>
+          <button id="builder-save-copy" type="button">Save as new</button>
+        </div>
+      </dialog>
+      <p>Historical simulation only. Create your own multi-leg rules; no code is required. Paper and live trading are disabled.</p>
+      <div id="builder-editor-notes">
+        <p>Presets are editable examples, not recommendations. Zero loss limits provide no loss protection; zero fees and slippage do not reflect actual costs. Review these settings before running a backtest.</p>
+        <p>Legs select strikes and enter independently. Missing data can change leg relationships or leave partial positions, and spread fills are not atomic.</p>
+        <p>The starting spread is an editable example, not trading-rule defaults from the regime plan. Original legs enter at most once per session; optional replacements have a separate limit. No margin or liquidity model is applied.</p>
+      </div>
+      <p id="builder-preset-message" role="status" aria-live="polite"></p>
+      <p id="builder-editing"></p>
+      <form id="builder-form">
+        <section id="builder-summary" aria-label="Saved strategy summary" hidden></section>
+        <fieldset id="builder-fields" disabled>
+          <legend>Strategy settings</legend>
+          <div class="strategy-form">
+            <label>Name <input id="builder-name" maxlength="80" required></label>
+            <label>Underlying <select id="builder-symbol" required></select></label>
+            <label>Candles <select id="builder-interval"><option value="1">1 minute</option><option value="5">5 minutes</option><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">60 minutes</option></select></label>
+            <label>Default expiry <select id="builder-default_expiry"><option value="nearest">Front-week</option><option value="next">Front-week + N</option><option value="month+0">Front-month</option><option value="month+N">Front-month + N</option></select></label>
+            <label hidden>Expiry offset (1 to 25) <input id="builder-expiry-offset" type="number" min="1" max="25" step="1" value="1" disabled></label>
+            <label>Exit mode <select id="builder-exit_mode"><option value="leg">Leg-wise</option><option value="overall">Overall</option><option value="hybrid">Hybrid (overall first)</option></select></label>
+            <label>After a leg exit signal <select id="builder-remaining_action"><option value="reevaluate">Re-evaluate remaining legs</option><option value="close_all">Close all remaining legs</option></select></label>
+            <label>Entry from (IST) <input id="builder-entry_time" type="time" required></label>
+            <label>Scheduled exit signal (IST) <input id="builder-exit_time" type="time" required></label>
+            <label>Daily loss limit INR (0: off) <input id="builder-daily_loss" type="number" min="0" max="1000000000" step="any" required></label>
+            <label>Daily profit target INR (0: off) <input id="builder-daily_target" type="number" min="0" max="1000000000" step="any" required></label>
+            <label>All-in fee per fill INR <input id="builder-fee_per_order" type="number" min="0" max="100000" step="any" required></label>
+            <label>Adverse slippage (bps) <input id="builder-slippage_bps" type="number" min="0" max="1000" step="any" required></label>
+          </div>
+          <h4>Overall conditions</h4>
+          <div id="builder-overall" class="builder-grid"></div>
+          <h4>Option legs</h4>
+          <div id="builder-legs"></div>
+          <button id="builder-add-leg" type="button">Add leg (maximum 8)</button>
+          <h4>Linked leg pairs</h4>
+          <p>Link two legs. Choose whether the trigger leg closes and renews the pair, or either leg closes both with or without pair renewal. Trigger-leg mode requires automatic renewal on the trigger leg; pair renewal requires individual renewal and replacement to be off.</p>
+          <div id="builder-links"></div>
+          <button id="builder-add-link" type="button">Add linked pair</button>
+          <p>Overall price/EMA/RSI use the underlying; leg indicators use that option. VWAP needs observed option volume; spot-index VWAP is unavailable. Indicators warm up from the start of each session. Missing inputs do not satisfy rules.</p>
+          <p>Use nested condition groups to combine ALL and ANY. Each group can contain up to 20 items, with 5 nested levels and 100 items per condition tree. Empty root entry groups allow entry; empty root exit groups do not trigger exits. Nested groups must contain a condition.</p>
+          <p>Hybrid evaluates overall exits before leg exits; Overall mode ignores leg exits. Scheduled exits and daily limits apply in every mode. Replacement legs enter in order after the preceding exit fills and their entry conditions match. The default maximum is 3 replacement legs per original leg; only the final leg can repeat. Close all prevents replacements.</p>
+          <p>Automatic renewal reuses the original leg's settings and conditions, selecting a fresh contract after each exit fill. Set a limit from 1 to 25 renewals per session; the original entry is not counted. Choose renewal or replacement, not both.</p>
+        </fieldset>
+        <div class="strategy-form">
+          <label>Backtest from <input id="builder-start" type="date"></label>
+          <label>Backtest to (maximum 51 days) <input id="builder-end" type="date"></label>
+          <button id="builder-run" type="submit">Run historical backtest</button>
+        </div>
+        <p>Orders fill at the next bar's observed opening price with configured slippage and fees. Allow a full bar after the exit signal before session end. Missing exit data leaves the run failed with visible exposure, not a fabricated final fill.</p>
+      </form>
+      <p id="builder-message" role="status" aria-live="polite"></p>
+    </section>
+  </section>
   <section id="panel-strategy" class="strategy" role="tabpanel" aria-labelledby="tab-strategy" hidden>
     <h2>Strategy Runner</h2>
-    <p>Run a historical mark-to-market calculation using saved candles. No orders are placed. Quantity is in units, not lots; costs and slippage are not included.</p>
-    <p>ATM, OTM and ITM selectors use the latest available underlying price and traded strikes at entry. Minutes without a closing price for every leg are omitted.</p>
-    <p>Conditional entries use a completed candle and enter on the next available candle. P&amp;L and net delta use legs already open before the signal candle. Missing inputs do not trigger a condition.</p>
-    <form id="strategy-form">
+    <section class="download-section" aria-labelledby="research-title">
+      <h3 id="research-title">Shared research runner</h3>
+      <p>Historical research only. Choose md-regime-v1 to run the Markdown regime strategy, or candle-audit to check candle delivery. Neither places orders. The Markdown strategy journals historical warm-up before the selected dates, followed by research decisions. Paper and live trading are not enabled.</p>
+      <p>Form settings apply to a new run. Resume uses the saved run's original settings. Reset does not change a running strategy or delete its journal.</p>
+      <form id="research-form" class="strategy-form">
+        <label>Research strategy <select id="research-strategy" required disabled></select></label>
+        <label>Symbol <select id="research-symbol" required disabled></select></label>
+        <label>From <input id="research-start" type="date" required></label>
+        <label>To <input id="research-end" type="date" required></label>
+        <label>Interval <select id="research-interval"><option value="1">1 minute</option><option value="5" selected>5 minutes</option><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">60 minutes</option></select></label>
+        <button id="research-start-run" type="submit" disabled>Start research run</button>
+        <button id="research-reset" type="button" disabled>Reset new-run settings</button>
+      </form>
+      <p id="research-description"></p>
       <div class="strategy-form">
-        <label>Symbol <select id="strategy-symbol" required></select></label>
-        <label>Trading day <input id="strategy-day" type="date" required></label>
-        <label>Expiry (orange: not expired) <select id="strategy-expiry" required disabled aria-describedby="strategy-expiry-note"></select></label>
-        <label>Entry time <input id="strategy-entry" type="time" value="09:15" required></label>
-        <label>End time <input id="strategy-end" type="time" value="15:30" required></label>
-        <label>Entry price <select id="strategy-price"><option value="close">Candle close</option><option value="open">Candle open</option></select></label>
+        <label>Saved run (latest 100) <select id="research-run" disabled></select></label>
+        <button id="research-refresh" type="button">Refresh runs and journal</button>
+        <button id="research-pause" type="button" disabled>Pause</button>
+        <button id="research-resume" type="button" disabled>Resume saved run</button>
       </div>
-      <h3>Option legs</h3>
-      <div id="strategy-legs"></div>
-      <button id="add-leg" type="button">Add leg</button>
-      <button id="run-strategy" type="submit" disabled>Run strategy</button>
+      <p>Resume a recovered run only after confirming that no other process owns it. Pausing finishes the current event before saving the checkpoint.</p>
+      <p id="research-message" role="status" aria-live="polite"></p>
+      <p id="research-progress" role="status" aria-live="polite"></p>
+      <p id="research-profile"></p>
+      <p id="research-simulation" role="status" aria-live="polite"></p>
+      <p id="research-regime" role="status" aria-live="polite"></p>
+      <div class="download-table" role="region" aria-label="Simulated order signals on this journal page">
+        <table id="research-orders-table"></table>
+      </div>
+      <div class="download-table" role="region" aria-label="Simulated order fills on this journal page">
+        <table id="research-fills-table"></table>
+      </div>
+      <p>Journal file: <code id="research-journal-path">Not loaded</code></p>
+      <h4>Decision journal</h4>
+      <div class="strategy-form">
+        <button id="research-previous" type="button" disabled>Previous 100 events</button>
+        <button id="research-next" type="button" disabled>Next 100 events</button>
+        <span id="research-page" role="status"></span>
+      </div>
+      <div class="download-table" role="region" aria-label="Shared runner decision journal">
+        <table id="research-journal-table"></table>
+      </div>
+    </section>
+  </section>
+  <section id="panel-regime" class="strategy" role="tabpanel" aria-labelledby="tab-regime" hidden>
+    <h2>Market Regime Replay</h2>
+    <p>Research only. No orders are placed and trading permission is not connected. Signals use experimental thresholds.</p>
+    <p>Replay uses completed underlying candles and optional futures VWAP, India VIX, and observed option-chain context.</p>
+    <p>Short final session bars are excluded. Indicator periods count bars; thresholds have not been calibrated for each interval.</p>
+    <form id="regime-form" class="strategy-form">
+      <label>Symbol <select id="regime-symbol" required></select></label>
+      <label>From <input id="regime-start" type="date" required></label>
+      <label>To <input id="regime-end" type="date" required></label>
+      <label>Interval <select id="regime-interval"><option value="1">1 minute</option><option value="5" selected>5 minutes</option><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">60 minutes</option></select></label>
+      <label>Context <select id="regime-context"><option value="all">Available optional context</option><option value="spot">Spot-only V1 (Markdown sample)</option></select></label>
+      <label>Futures expiry <select id="regime-futures-expiry"><option value="">Automatic (nearest observed)</option></select></label>
+      <label>Option expiry <select id="regime-option-expiry"><option value="">Automatic (nearest observed)</option></select></label>
+      <button id="run-regime" type="submit">Run replay</button>
+      <button id="check-regime" type="button">Check data</button>
+      <button id="saved-regime" type="button">Show saved checks</button>
+      <button id="export-regime" type="button" disabled>Download JSON</button>
     </form>
-    <p id="strategy-expiry-note" role="status" aria-live="polite"></p>
-    <template id="strategy-leg-template">
-      <div class="strategy-leg">
-        <div class="strategy-leg-fields">
-        <label>Strike or selector <input class="leg-strike" placeholder="24000 or ATM" required></label>
-        <label>Option type <select class="leg-type"><option value="CE">Call (CE)</option><option value="PE">Put (PE)</option></select></label>
-        <label>Side <select class="leg-side"><option value="buy">Buy</option><option value="sell">Sell</option></select></label>
-        <label>Quantity in units <input class="leg-quantity" type="number" min="1" step="1" value="1" required></label>
-        <button class="remove-leg" type="button">Remove leg</button>
-        </div>
-        <button class="add-leg-conditions" type="button">Add entry conditions</button>
-        <div class="leg-conditions"></div>
-      </div>
-    </template>
-    <p id="strategy-message" role="status" aria-live="polite"></p>
-    <div id="strategy-results"></div>
+    <p id="regime-expiry-message" role="status" aria-live="polite"></p>
+    <p id="regime-message" role="status" aria-live="polite"></p>
+    <h3>Daily data availability</h3>
+    <p>Partial days include usable periods. Optional data does not block replay. Saved checks may be out of date.</p>
+    <div class="download-table" role="region" aria-label="Daily strategy data availability">
+      <table id="regime-availability-table"></table>
+    </div>
+    <h3>Usable replay periods</h3>
+    <div id="regime-results" class="download-table" role="region" aria-label="Market regime replay results">
+      <table id="regime-table"></table>
+    </div>
+    <h3>Research benchmark</h3>
+    <p id="regime-benchmark-message" role="status"></p>
+    <div class="download-table" role="region" aria-label="Market regime benchmark results">
+      <table id="regime-benchmark-table"></table>
+    </div>
   </section>
 </main>
 <script>

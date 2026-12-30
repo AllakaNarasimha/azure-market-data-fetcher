@@ -1,6 +1,5 @@
 import { $, api, escapeHtml, fill, fillExpiries, fillSymbols } from "/static/shared.js";
 import { paginateTable } from "/static/data-table.js";
-import { setStrategySymbols, strategyDefaults } from "/static/strategy.js";
 
 let ticket = 0;
 let selectionTicket = 0;
@@ -22,7 +21,6 @@ export function loadSymbols() {
     const symbols = await api("symbols");
     if (mine !== selectionTicket) return;
     fillSymbols($("symbol"), symbols);
-    setStrategySymbols(symbols);
     if (!$("symbol").value) {
       dayExpiries = {};
       clearSelectors("day", "expiry", "time");
@@ -62,7 +60,6 @@ async function loadExpiries(mine, keepExpiry = "", keepTime = $("time").value) {
     $("message").textContent = "No saved option expiries are available for this day.";
     return;
   }
-  strategyDefaults();
   await loadTimes(mine, keepTime);
 }
 async function loadTimes(mine, keep = $("time").value) {

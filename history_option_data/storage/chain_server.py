@@ -17,9 +17,12 @@ import urllib.request
 import webbrowser
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
+from datetime import date, timedelta
 from functools import partial
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from time import monotonic
 from typing import Callable, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -34,6 +37,12 @@ from history_option_data.storage.option_chain_view import DEFAULT_STRIKES_EACH_S
 from history_option_data.storage.store import OptionDataStore
 from history_option_data.storage.chain_jobs import AvailabilityChecks, SelectorScans
 from history_option_data.storage.strategy_request import StrategyWindow, check_entry_price, parse_legs
+from history_option_data.storage.strategy_engine.market_api import HistoricalCandleStreams
+from history_option_data.storage.strategy_engine.runs import ResearchRuns
+from history_option_data.storage.strategy_engine.definitions import StrategyDefinitions
+from history_option_data.storage.strategy_engine.journal import ResearchJournal
+from history_option_data.storage.strategy_engine.models import MarketEvent, json_object
+from history_option_data.storage.strategy_engine.simulation import advance_simulation
 from history_option_data.symbols import to_fyers_symbol
 from schedulers.market_calendar import MarketCalendar
 from utils.env_config import EnvConfig
@@ -73,6 +82,7 @@ class ChainApi:
         lot_size: Callable[[str, str], Optional[int]] = lambda symbol, expiry: None,
         lot_size_is_today_value: Callable[[str, str], bool] = lambda symbol, expiry: False,
         expiry_discovery: Callable[[str, str, str], dict] | None = None,
+        research_journal: Path | None = None,
     ):
         self._reader, self._view, self._store, self._lot_size = reader, view, store, lot_size
         self._lot_size_is_today_value = lot_size_is_today_value
@@ -80,6 +90,11 @@ class ChainApi:
         self._queue_snapshot: list[tuple[int, str, int]] | None = None
         self._availability = AvailabilityChecks(store, expiry_discovery)
         self._selectors = SelectorScans(store)
+        self._research_streams = HistoricalCandleStreams(reader.underlying_dir, store.root)
+        self._research_runs = ResearchRuns(research_journal if research_journal is not None
+                                           else store.root / ".strategy_research.sqlite")
+        self._execution_journal = None
+        self._strategy_definitions = StrategyDefinitions(self._research_runs.path)
 
     def refresh_if_changed(self) -> None:
         if self.queue is None:
@@ -103,6 +118,7 @@ class ChainApi:
         settings = load_download_settings()
         return {"service": "option-chain-viewer", "strategy_conditions": True, "store": str(self._store.root.resolve()),
                 "underlying": str(underlying.resolve()) if underlying else None,
+                "research_journal": str(self._research_runs.path.resolve()),
                 "download": {name: settings[name] for name in ("retry_missing_greeks", "force_retry_missing_greeks")}}
 
     def download_settings(self) -> dict:
@@ -136,8 +152,68 @@ class ChainApi:
         return self._availability.poll(underlying, to_fyers_symbol(symbol), start, end, local, int(greek_strikes_each_side))
 
     def close(self) -> None:
+        self._research_runs.close()
         self._availability.close()
         self._selectors.close()
+        self._research_streams.close()
+
+    def research_stream(self, symbol: str, start: str, end: str, interval: str = "5",
+                        kind: str = "historical_candles", configuration: dict | None = None) -> dict:
+        symbol, start, end = validate_request(symbol, start, end)
+        if interval not in ("1", "5", "15", "30", "60"):
+            raise ValueError("Interval must be 1, 5, 15, 30, or 60 minutes")
+        if (date.fromisoformat(end) - date.fromisoformat(start)).days > 365:
+            raise ValueError("Research streams are limited to 366 calendar days")
+        if kind == "historical_options" and (date.fromisoformat(end) - date.fromisoformat(start)).days > 50:
+            raise ValueError("Option backtests are limited to 51 calendar days")
+        return self._research_streams.create(to_fyers_symbol(symbol), start, end, int(interval), kind, configuration)
+
+    def strategy_definitions(self) -> dict:
+        return self._strategy_definitions.list()
+
+    def save_strategy_definition(self, **body) -> dict:
+        return self._strategy_definitions.save(**body)
+
+    def start_builder_run(self, server_url: str, **body) -> dict:
+        return self._research_runs.start_builder(server_url, **body)
+
+    def research_execution(self, run_id: str, stream_id: str, after: str) -> dict:
+        if not self._research_runs.path.exists():
+            raise ValueError("No saved run for execution")
+        if self._execution_journal is None:
+            # Opening the journal creates its schema, so it is opened once and reused for every bar.
+            self._execution_journal = ResearchJournal(self._research_runs.path)
+        journal = self._execution_journal
+        profile = journal.snapshot(run_id)["profile"]
+        if profile["source"] != self._research_streams.source(stream_id):
+            raise ValueError("Execution stream does not match the saved run")
+        result = self._research_streams.poll(stream_id, after)
+        if result["status"] != "event":
+            raise ValueError("Execution requires the next completed market event")
+        event = MarketEvent.from_dict(result["event"])
+        snapshot = journal.execute(run_id, result["source_id"], event,
+                                   lambda previous, orders, config: advance_simulation(event, previous, orders, config))
+        prepared = MarketEvent(event.sequence, event.event_id, event.as_of, event.kind,
+                               json_object({**event.data, "execution": snapshot}))
+        return {"event": prepared.to_dict()}
+
+    def research_stream_event(self, stream_id: str, after: str = "0") -> dict:
+        return self._research_streams.poll(stream_id, after)
+
+    def close_research_stream(self, stream_id: str) -> dict:
+        return self._research_streams.release(stream_id)
+
+    def research_runs(self) -> dict:
+        return self._research_runs.list()
+
+    def research_run(self, run_id: str, after: str = "0", limit: str = "100") -> dict:
+        return self._research_runs.report(run_id, after, limit)
+
+    def start_research_run(self, server_url: str, **settings) -> dict:
+        return self._research_runs.start(server_url, **settings)
+
+    def control_research_run(self, server_url: str, run_id: str, action: str) -> dict:
+        return self._research_runs.control(server_url, run_id, action)
 
     def jobs(self) -> list[dict]:
         if self.queue is None:
@@ -181,6 +257,113 @@ class ChainApi:
     def download_symbols(self) -> list[str]:
         configured = {to_fyers_symbol(symbol.upper()) for symbol in EnvConfig.watchlist_symbols()}
         return _ordered_symbols(configured | self._saved_symbols())
+
+    def market_regime_symbols(self) -> list[str]:
+        underlying = self._reader.underlying_dir
+        symbols = set(self.download_symbols())
+        if underlying is not None:
+            for folder in underlying.glob("symbol=*"):
+                if any((folder / "interval=1").glob("year=*/month=*/part-*.parquet")):
+                    symbols.add(unquote(folder.name.removeprefix("symbol=")))
+        return _ordered_symbols(symbols)
+
+    def market_regime_expiries(self, symbol: str, start: str, end: str) -> dict:
+        symbol, start, end = validate_request(symbol, start, end)
+        first, last = date.fromisoformat(start), date.fromisoformat(end)
+        if (last - first).days > 365:
+            raise ValueError("Market regime replay is limited to 366 calendar days")
+        from history_option_data.storage.market_regime.derivative_adapter import HistoricalDerivativeAdapter
+
+        return HistoricalDerivativeAdapter(self._store, to_fyers_symbol(symbol)).available_expiries(first, last)
+
+    def market_regime(self, symbol: str, start: str, end: str, interval: str = "5", mode: str = "run",
+                      futures_expiry: str = "", option_expiry: str = "", spot_only: str = "0") -> dict:
+        symbol, start, end = validate_request(symbol, start, end)
+        if interval not in ("1", "5", "15", "30", "60"):
+            raise ValueError("Interval must be 1, 5, 15, 30, or 60 minutes")
+        if mode not in ("run", "check", "saved"):
+            raise ValueError("Invalid market regime mode")
+        if spot_only not in ("0", "1"):
+            raise ValueError("spot_only must be 0 or 1")
+        if spot_only == "1" and (futures_expiry or option_expiry):
+            raise ValueError("Spot-only replay cannot select derivative expiries")
+        for value in (futures_expiry, option_expiry):
+            if value:
+                try:
+                    parsed = date.fromisoformat(value)
+                except ValueError:
+                    raise ValueError("Expiry dates must use YYYY-MM-DD") from None
+                if parsed.isoformat() != value:
+                    raise ValueError("Expiry dates must use YYYY-MM-DD")
+        minutes = int(interval)
+        first, last = date.fromisoformat(start), date.fromisoformat(end)
+        if (last - first).days > 365:
+            raise ValueError("Market regime replay is limited to 366 calendar days")
+        if self._reader.underlying_dir is None:
+            raise ValueError("Underlying data directory is not configured")
+        try:
+            from history_option_data.storage.market_regime.context import VixContext
+            from history_option_data.storage.market_regime.benchmark import RegimeBenchmark
+            from history_option_data.storage.market_regime.derivative_adapter import HistoricalDerivativeAdapter
+            from history_option_data.storage.market_regime.derivative_context import FuturesVwapContext, OptionInterestContext
+            from history_option_data.storage.market_regime.data_adapter import HistoricalCandleAdapter, HistoricalCandlesNotFound
+            from history_option_data.storage.market_regime.replay import MarketRegimeReplay
+            from history_option_data.storage.strategy_availability import StrategyAvailabilityStore
+        except ModuleNotFoundError as error:
+            if error.name == "tradingview_indicators":
+                raise ValueError("Install the local requirements to use market regime replay") from error
+            raise
+        symbol = to_fyers_symbol(symbol)
+        engine = MarketRegimeReplay()
+        profile = {"version": 2, "interval": minutes, "config": asdict(engine.config),
+                   "requirements": engine.availability.definitions(),
+                   "underlying": str(self._reader.underlying_dir.resolve()),
+                   "futures_expiry": futures_expiry or None, "option_expiry": option_expiry or None}
+        if spot_only == "1":
+            profile["spot_only"] = True
+        availability_store = StrategyAvailabilityStore(self._store.root)
+        if mode == "saved":
+            days = availability_store.load("market_regime", symbol, profile, start, end)
+            return {"symbol": symbol, "start": start, "end": end, "interval": minutes, "rows": [],
+                    "availability": {"source": "saved", "requirements": profile["requirements"], "days": days}}
+        warmup_sessions = math.ceil(engine.config.warmup_bars / (375 // minutes))
+        history_start = first - timedelta(days=max(30, 3 * warmup_sessions + 7))
+        adapter = HistoricalCandleAdapter(self._reader.underlying_dir)
+        try:
+            frame = adapter.read(symbol, history_start, last)
+        except HistoricalCandlesNotFound:
+            import pandas as pd
+
+            frame = pd.DataFrame({"datetime": pd.Series(dtype="datetime64[ns]"),
+                                  **{name: pd.Series(dtype="float64") for name in ("open", "high", "low", "close")}})
+        context, futures, options = None, None, None
+        if spot_only == "0":
+            try:
+                vix_data = adapter.read("NSE:INDIAVIX-INDEX", first - timedelta(days=400), last)
+            except HistoricalCandlesNotFound:
+                vix_data = None
+            context = VixContext(vix_data, engine.config.vix_lookback, engine.config.vix_max_lag_seconds) if vix_data is not None else None
+            derivatives = HistoricalDerivativeAdapter(self._store, symbol)
+            futures = FuturesVwapContext(derivatives.futures(history_start, last, futures_expiry or None))
+            options = OptionInterestContext(derivatives.options(first, last, minutes, option_expiry or None), minutes)
+        periods = engine.run(frame, symbol, history_start, first, last, context, minutes,
+                             check_only=mode == "check", include_invalid=True, futures=futures, options=options)
+        if mode == "check":
+            assessments = [(row["as_of"], row["assessment"]) for row in periods]
+            rows = []
+        else:
+            assessments = [(row["as_of"], {"valid": row["data_quality"]["core_valid"],
+                                           "checks": row["data_quality"]["requirements"]}) for row in periods]
+            rows = [row for row in periods if row["data_quality"]["core_valid"]]
+        days = engine.availability.summarize(assessments)
+        checked_at = availability_store.save("market_regime", symbol, profile, days)
+        benchmark = None if mode == "check" else RegimeBenchmark().build(
+            periods, engine.aggregator.aggregate(frame, first, last, 1), days, minutes,
+        )
+        return {"symbol": symbol, "start": start, "end": end, "interval": minutes, "rows": rows,
+                "availability": {"source": "fresh", "checked_at": checked_at,
+                                 "requirements": profile["requirements"], "days": days},
+                "benchmark": benchmark}
 
     def expiries(self, symbol: str) -> list[str]:
         """Saved expiries that have IV and Greeks, which the chain needs."""
@@ -239,6 +422,13 @@ def make_handler(api: ChainApi):
         "/api/retry-details": api.retry_details,
         "/api/download-symbols": api.download_symbols, "/api/holidays": api.holidays,
         "/api/contract-events": api.contract_events,
+        "/api/market-regime": api.market_regime,
+        "/api/market-regime-symbols": api.market_regime_symbols,
+        "/api/market-regime-expiries": api.market_regime_expiries,
+        "/api/research-stream-event": api.research_stream_event,
+        "/api/research-runs": api.research_runs,
+        "/api/research-run": api.research_run,
+        "/api/strategy-definitions": api.strategy_definitions,
     }
 
     class Handler(BaseHTTPRequestHandler):
@@ -273,6 +463,8 @@ def make_handler(api: ChainApi):
         def do_POST(self):
             host = f"127.0.0.1:{self.server.server_port}"
             if not self._valid_host() or self.headers.get("Origin") != f"http://{host}":
+                # Unread request bytes can reset the rejection response on Windows.
+                self._drain_rejected_body()
                 return self._send_json(403, {"error": "Invalid origin"})
             if self.headers.get_content_type() != "application/json" or self.headers.get("Transfer-Encoding"):
                 return self._send_json(400, {"error": "Expected JSON"})
@@ -280,6 +472,7 @@ def make_handler(api: ChainApi):
                 length = int(self.headers.get("Content-Length", "0"))
                 parts = urlparse(self.path).path.strip("/").split("/")
                 limit = (4 * 1024 * 1024 if parts in (["api", "contract-events"], ["api", "retry-details"]) else
+                         65536 if parts in (["api", "strategy-definitions"], ["api", "strategy-backtests"]) else
                          16384 if parts == ["api", "strategy"] else 4096)
                 if not 0 < length <= limit:
                     raise ValueError("Invalid request length")
@@ -296,12 +489,25 @@ def make_handler(api: ChainApi):
                 logging.exception("Option download request failed")
                 self._send_json(500, {"error": "Server error; see server log"})
 
-        @staticmethod
-        def _post_result(parts: list[str], body: dict):
+        def _post_result(self, parts: list[str], body: dict):
             """The JSON answer of a POST route, or None when the path is unknown."""
             if parts == ["api", "strategy"]:
                 api.refresh_if_changed()
                 return api.strategy(**body)
+            if parts == ["api", "strategy-definitions"]:
+                return api.save_strategy_definition(**body)
+            if parts == ["api", "strategy-backtests"]:
+                return api.start_builder_run(f"http://127.0.0.1:{self.server.server_port}", **body)
+            if parts == ["api", "research-execution"]:
+                return api.research_execution(**body)
+            if parts == ["api", "research-streams"]:
+                return api.research_stream(**body)
+            if parts == ["api", "research-streams", "close"]:
+                return api.close_research_stream(**body)
+            if parts == ["api", "research-runs"]:
+                return api.start_research_run(f"http://127.0.0.1:{self.server.server_port}", **body)
+            if parts == ["api", "research-runs", "control"]:
+                return api.control_research_run(f"http://127.0.0.1:{self.server.server_port}", **body)
             if parts == ["api", "contract-events"]:
                 return api.contract_events(**body)
             if parts == ["api", "retry-details"]:
@@ -323,6 +529,26 @@ def make_handler(api: ChainApi):
 
         def _valid_host(self) -> bool:
             return self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
+
+        def _drain_rejected_body(self) -> None:
+            length = self.headers.get("Content-Length", "")
+            if (self.headers.get("Transfer-Encoding") or not length.isascii() or not length.isdecimal()
+                    or len(length) > 7 or int(length) > 4 * 1024 * 1024):
+                return
+            remaining = int(length)
+            deadline = monotonic() + 0.2
+            original_timeout = self.connection.gettimeout()
+            try:
+                while remaining and (wait := deadline - monotonic()) > 0:
+                    self.connection.settimeout(wait)
+                    chunk = self.rfile.read1(min(remaining, 8192))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            except (TimeoutError, ConnectionError) as error:
+                logging.warning("Could not drain rejected request body: %s", error)
+            finally:
+                self.connection.settimeout(original_timeout)
 
         def _send_json(self, status: int, value) -> None:
             self._send(status, json.dumps(value, default=_plain).encode("utf-8"), "application/json")
@@ -360,14 +586,15 @@ def _data_paths(store_dir=None, underlying_dir=None) -> tuple[Path, Path]:
     return Path(store_dir), Path(underlying_dir)
 
 
-def build_api(store_dir=None, underlying_dir=None) -> ChainApi:
+def build_api(store_dir=None, underlying_dir=None, research_journal: Path | None = None) -> ChainApi:
     from local_runner.run_local import discover_availability_expiries
 
     store_dir, underlying_dir = _data_paths(store_dir, underlying_dir)
     store = OptionDataStore(store_dir)
     reader = OptionDataReader(store, underlying_dir)
     return ChainApi(reader, OptionChainView(reader), store, fyers_lot_size, lot_size_is_today_value,
-                    expiry_discovery=lambda symbol, start, end: discover_availability_expiries(store, symbol, start, end))
+                    expiry_discovery=lambda symbol, start, end: discover_availability_expiries(store, symbol, start, end),
+                    research_journal=research_journal)
 
 
 def is_running(port: int) -> bool:
@@ -379,7 +606,8 @@ def is_running(port: int) -> bool:
         return False
 
 
-def serve(store_dir=None, underlying_dir=None, port: int = DEFAULT_PORT, open_browser: bool = True) -> None:
+def serve(store_dir=None, underlying_dir=None, port: int = DEFAULT_PORT, open_browser: bool = True,
+          research_journal: Path | None = None) -> None:
     store_dir, underlying_dir = _data_paths(store_dir, underlying_dir)
     url = f"http://127.0.0.1:{port}/"
     if is_running(port):
@@ -390,6 +618,8 @@ def serve(store_dir=None, underlying_dir=None, port: int = DEFAULT_PORT, open_br
             raise RuntimeError(f"Cannot verify the configuration of the server at {url}") from None
         expected = {"service": "option-chain-viewer", "store": str(Path(store_dir).resolve()),
                     "underlying": str(Path(underlying_dir).resolve())}
+        if research_journal is not None:
+            expected["research_journal"] = str(research_journal.resolve())
         if any(config.get(key) != value for key, value in expected.items()):
             raise RuntimeError(f"The server at {url} uses different or unverifiable data paths")
         print(f"Option chain viewer is already running at {url}")
@@ -399,7 +629,7 @@ def serve(store_dir=None, underlying_dir=None, port: int = DEFAULT_PORT, open_br
     from local_runner.option_download import run_download
     from brokers.fyers_rate_limit import load_settings
 
-    api = build_api(store_dir, underlying_dir)
+    api = build_api(store_dir, underlying_dir, research_journal)
     try:
         server = HTTPServer(("127.0.0.1", port), make_handler(api))
         try:
@@ -435,5 +665,6 @@ if __name__ == "__main__":
     parser.add_argument("--underlying", type=Path)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--research-journal", type=Path, help="Local SQLite journal file for UI research runs")
     options = parser.parse_args()
-    serve(options.store, options.underlying, options.port, not options.no_browser)
+    serve(options.store, options.underlying, options.port, not options.no_browser, options.research_journal)

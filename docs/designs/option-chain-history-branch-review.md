@@ -11,6 +11,9 @@
 
 Branch `option-data-fetcher` adds a local research tool (download, read and view expired option-chain data) and a few edits to code that also runs in the deployed Azure Function App. This document is a review of that branch: what changed, which changes reach Azure, what was fixed, and what is still open. It is not a design for new work; the lot-size design is described in `docs/option-chain-history.md`.
 
+For later changes and their review, see the [2026-12-30 drift report](../reports/2026-12-30_DRIFT_REPORT.md)
+and the current [storage README](../../history_option_data/storage/README.md).
+
 **Reaches Azure** (details in the Change Inventory, section D):
 
 *   Fyers history is requested in 100-day windows.

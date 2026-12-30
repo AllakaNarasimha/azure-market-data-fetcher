@@ -53,8 +53,7 @@ test("option chain keeps its page and cell styling when the minute changes", asy
   try {
     let source = readFileSync(new URL("../chain.js", import.meta.url), "utf8");
     source = source.replace('"/static/shared.js"', `"${sharedMock}"`)
-      .replace('"/static/data-table.js"', `"${dataTableUrl}"`)
-      .replace('"/static/strategy.js"', `"${moduleUrl("export const setStrategySymbols = () => {}; export const strategyDefaults = () => {};")}"`);
+      .replace('"/static/data-table.js"', `"${dataTableUrl}"`);
     const { loadSymbols } = await import(`${moduleUrl(source)}#paginated-chain`);
     await loadSymbols();
     assert.ok(document.querySelector('#chain .table-scroll[role="region"][aria-label="Option chain"] .fixed-table-container[tabindex="0"]'));
@@ -81,36 +80,18 @@ test("option chain keeps its page and cell styling when the minute changes", asy
   }
 });
 
-test("strategy results paginate both tables and retain escaped text", async () => {
+test("builder and runner tabs separate strategy editing from research results", () => {
   const dom = setup();
-  globalThis.viewerTableTest = {
-    api: async () => ({ strategy_conditions: true }),
-    post: async () => ({
-      rows: Array.from({ length: 125 }, (_, index) => ({ datetime: `2020-01-02T09:${String(index).padStart(2, "0")}`, pnl: index })),
-      entries: Array.from({ length: 105 }, (_, index) => ({ status: index === 104 ? "<img src=x>" : "entered",
-        strike: 100, signal: null, entry: null, missing_minutes: 0 })),
-    }),
-  };
   try {
-    let source = readFileSync(new URL("../strategy.js", import.meta.url), "utf8");
-    source = source.replace('"/static/shared.js"', `"${sharedMock}"`)
-      .replace('"/static/data-table.js"', `"${dataTableUrl}"`);
-    await import(`${moduleUrl(source)}#paginated-strategy`);
-    await document.getElementById("strategy-form").onsubmit({ preventDefault() {} });
-    const tables = [...document.querySelectorAll("#strategy-results .fixed-table-body > table")]
-      .map(element => window.jQuery(element));
-    assert.equal(tables.length, 2);
-    assert.ok(document.querySelector('#strategy-results .table-scroll[aria-label="Strategy P&L"] .fixed-table-container[tabindex="0"]'));
-    assert.ok(document.querySelector('#strategy-results .table-scroll[aria-label="Strategy entries"] .fixed-table-container[tabindex="0"]'));
-    for (const table of tables) {
-      assert.equal(table.bootstrapTable("getOptions").pagination, true);
-      assert.equal(table.find("tbody tr").length, 100);
-      table.bootstrapTable("selectPage", 2);
-    }
-    assert.equal(tables[0].find("tbody tr").length, 25);
-    assert.equal(tables[1].find("tbody tr").length, 5);
-    assert.equal(document.querySelector("#strategy-results tbody img"), null);
-    assert.match(tables[1].find("tbody").text(), /<img src=x>/);
+    const panel = document.getElementById("panel-strategy");
+    const builder = document.getElementById("panel-builder");
+    assert.ok(builder.querySelector("#builder-form"));
+    assert.equal(builder.querySelector("#research-form"), null);
+    assert.equal(panel.querySelector("#builder-form"), null);
+    assert.ok(panel.querySelector("#research-form"));
+    assert.equal(panel.querySelector("#strategy-form"), null);
+    assert.equal(panel.querySelector("#strategy-leg-template"), null);
+    assert.doesNotMatch(panel.textContent, /Legacy option mark-to-market simulator/);
   } finally {
     cleanup(dom);
   }

@@ -1,2 +1,3 @@
 azure-data-toolkit @ git+https://github.com/AllakaNarasimha/azure-data-toolkit.git@main
 duckdb==2.0.1
+tradingview-indicators==0.1.3.0

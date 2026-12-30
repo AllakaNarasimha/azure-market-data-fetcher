@@ -13,6 +13,12 @@ _COMPARISONS = {
 _METRICS = {"time", "pnl", "pnl_percent", "leg_delta", "net_delta", "pcr"}
 
 
+def compare_values(comparison: str, left, right) -> bool | None:
+    if left is None or right is None:
+        return None
+    return _COMPARISONS[comparison](left, right)
+
+
 def validate_conditions(node: dict, depth: int = 0) -> None:
     if not isinstance(node, dict) or depth > 5:
         raise ValueError("Invalid entry condition group")
@@ -55,7 +61,7 @@ def _evaluate(node: dict, values: dict) -> bool | None:
         value = None if value is None or not denominator else value * 100 / denominator
     if value is None:
         return None
-    return _COMPARISONS[node["comparison"]](value, node["value"])
+    return compare_values(node["comparison"], value, node["value"])
 
 
 def run_conditional_strategy(reader, symbol: str, expiry: str, positions: list, conditions: list,

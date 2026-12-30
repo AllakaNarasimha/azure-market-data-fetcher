@@ -1,6 +1,7 @@
 import pandas as pd
 import pytest
 
+from history_option_data.storage import strategy_request
 from history_option_data.storage.strike_selector import StrikeSelector
 
 STRIKES = [23900, 24000, 24100, 24200, 24300]
@@ -54,6 +55,42 @@ def test_delta_selector_matches_the_absolute_delta_and_skips_missing_values():
     assert StrikeSelector.parse("delta 0.3").pick_by_delta("PE", chain) == 24100
     with pytest.raises(ValueError, match="no delta"):
         StrikeSelector.parse("DELTA=0.3").pick_by_delta("CE", chain.assign(ce_delta=None))
+
+
+def test_signed_delta_selector_distinguishes_negative_values_and_preserves_legacy_absolute_matching():
+    chain = pd.DataFrame({"strike": [100, 110], "pe_delta": [-0.5, 0.5]})
+    assert StrikeSelector.parse("SIGNED_DELTA=-0.5").pick_by_delta("PE", chain) == 100
+    assert StrikeSelector.parse("SIGNED_DELTA=+0.5").pick_by_delta("PE", chain) == 110
+    assert StrikeSelector.parse("DELTA=0.5").pick_by_delta("PE", chain) == 100
+
+
+def test_premium_selector_uses_closest_quote_and_breaks_ties_by_lower_strike():
+    chain = pd.DataFrame({"strike": [110, 90, 100], "ce_close": [60, 40, None]})
+    assert StrikeSelector.parse("PREMIUM=50").pick_by_premium("CE", chain) == 90
+    with pytest.raises(ValueError, match="no option premium"):
+        StrikeSelector.parse("PREMIUM=50").pick_by_premium("CE", chain.assign(ce_close=None))
+
+
+def test_signed_delta_selector_breaks_ties_by_lower_strike_and_ignores_invalid_quotes():
+    chain = pd.DataFrame({"strike": [110, 90, 100, 120], "pe_delta": [-0.5, -0.5, float("inf"), None]})
+    assert StrikeSelector.parse("SIGNED_DELTA=-0.5").pick_by_delta("PE", chain) == 90
+    with pytest.raises(ValueError, match="no delta"):
+        StrikeSelector.parse("SIGNED_DELTA=-0.5").pick_by_delta("PE", chain.assign(pe_delta=float("inf")))
+
+
+def test_premium_selector_ignores_nonfinite_and_nonpositive_quotes():
+    chain = pd.DataFrame({"strike": [90, 100, 110, 120], "ce_close": [float("inf"), 0, -1, 55]})
+    assert StrikeSelector.parse("PREMIUM=50").pick_by_premium("CE", chain) == 120
+    with pytest.raises(ValueError, match="no option premium"):
+        StrikeSelector.parse("PREMIUM=50").pick_by_premium("CE", chain.assign(ce_close=float("inf")))
+
+
+def test_premium_selector_is_not_silently_treated_as_atm():
+    selector = StrikeSelector.parse("PREMIUM=50")
+    with pytest.raises(ValueError, match="pick_by_premium"):
+        selector.pick("CE", [90, 100, 110], 100)
+    with pytest.raises(ValueError, match="Premium-based"):
+        strategy_request._parse_strike("PREMIUM=50")
 
 
 @pytest.mark.parametrize("text", ["ATM+", "ATM + ", "ATM + 1 2", "OTM 1.5", "DELTA=1.5", "DELTA=0", "wing"])

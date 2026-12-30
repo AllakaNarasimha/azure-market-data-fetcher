@@ -69,4 +69,6 @@ def _parse_strike(strike: Any):
     selector = StrikeSelector.parse(strike)
     if selector.needs_delta:
         raise ValueError("Delta-based strike selection is not supported in the strategy runner")
+    if selector.needs_premium:
+        raise ValueError("Premium-based strike selection is not supported in the strategy runner")
     return selector

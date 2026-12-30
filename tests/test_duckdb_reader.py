@@ -77,6 +77,105 @@ def test_spot_is_the_last_close_at_or_before_the_time(reader):
     assert reader.spot(SYMBOL, "2026-12-07 09:00") is None
 
 
+def test_market_regime_expiry_choices_require_saved_candles_in_range(reader, store, monkeypatch):
+    from history_option_data.storage import chain_server
+
+    monkeypatch.setattr(chain_server, "validate_request", lambda symbol, start, end: (symbol, start, end))
+    for expiry, contract in (("2026-12-15", "NSE:NIFTY26D1524000CE"),
+                             ("2027-04-30", "NSE:NIFTY27APR24000CE")):
+        store.save_candles(SYMBOL, expiry, contract, _contract_response(contract, 100, 1000))
+    api = ChainApi(reader, OptionChainView(reader), store)
+    try:
+        choices = api.market_regime_expiries(SYMBOL, "2026-12-07", "2026-12-07")
+        assert choices == {"futures": [EXPIRY], "options": [EXPIRY, "2026-12-15"]}
+        assert api.market_regime_expiries(SYMBOL, "2026-12-01", "2026-12-01") == {
+            "futures": [], "options": [],
+        }
+        assert api.market_regime_expiries(SYMBOL, "2026-12-09", "2026-12-09") == {
+            "futures": [], "options": [],
+        }
+    finally:
+        api.close()
+
+
+def test_market_regime_api_replays_saved_candles_without_trading(reader, store, monkeypatch):
+    pytest.importorskip("tradingview_indicators")
+    from history_option_data.storage import chain_server
+
+    folder = symbol_folder(reader.underlying_dir, SYMBOL) / "interval=1" / "year=2026" / "month=12"
+    pd.DataFrame({
+        "_datetime": pd.to_datetime(MINUTES),
+        "open": SPOTS, "high": SPOTS, "low": SPOTS, "close": SPOTS,
+    }).to_parquet(folder / "part-0.parquet")
+    monkeypatch.setattr(chain_server, "validate_request", lambda symbol, start, end: (symbol, start, end))
+    api = ChainApi(reader, OptionChainView(reader), store)
+    try:
+        monkeypatch.setattr(api, "download_symbols", lambda: [])
+        assert SYMBOL in api.market_regime_symbols()
+        result = api.market_regime(SYMBOL, "2026-12-07", "2026-12-07")
+
+        assert result["rows"] == []
+        assert result["availability"]["days"][0]["status"] == "unavailable"
+        assert result["availability"]["days"][0]["skipped"] == 75
+        json.dumps(result, allow_nan=False)
+        hourly = api.market_regime(SYMBOL, "2026-12-07", "2026-12-07", interval="60")
+        assert hourly["interval"] == 60
+        assert hourly["availability"]["days"][0]["skipped"] == 6
+        with pytest.raises(ValueError, match="Interval must"):
+            api.market_regime(SYMBOL, "2026-12-07", "2026-12-07", interval="7")
+    finally:
+        api.close()
+
+
+def test_market_regime_refreshes_saved_partial_checks_and_skips_invalid_periods(reader, store, monkeypatch):
+    pytest.importorskip("tradingview_indicators")
+    from history_option_data.storage import chain_server
+
+    folder = symbol_folder(reader.underlying_dir, SYMBOL) / "interval=1" / "year=2026" / "month=12"
+    times = pd.DatetimeIndex([])
+    for day in ("2026-12-21", "2026-12-22", "2026-12-23"):
+        times = times.append(pd.date_range(f"{day} 09:15", periods=375, freq="min"))
+    close = pd.Series(range(len(times)), dtype="float64") * 0.1 + 20000
+    complete = pd.DataFrame({"_datetime": times, "open": close, "high": close + 2,
+                             "low": close - 2, "close": close + 0.5})
+    complete[complete["_datetime"] != pd.Timestamp("2026-12-23 12:01")].to_parquet(folder / "part-0.parquet")
+    monkeypatch.setattr(chain_server, "validate_request", lambda symbol, start, end: (symbol, start, end))
+    api = ChainApi(reader, OptionChainView(reader), store)
+    try:
+        result = api.market_regime(SYMBOL, "2026-12-23", "2026-12-23")
+        day = result["availability"]["days"][0]
+        assert day["status"] == "partial"
+        assert len(result["rows"]) == day["usable"]
+        assert all(row["data_quality"]["core_valid"] for row in result["rows"])
+        assert "12:01" in day["missing_required"][0]["examples"][0]
+        assert any(item["key"] == "vix" for item in day["missing_optional"])
+
+        saved = api.market_regime(SYMBOL, "2026-12-23", "2026-12-23", mode="saved")
+        assert saved["availability"]["days"][0]["status"] == "partial"
+        complete.to_parquet(folder / "part-0.parquet")
+        checked = api.market_regime(SYMBOL, "2026-12-23", "2026-12-23", mode="check")
+        assert checked["rows"] == []
+        assert checked["availability"]["days"][0]["status"] == "available"
+        saved = api.market_regime(SYMBOL, "2026-12-23", "2026-12-23", mode="saved")
+        assert saved["availability"]["days"][0]["status"] == "available"
+    finally:
+        api.close()
+
+
+def test_market_regime_reports_missing_symbol_history(reader, store, monkeypatch):
+    pytest.importorskip("tradingview_indicators")
+    from history_option_data.storage import chain_server
+
+    monkeypatch.setattr(chain_server, "validate_request", lambda symbol, start, end: (symbol, start, end))
+    api = ChainApi(reader, OptionChainView(reader), store)
+    try:
+        result = api.market_regime("NSE:MISSING-EQ", "2026-12-23", "2026-12-23", mode="check")
+        assert result["availability"]["days"][0]["status"] == "unavailable"
+        assert result["availability"]["days"][0]["missing_required"][0]["key"] == "candle"
+    finally:
+        api.close()
+
+
 def test_option_chain_has_one_row_per_strike_with_the_last_values_at_the_time(reader):
     chain = reader.chain_snapshot(SYMBOL, EXPIRY, "2026-12-07 09:16")
 
@@ -495,10 +594,12 @@ def test_viewer_serves_page_with_its_static_files(reader, store, tmp_path, monke
             page = response.read().decode("utf-8")
         assert 'href="/static/style.css"' in page
         assert '<script type="module" src="/static/main.js"' in page
-        assert 'id="download-form"' in page and 'id="strategy-form"' in page
+        assert 'id="download-form"' in page and 'id="builder-form"' in page and 'id="research-form"' in page
+        assert 'id="strategy-form"' not in page
         assert 'id="expiry-plan-table"' in page
         assert 'id="expiry-status"' not in page
-        modules = ("main.js", "shared.js", "chain.js", "downloader.js", "download-tables.js", "expiry-plan.js", "strategy.js")
+        modules = ("main.js", "shared.js", "chain.js", "downloader.js", "download-tables.js", "expiry-plan.js",
+                   "strategy-builder.js", "research-runner.js")
         for name, content_type in (("style.css", "text/css"), *((module, "text/javascript") for module in modules)):
             with urllib.request.urlopen(f"{base}/static/{name}", timeout=2) as response:
                 assert response.headers.get_content_type() == content_type

@@ -1,10 +1,11 @@
 import { $, api, post } from "/static/shared.js";
 import { fail, loadSymbols } from "/static/chain.js";
 import { applyDownloadSettings, downloadError, loadDownloadSymbols, loadHolidays, refreshJobs } from "/static/downloader.js";
-import { strategyDefaults } from "/static/strategy.js";
 import { initDownloadSettings } from "/static/download-settings.js";
 
 const tabs = [...document.querySelectorAll('[role="tab"]')];
+let researchModule;
+let pendingResearchRun;
 
 function selectTab(tab, focus = false) {
   tabs.forEach(item => {
@@ -18,7 +19,36 @@ function selectTab(tab, focus = false) {
     $("app-menu-options").hidden = true;
     $("menu-toggle").setAttribute("aria-expanded", "false");
   }
-  if (tab.id === "tab-strategy") strategyDefaults();
+  if (tab.id === "tab-strategy") {
+    import("/static/research-runner.js").then(module => {
+      researchModule = module;
+      if (!$("panel-strategy").hidden) {
+        if (pendingResearchRun) {
+          module.showResearchRun(pendingResearchRun);
+          pendingResearchRun = null;
+        } else module.initResearch();
+      }
+    }).catch(error => {
+      $("research-message").textContent =
+        `Unable to load shared runner: ${error.message}. Restart the viewer after active downloads finish.`;
+    });
+  } else researchModule?.suspendResearch();
+  if (tab.id === "tab-builder") {
+    import("/static/strategy-builder.js").then(builder => {
+      if (!$("panel-builder").hidden) builder.initBuilder(id => {
+        pendingResearchRun = id;
+        selectTab($("tab-strategy"), true);
+      });
+    }).catch(error => {
+      $("builder-message").textContent =
+        `Unable to load builder: ${error.message}. Restart the viewer after active downloads finish.`;
+    });
+  }
+  if (tab.id === "tab-regime") {
+    import("/static/regime.js").then(module => module.initRegime()).catch(() => {
+      $("regime-message").textContent = "Restart the viewer after active downloads finish to use market regime replay.";
+    });
+  }
   if (focus) tab.focus();
 }
 tabs.forEach((tab, index) => {

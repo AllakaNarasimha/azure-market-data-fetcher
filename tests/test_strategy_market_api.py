@@ -1,0 +1,934 @@
+import json
+import multiprocessing
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from functools import partial
+from http.server import HTTPServer
+from pathlib import Path
+
+import duckdb
+import pandas as pd
+import pytest
+
+from history_option_data.storage.chain_server import ChainApi, make_handler
+from history_option_data.storage.duckdb_reader import OptionDataReader
+from history_option_data.storage.layout import symbol_folder
+from history_option_data.storage.option_chain_view import OptionChainView
+from history_option_data.storage.store import OptionDataStore
+from history_option_data.storage.strategy_engine.journal import ResearchJournal
+from history_option_data.storage.strategy_engine.market_api import HistoricalCandleStreams, HttpHistoricalApi
+from history_option_data.storage.strategy_engine.runner import ResearchRunner
+from history_option_data.storage.strategy_engine.runs import ResearchRuns
+from history_option_data.storage.strategy_engine.strategies import CandleAuditStrategy
+from history_option_data.storage.strategy_engine.definitions import example_definition
+from history_option_data.storage.strategy_engine.option_market import load_option_events
+
+SYMBOL = "NSE:NIFTY50-INDEX"
+DAY = "2026-12-21"
+
+
+def _controlled_candle_load(entered, root, symbol, start, end, interval):
+    if symbol in ("FIRST", SYMBOL):
+        entered.set()
+        while True:
+            time.sleep(1)
+    if symbol in ("FIRST", "SECOND"):
+        return symbol, ()
+    return HistoricalCandleStreams._load(root, symbol, start, end, interval)
+
+
+def _crash_candle_load(*_args):
+    os._exit(17)
+
+
+def _save_candles(root, frame=None):
+    if frame is None:
+        times = pd.date_range(f"{DAY} 09:15", periods=375, freq="min")
+        frame = pd.DataFrame({"_datetime": times, "open": 100.0, "high": 102.0, "low": 99.0, "close": 101.0})
+    folder = symbol_folder(root, SYMBOL) / "interval=1" / "year=2026" / "month=12"
+    folder.mkdir(parents=True, exist_ok=True)
+    frame.to_parquet(folder / "part-0.parquet")
+    return frame
+
+
+@pytest.fixture
+def api_server(tmp_path):
+    underlying = tmp_path / "underlying"
+    _save_candles(underlying)
+    store = OptionDataStore(tmp_path / "options")
+    with duckdb.connect() as connection:
+        reader = OptionDataReader(store, underlying, connection)
+        api = ChainApi(reader, OptionChainView(reader), store)
+        server = HTTPServer(("127.0.0.1", 0), make_handler(api))
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", api, underlying
+        finally:
+            api.close()
+            server.shutdown()
+            thread.join(timeout=5)
+            server.server_close()
+
+
+def _ready_event(market, after=0):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        response = market.next_event(after)
+        if response.status != "pending":
+            return response
+        time.sleep(0.01)
+    pytest.fail("Historical stream did not finish loading")
+
+
+def test_http_pipeline_delivers_next_closed_candle_and_persists_audit(api_server, tmp_path):
+    base, _, _ = api_server
+    market = HttpHistoricalApi(base, SYMBOL, DAY, DAY)
+    try:
+        first = _ready_event(market)
+        assert first.status == "event"
+        assert first.event.sequence == 1
+        assert first.event.as_of.isoformat() == f"{DAY}T09:20:00+05:30"
+        assert first.event.data["close"] == 101
+        assert "events" not in first.event.data
+        assert market.next_event(0) == first
+
+        journal = ResearchJournal(tmp_path / "run.sqlite")
+        runner = ResearchRunner("integration", CandleAuditStrategy(), market, journal, market.source)
+        result = runner.run()
+        assert result["state"] == "complete"
+        assert result["cursor"] == 75
+        assert result["strategy_state"] == {"observations": 75, "valid": 75, "invalid": 0}
+        assert all(not row["decision"]["trade_eligible"] for row in journal.decisions("integration"))
+        with pytest.raises(ValueError, match="beyond the end"):
+            market.next_event(76)
+    finally:
+        market.close()
+    with pytest.raises(ValueError, match="closed"):
+        market.next_event(0)
+
+
+def test_no_future_prices_or_incomplete_candles_reach_earlier_events(tmp_path):
+    frame = _save_candles(tmp_path)
+    _, first = HistoricalCandleStreams._load(tmp_path, SYMBOL, DAY, DAY, 5)
+    changed = frame.copy()
+    later = changed["_datetime"] >= pd.Timestamp(f"{DAY} 12:00")
+    changed.loc[later, ["open", "high", "low", "close"]] += 500
+    _save_candles(tmp_path, changed)
+    _, second = HistoricalCandleStreams._load(tmp_path, SYMBOL, DAY, DAY, 5)
+
+    assert first[:33] == second[:33]
+    assert first[33].as_of.isoformat() == f"{DAY}T12:05:00+05:30"
+    assert first[33] != second[33]
+
+    _, half_hour = HistoricalCandleStreams._load(tmp_path, SYMBOL, DAY, DAY, 30)
+    assert len(half_hour) == 12
+    assert half_hour[-1].as_of.isoformat() == f"{DAY}T15:15:00+05:30"
+
+
+def test_missing_minutes_are_explicit_invalid_events_not_fabricated_prices(tmp_path):
+    frame = _save_candles(tmp_path)
+    _save_candles(tmp_path, frame.drop(index=1))
+    _, events = HistoricalCandleStreams._load(tmp_path, SYMBOL, DAY, DAY, 5)
+
+    assert not events[0].data["valid"]
+    assert "Missing 1 one-minute candle" in events[0].data["issue"]
+    assert all(events[0].data[name] is None for name in ("open", "high", "low", "close"))
+    assert events[1].data["valid"]
+
+
+def test_api_is_responsive_while_background_data_load_waits(api_server):
+    base, api, _ = api_server
+    context = multiprocessing.get_context("spawn")
+    entered = context.Event()
+    api._research_streams._candle_loader = partial(_controlled_candle_load, entered)
+    market = HttpHistoricalApi(base, SYMBOL, DAY, DAY)
+    try:
+        assert entered.wait(5)
+        assert market.next_event(0).status == "pending"
+        with urllib.request.urlopen(base + "/api/config", timeout=2) as response:
+            assert json.load(response)["service"] == "option-chain-viewer"
+    finally:
+        market.close()
+
+
+def test_second_stream_loads_while_first_is_blocked(tmp_path):
+    context = multiprocessing.get_context("spawn")
+    entered = context.Event()
+    streams = HistoricalCandleStreams(tmp_path)
+    streams._candle_loader = partial(_controlled_candle_load, entered)
+    try:
+        first = streams.create("FIRST", DAY, DAY, 5)["stream_id"]
+        assert entered.wait(5)
+        second = streams.create("SECOND", DAY, DAY, 5)["stream_id"]
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            result = streams.poll(second)
+            if result["status"] != "pending":
+                break
+            time.sleep(0.01)
+        assert result["status"] == "complete"
+        assert result["source_id"] == "SECOND"
+        assert streams._processes[first].is_alive()
+        streams.release(first)
+        assert streams._processes.get(first) is None or not streams._processes[first].is_alive()
+    finally:
+        streams.close()
+
+
+def test_shutdown_terminates_a_stalled_stream_loader(tmp_path):
+    context = multiprocessing.get_context("spawn")
+    entered = context.Event()
+    closed = threading.Event()
+    streams = HistoricalCandleStreams(tmp_path)
+    streams._candle_loader = partial(_controlled_candle_load, entered)
+    closer = None
+
+    def close():
+        streams.close()
+        closed.set()
+
+    try:
+        stream_id = streams.create("FIRST", DAY, DAY, 5)["stream_id"]
+        process = streams._processes[stream_id]
+        temporary = Path(streams._temporary[stream_id].name)
+        assert entered.wait(5)
+        closer = threading.Thread(target=close)
+        closer.start()
+        closer.join(timeout=5)
+        assert not closer.is_alive()
+        assert closed.is_set()
+        assert not process.is_alive()
+        assert not temporary.exists()
+    finally:
+        if closer is not None:
+            closer.join(timeout=5)
+        else:
+            streams.close()
+
+
+def test_unexpected_stream_worker_exit_is_reported(tmp_path):
+    streams = HistoricalCandleStreams(tmp_path)
+    streams._candle_loader = _crash_candle_load
+    try:
+        stream_id = streams.create("FIRST", DAY, DAY, 5)["stream_id"]
+        deadline = time.monotonic() + 5
+        while not streams._streams[stream_id].done() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert streams._streams[stream_id].done()
+        with pytest.raises(RuntimeError, match="exited with code 17"):
+            streams.poll(stream_id)
+    finally:
+        streams.close()
+
+
+def test_stream_failure_is_reported_instead_of_empty_history(api_server):
+    base, _, _ = api_server
+    market = HttpHistoricalApi(base, "NSE:MISSING-INDEX", DAY, DAY)
+    try:
+        with pytest.raises(ValueError, match="No underlying candles"):
+            _ready_event(market)
+    finally:
+        market.close()
+
+
+def test_stream_capacity_close_and_source_revision(api_server):
+    base, _, root = api_server
+    first = HttpHistoricalApi(base, SYMBOL, DAY, DAY)
+    second = HttpHistoricalApi(base, SYMBOL, DAY, DAY)
+    try:
+        original = _ready_event(first)
+        _ready_event(second)
+        with pytest.raises(ValueError, match="Close an existing research stream"):
+            HttpHistoricalApi(base, SYMBOL, DAY, DAY)
+    finally:
+        first.close()
+        second.close()
+
+    frame = pd.read_parquet(next(root.rglob("part-0.parquet")))
+    frame.loc[374, "close"] = 100.5
+    _save_candles(root, frame)
+    changed = HttpHistoricalApi(base, SYMBOL, DAY, DAY)
+    try:
+        current = _ready_event(changed)
+        assert current.event == original.event
+        assert current.source_id != original.source_id
+    finally:
+        changed.close()
+
+
+def test_stream_creation_requires_origin_and_valid_historical_range(api_server):
+    base, _, _ = api_server
+    body = json.dumps({"symbol": SYMBOL, "start": DAY, "end": DAY}).encode()
+    request = urllib.request.Request(base + "/api/research-streams", data=body,
+                                     headers={"Content-Type": "application/json"})
+    with pytest.raises(urllib.error.HTTPError) as failure:
+        urllib.request.urlopen(request, timeout=2)
+    assert failure.value.code == 403
+    failure.value.close()
+    with pytest.raises(ValueError, match="Interval must"):
+        HttpHistoricalApi(base, SYMBOL, DAY, DAY, "7")
+    with pytest.raises(ValueError, match="valid inclusive date range"):
+        HttpHistoricalApi(base, SYMBOL, DAY, "2026-12-20")
+
+
+def test_runner_cli_uses_http_and_reopening_completed_run_does_not_duplicate_journal(api_server, tmp_path):
+    base, _, _ = api_server
+    path = tmp_path / "cli.sqlite"
+    command = [sys.executable, "-m", "history_option_data.storage.strategy_engine", "run",
+               "--server", base, "--symbol", SYMBOL, "--start", DAY, "--end", DAY,
+               "--journal", str(path), "--run-id", "cli"]
+    first = subprocess.run(command, capture_output=True, text=True, timeout=15)
+    assert first.returncode == 0, first.stderr
+    result = json.loads(first.stdout)
+    assert result["state"] == "complete"
+    assert result["cursor"] == 75
+
+    restarted = subprocess.run(command, capture_output=True, text=True, timeout=15)
+    assert restarted.returncode == 0, restarted.stderr
+    assert json.loads(restarted.stdout)["strategy_state"]["observations"] == 75
+    assert len(ResearchJournal(path).decisions("cli")) == 75
+
+
+def _post(base, path, body):
+    request = urllib.request.Request(
+        base + "/api/" + path, data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Origin": base},
+    )
+    with urllib.request.urlopen(request, timeout=5) as response:
+        return json.load(response)
+
+
+def _get(base, path):
+    with urllib.request.urlopen(base + "/api/" + path, timeout=5) as response:
+        return json.load(response)
+
+
+def _wait_run(base, run_id, predicate, *, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        report = _get(base, f"research-run?run_id={run_id}")
+        if predicate(report["run"]):
+            return report
+        time.sleep(0.02)
+    pytest.fail(f"Research run did not reach expected state: {report['run']}")
+
+
+def _start_audit(base):
+    return _post(base, "research-runs", {"strategy": "candle-audit", "symbol": SYMBOL,
+                                       "start": DAY, "end": DAY, "interval": "5"})
+
+
+def _save_builder_options(api):
+    columns = ["timestamp", "open", "high", "low", "close", "volume", "open_interest", "delta"]
+    expiry = "2026-12-22"
+    for strike, side, premium, delta in [(100, "PE", 100, -0.5), (90, "PE", 50, -0.25)]:
+        rows = []
+        for index, moment in enumerate(pd.date_range(f"{DAY} 09:15", periods=375, freq="min", tz="Asia/Kolkata")):
+            close = premium - (index * 0.1 if strike == 100 else 0)
+            rows.append([int(moment.timestamp()), close + 0.05, close + 1, close - 1, close, 100, 1000, delta])
+        api._store.save_candles(SYMBOL, expiry, f"NSE:NIFTY26D22{strike}{side}",
+                               {"s": "ok", "columns": columns, "candles": rows})
+    api._store.expiry_manifest(SYMBOL, expiry, DAY, DAY).save()
+
+
+def _builder_config():
+    config = example_definition()
+    config.update(exit_time="09:30", daily_loss=0, daily_target=0, fee_per_order=2)
+    return config
+
+
+def _save_regime_candles(underlying):
+    times = pd.DatetimeIndex([])
+    for day in ("2026-12-17", "2026-12-18", DAY):
+        times = times.append(pd.date_range(f"{day} 09:15", periods=375, freq="min"))
+    prices = pd.Series(range(len(times)), dtype="float64") * 0.1 + 20000
+    return _save_candles(underlying, pd.DataFrame({
+        "_datetime": times, "open": prices, "high": prices + 2, "low": prices - 2, "close": prices + 0.5,
+    }))
+
+
+def test_markdown_reference_loads_without_creating_an_options_strategy_or_run(api_server):
+    base, api, _ = api_server
+    before = api.research_runs()["runs"]
+    catalogue = _get(base, "strategy-definitions")
+    reference = catalogue["research_reference"]
+    assert reference["replay"] == {"symbol": SYMBOL, "interval": "5", "spot_only": "1"}
+    assert "legs" not in reference
+    assert reference["rules"] and reference["implementation_notes"]
+    assert catalogue["definitions"] == []
+    assert api.research_runs()["runs"] == before
+    assert not api._research_runs.path.exists()
+    with pytest.raises(urllib.error.HTTPError) as failure:
+        _post(base, "strategy-backtests", {"definition": reference, "start": DAY, "end": DAY})
+    assert failure.value.code == 400
+    failure.value.close()
+    assert api.research_runs()["runs"] == before
+
+
+def test_markdown_spot_replay_reuses_classifier_without_loading_optional_data(api_server, monkeypatch):
+    from dataclasses import asdict
+    from datetime import date
+    from history_option_data.storage.market_regime.data_adapter import HistoricalCandleAdapter
+    from history_option_data.storage.market_regime.derivative_adapter import HistoricalDerivativeAdapter
+    from history_option_data.storage.market_regime.replay import MarketRegimeReplay
+
+    base, _, underlying = api_server
+    frame = _save_regime_candles(underlying)
+    engine = MarketRegimeReplay()
+    expected = engine.run(frame.rename(columns={"_datetime": "datetime"}), SYMBOL,
+                          date(2026, 11, 21), date(2026, 12, 21), date(2026, 12, 21))
+    assert len(expected) == 75
+    read = HistoricalCandleAdapter.read
+
+    def spot_read(self, symbol, start, end):
+        assert symbol == SYMBOL, "Spot-only V1 must not read VIX"
+        return read(self, symbol, start, end)
+
+    def no_derivatives(*args, **kwargs):
+        pytest.fail("Spot-only V1 must not load futures or option-chain data")
+
+    monkeypatch.setattr(HistoricalCandleAdapter, "read", spot_read)
+    monkeypatch.setattr(HistoricalDerivativeAdapter, "__init__", no_derivatives)
+    path = f"market-regime?symbol={SYMBOL}&start={DAY}&end={DAY}"
+    result = _get(base, path + "&spot_only=1")
+    assert result["rows"] == expected
+    assert all(not row["trade_eligible"] for row in result["rows"])
+    assert not any(row["data_quality"]["vix_available"] for row in result["rows"])
+    assert _get(base, "strategy-definitions")["research_reference"]["parameters"] == asdict(engine.config)
+    assert _get(base, path + "&mode=saved&spot_only=1")["availability"]["days"][0]["usable"] == 75
+    assert _get(base, path + "&mode=saved")["availability"]["days"] == []
+    for query in ("&spot_only=live", "&spot_only=1&option_expiry=2026-12-22"):
+        with pytest.raises(urllib.error.HTTPError) as failure:
+            _get(base, path + query)
+        assert failure.value.code == 400
+        failure.value.close()
+
+
+def test_runnable_markdown_strategy_resumes_confirmation_and_matches_existing_replay(api_server, monkeypatch):
+    from datetime import date
+    from history_option_data.storage.market_regime.replay import MarketRegimeReplay
+    from history_option_data.storage.strategy_engine.regime_strategy import MarkdownRegimeStrategy
+
+    base, api, underlying = api_server
+    frame = _save_regime_candles(underlying)
+    original = MarkdownRegimeStrategy.on_event
+    entered, release = threading.Event(), threading.Event()
+
+    def held(self, event, state):
+        if event.sequence == 100:
+            entered.set()
+            assert release.wait(5)
+        return original(self, event, state)
+
+    monkeypatch.setattr(MarkdownRegimeStrategy, "on_event", held)
+    settings = {"strategy": "md-regime-v1", "symbol": SYMBOL, "start": DAY, "end": DAY, "interval": "5"}
+    for interval in ("1", "15"):
+        with pytest.raises(urllib.error.HTTPError) as failure:
+            _post(base, "research-runs", {**settings, "interval": interval})
+        assert failure.value.code == 400
+        failure.value.close()
+    initial = _post(base, "research-runs", settings)
+    run_id = initial["run"]["run_id"]
+    try:
+        assert entered.wait(10)
+        _post(base, "research-runs/control", {"run_id": run_id, "action": "pause"})
+    finally:
+        release.set()
+    paused = _wait_run(base, run_id, lambda run: run["state"] == "paused" and not run["worker_active"])
+    assert paused["run"]["cursor"] == 100
+    assert paused["run"]["strategy_state"]["stabilizer"] == {"confirmed": "UNCERTAIN", "pending": "BULLISH", "count": 1}
+    path = api._research_runs.path
+    api._research_runs.close()
+    api._research_runs = ResearchRuns(path)
+    _post(base, "research-runs/control", {"run_id": run_id, "action": "resume"})
+    final = _wait_run(base, run_id,
+                      lambda run: run["state"] in ("failed", "complete") and not run["worker_active"], timeout=30)
+    assert final["run"]["state"] == "complete", final["run"]["error"]
+    assert final["run"]["cursor"] == 225
+    assert final["run"]["strategy_state"]["selected_events"] == 75
+    assert final["run"]["strategy_state"]["warmup_events"] == 150
+    assert final["run"]["profile"]["execution"] == "disabled"
+    decisions = []
+    for after in (0, 100, 200):
+        decisions.extend(_get(base, f"research-run?run_id={run_id}&after={after}")["decisions"])
+    assert len({row["event"]["event_id"] for row in decisions}) == 225
+    expected = MarketRegimeReplay().run(frame.rename(columns={"_datetime": "datetime"}), SYMBOL,
+                                       date(2026, 11, 21), date(2026, 12, 21), date(2026, 12, 21))
+    selected = [row for row in decisions if row["event"]["data"]["research_period"]]
+    assert [row["decision"]["details"] for row in selected] == [
+        {key: row[key] for key in selected[0]["decision"]["details"]} for row in expected
+    ]
+    assert all(not row["decision"]["trade_eligible"] and "orders" not in row["decision"]["state"] for row in decisions)
+    assert not any(row["decision"]["details"]["research_signal"] for row in decisions[:150])
+
+
+def test_markdown_feature_stream_is_causal_and_invalid_data_removes_confirmation(tmp_path):
+    from history_option_data.storage.strategy_engine.regime_strategy import MarkdownRegimeStrategy, load_regime_events
+
+    frame = _save_regime_candles(tmp_path)
+    strategy = MarkdownRegimeStrategy()
+    configuration = strategy.configuration()
+    source, before = load_regime_events(tmp_path, SYMBOL, DAY, DAY, 5, configuration)
+    later = frame["_datetime"] >= pd.Timestamp(f"{DAY} 12:00")
+    frame.loc[later, ["open", "high", "low", "close"]] += 50
+    frame = frame[frame["_datetime"] != pd.Timestamp(f"{DAY} 12:01")]
+    _save_candles(tmp_path, frame)
+    changed_source, changed = load_regime_events(tmp_path, SYMBOL, DAY, DAY, 5, configuration)
+    assert changed_source != source
+    assert changed[:183] == before[:183]
+    state = strategy.initial_state()
+    for event in changed:
+        decision = strategy.on_event(event, state).to_dict()
+        state = decision["state"]
+        if event.as_of.isoformat() == f"{DAY}T12:05:00+05:30":
+            assert decision["details"]["direction"] == "UNCERTAIN"
+            assert decision["details"]["direction_status"] == "INVALID"
+            assert decision["details"]["research_signal"] is False
+            assert "Missing" in decision["reason"]
+            break
+    else:
+        pytest.fail("Missing-bar event was not delivered")
+
+
+def test_visual_strategy_definition_runs_real_option_simulation_through_shared_http_flow(api_server):
+    base, api, _ = api_server
+    _save_builder_options(api)
+    definition = _builder_config()
+    saved = _post(base, "strategy-definitions", {"definition": definition})
+    assert _get(base, "strategy-definitions")["definitions"] == [saved]
+    initial = _post(base, "strategy-backtests", {"definition": definition, "start": DAY, "end": DAY})
+    run_id = initial["run"]["run_id"]
+    final = _wait_run(base, run_id, lambda run: run["state"] in ("failed", "complete") and not run["worker_active"])
+    assert final["run"]["state"] == "complete", final["run"]["error"]
+    assert final["run"]["profile"]["execution"] == "simulated"
+    assert final["run"]["profile"]["strategy"] == "options-builder"
+    assert final["run"]["cursor"] == 75
+    execution = final["run"]["strategy_state"]["execution"]
+    assert execution["pnl"] == pytest.approx(57)
+    assert execution["costs"] == 8
+    assert all(position["status"] == "closed" for position in execution["positions"].values())
+    fills = [fill for row in final["decisions"] for fill in row["event"]["data"]["execution"]["fills"]]
+    assert len(fills) == 4
+    assert [fill["filled_at"][11:16] for fill in fills] == ["09:20", "09:20", "09:30", "09:30"]
+    assert fills[0]["price"] == pytest.approx(99.55)
+    assert fills[0]["quantity"] == -65
+    assert fills[1]["quantity"] == 65
+    assert not any(row["decision"]["trade_eligible"] for row in final["decisions"])
+    changed = {**definition, "fee_per_order": 5}
+    another = _post(base, "strategy-backtests", {"definition": changed, "start": DAY, "end": DAY})
+    altered = _wait_run(base, another["run"]["run_id"],
+                        lambda run: run["state"] in ("failed", "complete") and not run["worker_active"])
+    assert altered["run"]["strategy_state"]["execution"]["pnl"] == pytest.approx(45)
+    assert _get(base, "strategy-definitions")["definitions"][0]["definition"] == definition
+
+
+def test_overall_pnl_percentage_exit_allows_first_entry_through_http(api_server):
+    base, api, _ = api_server
+    _save_builder_options(api)
+    definition = _builder_config()
+    definition["exit"] = {"operator": "all", "rules": [
+        {"metric": "pnl_percent", "comparison": "ge", "value": 0.1, "value_metric": None}]}
+    initial = _post(base, "strategy-backtests", {"definition": definition, "start": DAY, "end": DAY})
+    final = _wait_run(base, initial["run"]["run_id"],
+                      lambda run: run["state"] in ("failed", "complete") and not run["worker_active"])
+    assert final["run"]["state"] == "complete", final["run"]["error"]
+    first, second = (row["decision"] for row in final["decisions"][:2])
+    assert {order["action"] for order in first["details"]["signals"]} == {"open"}
+    assert first["details"]["issues"] == []
+    assert {order["action"] for order in second["details"]["signals"]} == {"close"}
+    assert second["state"]["halted"]
+
+
+def test_option_events_are_causal_and_absent_greeks_are_not_replaced(api_server):
+    _, api, underlying = api_server
+    _save_builder_options(api)
+    _, before = load_option_events(underlying, api._store.root, SYMBOL, DAY, DAY, 5)
+    file = api._store.history_folder(SYMBOL, "2026-12-22") / "NSE_NIFTY26D22100PE.parquet"
+    frame = pd.read_parquet(file)
+    frame.loc[frame["datetime"] >= pd.Timestamp(f"{DAY} 12:00"), ["open", "high", "low", "close"]] += 50
+    frame = frame.drop(columns=["delta"])
+    frame.to_parquet(file)
+    other_file = file.with_name("NSE_NIFTY26D2290PE.parquet")
+    pd.read_parquet(other_file).drop(columns=["delta"]).to_parquet(other_file)
+    _, changed = load_option_events(underlying, api._store.root, SYMBOL, DAY, DAY, 5)
+    for earlier, later in zip(before[:33], changed[:33]):
+        data = earlier.data
+        data["options"] = [{**quote, "delta": None} for quote in data["options"]]
+        assert later.data == data
+    assert all(item["open"] is not None for item in changed[0].data["options"])
+    assert changed[33].data["options"] != before[33].data["options"]
+    assert before[0].as_of.isoformat() == f"{DAY}T09:20:00+05:30"
+    assert all("future" not in name for name in before[0].data)
+
+
+def test_option_bar_does_not_carry_missing_final_delta_or_open_interest(api_server):
+    _, api, underlying = api_server
+    _save_builder_options(api)
+    file = api._store.history_folder(SYMBOL, "2026-12-22") / "NSE_NIFTY26D22100PE.parquet"
+    frame = pd.read_parquet(file)
+    frame.loc[frame["datetime"] == pd.Timestamp(f"{DAY} 09:19"), ["delta", "open_interest"]] = None
+    frame.loc[frame["datetime"] == pd.Timestamp(f"{DAY} 09:20"), ["delta", "open_interest"]] = None
+    frame.to_parquet(file)
+
+    _, events = load_option_events(underlying, api._store.root, SYMBOL, DAY, DAY, 5)
+    first = next(quote for quote in events[0].data["options"] if quote["strike"] == 100)
+    second = next(quote for quote in events[1].data["options"] if quote["strike"] == 100)
+    assert first["delta"] is None
+    assert first["oi"] is None
+    assert second["delta"] == pytest.approx(-0.5)
+    assert second["oi"] == 1000
+
+
+@pytest.mark.parametrize(("either_exit", "missing_final", "pair_renew"), [
+    (False, False, False), (True, False, False), (False, True, False), (True, False, True),
+])
+def test_linked_leg_lifecycle_runs_through_http(api_server, either_exit, missing_final, pair_renew):
+    base, api, _ = api_server
+    _save_builder_options(api)
+    strike = 90 if either_exit else 100
+    file = api._store.history_folder(SYMBOL, "2026-12-22") / f"NSE_NIFTY26D22{strike}PE.parquet"
+    frame = pd.read_parquet(file)
+    triggered = frame["datetime"].between(pd.Timestamp(f"{DAY} 09:20"), pd.Timestamp(f"{DAY} 09:24"))
+    frame.loc[triggered, "delta"] = -0.8
+    if missing_final:
+        frame.loc[frame["datetime"] == pd.Timestamp(f"{DAY} 09:24"), "delta"] = None
+        triggered = frame["datetime"].between(pd.Timestamp(f"{DAY} 09:25"), pd.Timestamp(f"{DAY} 09:29"))
+        frame.loc[triggered, "delta"] = -0.8
+    frame.to_parquet(file)
+
+    definition = _builder_config()
+    definition["exit_time"] = "09:40"
+    leader, follower = definition["legs"]
+    leader.update(strike=100, auto_renew={"max_renewals": 1})
+    if pair_renew:
+        del leader["auto_renew"]
+    follower["strike"] = 90
+    trigger = follower if either_exit else leader
+    trigger["exit"] = {"operator": "all", "rules": [
+        {"metric": "delta", "comparison": "le", "value": -0.7, "value_metric": None}]}
+    link = {"leader": "leg-1", "follower": "leg-2", "follower_policy": "original"}
+    if pair_renew:
+        link.update(mode="either_renew", max_renewals=1)
+    elif either_exit:
+        link["mode"] = "either_exit"
+    definition["leg_links"] = [link]
+    saved = _post(base, "strategy-definitions", {"definition": definition})
+    assert _get(base, "strategy-definitions")["definitions"] == [saved]
+    initial = _post(base, "strategy-backtests", {"definition": saved["definition"], "start": DAY, "end": DAY})
+    run_id = initial["run"]["run_id"]
+    final = _wait_run(base, run_id, lambda run: run["state"] in ("failed", "complete") and not run["worker_active"])
+    assert final["run"]["state"] == "complete", final["run"]["error"]
+    signals = [row["decision"]["details"]["signals"] for row in final["decisions"]]
+    assert [(order["leg_id"], order["action"]) for order in signals[0]] == [
+        ("leg-1", "open"), ("leg-2", "open")]
+    exit_index = 2 if missing_final else 1
+    if missing_final:
+        assert signals[1] == []
+        decision = final["decisions"][1]["decision"]
+        assert decision["action"] == "observe"
+        assert decision["details"]["issues"] == []
+        assert decision["details"]["waiting"]
+        assert "leg-1 exit input" in decision["reason"]
+    assert {(order["leg_id"], order["action"]) for order in signals[exit_index]} == {
+        ("leg-1", "close"), ("leg-2", "close")}
+    expected = ({("leg-1~pair~1", "open"), ("leg-2~pair~1", "open")} if pair_renew else
+                set() if either_exit else {("leg-1~renewal~1", "open"), ("leg-2~linked~1", "open")})
+    assert {(order["leg_id"], order["action"]) for order in signals[exit_index + 1]} == expected
+
+
+def test_signed_delta_and_premium_json_select_contracts_through_http(api_server):
+    base, api, _ = api_server
+    _save_builder_options(api)
+    definition = _builder_config()
+    definition["legs"][0]["strike"] = "SIGNED_DELTA=-0.5"
+    definition["legs"][1]["strike"] = "PREMIUM=50"
+    initial = _post(base, "strategy-backtests", {"definition": definition, "start": DAY, "end": DAY})
+    final = _wait_run(base, initial["run"]["run_id"],
+                      lambda run: run["state"] in ("failed", "complete") and not run["worker_active"])
+    assert final["run"]["state"] == "complete", final["run"]["error"]
+    signals = final["decisions"][0]["decision"]["details"]["signals"]
+    assert [(order["leg_id"], order["contract"]) for order in signals] == [
+        ("leg-1", f"{SYMBOL}:2026-12-22:100:PE"),
+        ("leg-2", f"{SYMBOL}:2026-12-22:90:PE"),
+    ]
+
+
+def test_builder_validates_definitions_ranges_and_origin_before_creating_a_run(api_server):
+    base, api, _ = api_server
+    for definition, end in [({**_builder_config(), "exit_mode": "live"}, DAY),
+                             (_builder_config(), "2027-01-22")]:
+        with pytest.raises(urllib.error.HTTPError) as failure:
+            _post(base, "strategy-backtests", {"definition": definition, "start": DAY, "end": end})
+        assert failure.value.code == 400
+        failure.value.close()
+    assert api.research_runs()["runs"] == []
+    request = urllib.request.Request(base + "/api/strategy-definitions",
+        data=b"{}",
+        headers={"Content-Type": "application/json"})
+    with pytest.raises(urllib.error.HTTPError) as failure:
+        urllib.request.urlopen(request, timeout=2)
+    assert failure.value.code == 403
+    failure.value.close()
+
+
+def test_option_backtest_and_stream_enforce_51_inclusive_days(api_server, monkeypatch):
+    base, api, _ = api_server
+    monkeypatch.setattr(api._research_runs, "_launch", lambda *_args: None)
+    monkeypatch.setattr(api._research_streams, "create", lambda *args: {"range": list(args[1:3])})
+    definition = _builder_config()
+    stream = {"symbol": SYMBOL, "interval": "5", "kind": "historical_options"}
+    for path, body in (
+        ("strategy-backtests", {"definition": definition}),
+        ("research-streams", stream),
+    ):
+        accepted = _post(base, path, {**body, "start": "2026-11-01", "end": DAY})
+        if path == "strategy-backtests":
+            assert accepted["run"]["profile"]["source"]["start"] == "2026-11-01"
+        else:
+            assert accepted["range"] == ["2026-11-01", DAY]
+        with pytest.raises(urllib.error.HTTPError) as failure:
+            _post(base, path, {**body, "start": "2026-10-31", "end": DAY})
+        assert failure.value.code == 400
+        assert "51 calendar days" in failure.value.read().decode()
+        failure.value.close()
+
+
+def test_51_day_backtest_runs_through_historical_stream_with_partial_fixture(api_server):
+    base, api, _ = api_server
+    _save_builder_options(api)
+    definition = _builder_config()
+    definition.update(interval=60, entry_time="10:15", exit_time="11:15")
+    initial = _post(base, "strategy-backtests", {
+        "definition": definition, "start": "2026-11-01", "end": DAY,
+    })
+    final = _wait_run(base, initial["run"]["run_id"],
+                      lambda run: run["state"] in ("failed", "complete") and not run["worker_active"],
+                      timeout=30)
+    assert final["run"]["state"] == "complete", final["run"]["error"]
+    positions = final["run"]["strategy_state"]["execution"]["positions"]
+    assert len(positions) == 2
+    assert all(position["status"] == "closed" and position["entry_at"][11:16] == "10:15"
+               and position["exit_at"][11:16] == "11:15" for position in positions.values())
+
+
+@pytest.mark.parametrize("count", [1_000_000, 1_000_001])
+def test_option_minute_limit_is_independent_of_date_range(api_server, monkeypatch, count):
+    _, api, _ = api_server
+    source = (
+        "(SELECT TIMESTAMP '2026-12-21 09:15:00' AS datetime, "
+        "DATE '2026-12-22' AS expiry, 100 AS strike, 'PE' AS option_type "
+        f"FROM range({count}))"
+    )
+    monkeypatch.setattr(api._reader, "_candles", lambda *_args, **_kwargs: source)
+    if count == 1_000_000:
+        assert len(api._reader.replay_candles(SYMBOL, ["2026-12-22"], DAY, DAY)) == count
+    else:
+        with pytest.raises(ValueError, match="1,000,000 option minutes"):
+            api._reader.replay_candles(SYMBOL, ["2026-12-22"], DAY, DAY)
+
+
+def test_origin_rejection_does_not_wait_indefinitely_for_the_request_body(api_server):
+    base, _, _ = api_server
+    port = int(base.rsplit(":", 1)[1])
+    with socket.create_connection(("127.0.0.1", port), timeout=2) as connection:
+        connection.sendall(
+            f"POST /api/strategy-definitions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            "Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n".encode()
+        )
+        response = connection.recv(4096)
+    assert b" 403 " in response
+    assert _get(base, "config")["service"] == "option-chain-viewer"
+
+
+def test_builder_resume_recovers_open_positions_and_does_not_repeat_order_fills(api_server, monkeypatch):
+    from history_option_data.storage.strategy_engine.option_strategy import OptionBuilderStrategy
+
+    base, api, _ = api_server
+    _save_builder_options(api)
+    entered, release = threading.Event(), threading.Event()
+    original = OptionBuilderStrategy.on_event
+
+    def blocked(self, event, state):
+        if event.sequence == 2 and not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        return original(self, event, state)
+
+    monkeypatch.setattr(OptionBuilderStrategy, "on_event", blocked)
+    initial = _post(base, "strategy-backtests", {"definition": _builder_config(), "start": DAY, "end": DAY})
+    run_id = initial["run"]["run_id"]
+    try:
+        assert entered.wait(5)
+        _post(base, "research-runs/control", {"run_id": run_id, "action": "pause"})
+    finally:
+        release.set()
+    paused = _wait_run(base, run_id, lambda run: run["state"] == "paused" and not run["worker_active"])
+    assert paused["run"]["cursor"] == 2
+    assert len(paused["run"]["strategy_state"]["execution"]["positions"]) == 2
+    api._research_runs.close()
+    api._research_runs = ResearchRuns(api._research_runs.path)
+    _post(base, "research-runs/control", {"run_id": run_id, "action": "resume"})
+    final = _wait_run(base, run_id, lambda run: run["state"] in ("failed", "complete") and not run["worker_active"])
+    assert final["run"]["state"] == "complete", final["run"]["error"]
+    fills = [fill for row in final["decisions"] for fill in row["event"]["data"]["execution"]["fills"]]
+    assert len(fills) == 4
+    assert len({fill["id"] for fill in fills}) == 4
+    assert final["run"]["strategy_state"]["execution"]["pnl"] == pytest.approx(57)
+
+
+def test_old_builder_run_version_cannot_resume_with_new_behavior(api_server, monkeypatch):
+    from history_option_data.storage.strategy_engine.option_strategy import OptionBuilderStrategy
+
+    base, api, _ = api_server
+    strategy = OptionBuilderStrategy(_builder_config())
+    source = {"kind": "historical_options", "symbol": SYMBOL, "start": DAY, "end": DAY, "interval": 5}
+    profile = ResearchRunner.profile_for(strategy, source)
+    profile["version"] = "1"
+    journal = ResearchJournal(api._research_runs.path)
+    journal.open_run("old-builder", profile, strategy.initial_state())
+    journal.pause("old-builder")
+    before = journal.snapshot("old-builder")
+    monkeypatch.setattr(api._research_runs, "_launch", lambda *_args: None)
+
+    with pytest.raises(urllib.error.HTTPError) as failure:
+        _post(base, "research-runs/control", {"run_id": "old-builder", "action": "resume"})
+    assert failure.value.code == 400
+    assert "version" in failure.value.read().decode().lower()
+    failure.value.close()
+    after = journal.snapshot("old-builder")
+    assert after["profile"] == before["profile"]
+    assert after["strategy_state"] == before["strategy_state"]
+    assert after["state"] == "paused"
+
+
+def test_missing_next_open_fails_backtest_without_inventing_fills(api_server):
+    base, api, _ = api_server
+    _save_builder_options(api)
+    file = api._store.history_folder(SYMBOL, "2026-12-22") / "NSE_NIFTY26D22100PE.parquet"
+    frame = pd.read_parquet(file)
+    frame = frame[frame.datetime != pd.Timestamp(f"{DAY} 09:20")]
+    frame.to_parquet(file)
+    initial = _post(base, "strategy-backtests", {"definition": _builder_config(), "start": DAY, "end": DAY})
+    final = _wait_run(base, initial["run"]["run_id"], lambda run: run["state"] == "failed" and not run["worker_active"])
+    assert final["run"]["cursor"] == 1
+    assert "Missing next-bar opening price" in final["run"]["error"]
+    assert all(not row["event"]["data"]["execution"]["fills"] for row in final["decisions"])
+
+
+def test_managed_run_uses_shared_runner_and_exposes_paginated_persistent_journal(api_server):
+    base, _, _ = api_server
+    catalogue = _get(base, "research-runs")
+    assert catalogue["runs"] == []
+    assert catalogue["strategies"][0]["id"] == "candle-audit"
+    assert not Path(catalogue["journal"]).exists()
+    initial = _start_audit(base)
+    run_id = initial["run"]["run_id"]
+    finished = _wait_run(base, run_id, lambda run: run["state"] == "complete" and not run["worker_active"])
+
+    assert finished["run"]["cursor"] == 75
+    assert finished["run"]["strategy_state"] == {"observations": 75, "valid": 75, "invalid": 0}
+    page = _get(base, f"research-run?run_id={run_id}&after=10&limit=5")
+    assert [row["event"]["sequence"] for row in page["decisions"]] == [11, 12, 13, 14, 15]
+    assert all(not row["decision"]["trade_eligible"] for row in page["decisions"])
+    assert _get(base, "research-runs")["runs"][0]["run_id"] == run_id
+    with pytest.raises(urllib.error.HTTPError) as failure:
+        _post(base, "research-runs/control", {"run_id": run_id, "action": "resume"})
+    assert failure.value.code == 400
+    failure.value.close()
+    with pytest.raises(urllib.error.HTTPError) as failure:
+        _get(base, f"research-run?run_id={run_id}&after=-1")
+    assert failure.value.code == 400
+    failure.value.close()
+
+
+def test_managed_pause_finishes_current_event_and_restores_checkpoint_after_manager_restart(api_server, monkeypatch):
+    base, api, _ = api_server
+    entered, release = threading.Event(), threading.Event()
+    original = CandleAuditStrategy.on_event
+
+    def blocked_first(self, event, state):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        return original(self, event, state)
+
+    monkeypatch.setattr(CandleAuditStrategy, "on_event", blocked_first)
+    started = _start_audit(base)
+    run_id = started["run"]["run_id"]
+    try:
+        assert entered.wait(3)
+        assert _get(base, "config")["service"] == "option-chain-viewer"
+        with pytest.raises(urllib.error.HTTPError) as failure:
+            _start_audit(base)
+        assert failure.value.code == 400
+        failure.value.close()
+        pausing = _post(base, "research-runs/control", {"run_id": run_id, "action": "pause"})
+        assert pausing["run"]["pausing"]
+    finally:
+        release.set()
+    paused = _wait_run(base, run_id, lambda run: run["state"] == "paused" and not run["worker_active"])
+    assert paused["run"]["cursor"] == 1
+    path = api._research_runs.path
+    api._research_runs.close()
+    api._research_runs = ResearchRuns(path)
+    recovered = _get(base, "research-runs")["runs"][0]
+    assert recovered["state"] == "paused"
+    assert recovered["cursor"] == 1
+    assert not recovered["worker_active"]
+    _post(base, "research-runs/control", {"run_id": run_id, "action": "resume"})
+    result = _wait_run(base, run_id, lambda run: run["state"] == "complete" and not run["worker_active"])
+    assert result["run"]["cursor"] == 75
+    assert result["run"]["strategy_state"]["observations"] == 75
+    assert [row["event"]["sequence"] for row in result["decisions"]] == list(range(1, 76))
+
+
+def test_failed_managed_run_remains_visible_with_explicit_error(api_server):
+    base, _, _ = api_server
+    initial = _post(base, "research-runs", {"strategy": "candle-audit", "symbol": "NSE:MISSING-INDEX",
+                                          "start": DAY, "end": DAY})
+    result = _wait_run(base, initial["run"]["run_id"],
+                       lambda run: run["state"] == "failed" and not run["worker_active"])
+    assert "No underlying candles" in result["run"]["error"]
+    assert result["run"]["cursor"] == 0
+    assert result["decisions"] == []
+    assert _get(base, "research-runs")["runs"][0]["state"] == "failed"
+
+
+def test_worker_failure_is_visible_even_when_error_cannot_be_written_to_journal(api_server, monkeypatch):
+    base, _, _ = api_server
+
+    def failed_write(*args):
+        raise OSError("Journal disk full")
+
+    monkeypatch.setattr(ResearchJournal, "fail", failed_write)
+    initial = _post(base, "research-runs", {"strategy": "candle-audit", "symbol": "NSE:MISSING-INDEX",
+                                          "start": DAY, "end": DAY})
+    result = _wait_run(base, initial["run"]["run_id"],
+                       lambda run: not run["worker_active"] and run["worker_error"] is not None)
+    assert "Journal disk full" in result["run"]["worker_error"]
+    assert result["run"]["cursor"] == 0
+    assert result["decisions"] == []
+
+
+def test_research_run_mutations_reject_other_origins_unknown_strategies_and_live_options(api_server):
+    base, _, _ = api_server
+    request = urllib.request.Request(base + "/api/research-runs", data=b"{}",
+                                     headers={"Content-Type": "application/json", "Origin": "https://example.com"})
+    with pytest.raises(urllib.error.HTTPError) as failure:
+        urllib.request.urlopen(request, timeout=5)
+    assert failure.value.code == 403
+    failure.value.close()
+    for extra in ({"strategy": "live"}, {"mode": "live"}):
+        body = {"strategy": "candle-audit", "symbol": SYMBOL, "start": DAY, "end": DAY, **extra}
+        with pytest.raises(urllib.error.HTTPError) as failure:
+            _post(base, "research-runs", body)
+        assert failure.value.code == 400
+        failure.value.close()
+    assert _get(base, "research-runs")["runs"] == []

@@ -37,6 +37,471 @@ Node.js 18 or later is required to install and test these dependencies. Run the 
 If viewer files fail to load after an update, wait for active downloads to finish and restart the viewer.
 If the problem continues, reinstall the dependencies and check the server logs.
 
+## Market regime replay
+
+The **Market Regime** tab replays saved underlying candles for a selected symbol and date range. It does not place
+orders, select strikes, calculate strategy profit, or grant trading permission. Direction and volatility thresholds
+are experimental and require out-of-sample validation before live use.
+
+Install the project's updated base and local Python requirements after active jobs finish, then restart the viewer:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-local.txt
+.\.venv\Scripts\python.exe -m history_option_data.storage.chain_server
+```
+
+The replay uses completed 1, 5, 15, 30, or 60-minute bars from saved one-minute prices. It excludes a short final
+bar and checks the full previous session and 100-bar warm-up. Select **Check data** to see each session's usable and
+skipped periods, missing mandatory inputs, and unavailable optional context. A partial day can still have usable
+periods; replay returns only those periods and resets its confirmation state across gaps.
+
+Checks are stored in `.strategy_data_availability.sqlite` under the option store, separately for each strategy,
+symbol, interval, source directory, requirements, and configuration. **Show saved checks** displays their timestamps;
+they may be stale. Every replay and data check reads the source candles again and refreshes the stored results. The
+downloaded JSON includes the missing required inputs for each skipped period. The shared requirement and availability
+classes can also be used by other strategies.
+
+India VIX, futures VWAP, and observed option-chain PCR/OI are optional. The VIX percentile requires 252 earlier
+daily closing observations; otherwise volatility uses ATR alone. Futures VWAP starts at the session open and uses
+the typical price and volume of completed futures candles. Missing or invalid minutes invalidate it for the rest
+of that session. Futures close is compared with futures VWAP, not the underlying price.
+
+Use automatic expiry selection for the nearest saved unexpired futures contract observed at the session open
+and the nearest option expiry observed in a sampled snapshot so far that day. Alternatively, select an expiry
+with saved candles from the dropdown for the chosen symbol and dates. A listed expiry may still have missing data
+for some periods. Candidates are limited to 99 calendar days from each session. PCR uses the current completed snapshot
+and requires valid call and put open interest. A previously observed contract missing from a later snapshot makes
+that snapshot unavailable. PCR change requires consecutive snapshots with the same expiry and contract universe.
+Call and put strike sets can differ; the JSON includes both sets and marks coverage unverified. Saved contracts,
+expiries, and ingestion timestamps do not prove complete point-in-time market coverage.
+
+The benchmark compares V1 core, V2 with available futures VWAP confirmation, V3 with VIX volatility, and V4 with
+PCR/OI context. V4 does not change direction or volatility. The main replay retains its existing classification.
+The benchmark uses complete same-session one-minute candles for 15, 30, and 60-minute forward outcomes.
+Calendar months are split chronologically into oldest train, middle validation, and newest test and displayed newest
+first; fewer than three months produce an unsplit report. No model fitting, option fills, fees, or slippage are
+included. The benchmark is exploratory and does not establish profitability. No Greek values are required.
+Use **Download JSON** to save the replay results, evidence, and data-quality flags. The historical files do not
+provide ingestion timestamps. `trade_eligible` remains false.
+The default 2.5 ATR-ratio extreme threshold and neutral range-width bounds are unvalidated research assumptions.
+The calendar uses the repository's incomplete NSE holiday list and does not handle special sessions.
+
+## Shared research runner foundation
+
+The class-based [ResearchRunner](strategy_engine/runner.py) accepts an injected strategy and market API.
+Strategies receive one immutable completed event and their last committed state, not a reader, HTTP client,
+or future data frame. The initial `candle-audit` strategy counts valid and invalid candles. It is an integration
+probe, not a trading strategy or the market-regime classifier. Existing regime replay and legacy option P&L
+calculations are unchanged. The options builder adds historical simulated execution through the same runner;
+the candle audit remains non-trading. Paper/live adapters and approved trading-rule defaults are not enabled.
+
+### Build your own options strategy
+
+After active downloads finish, restart the viewer and refresh the browser. Open **Strategy Builder** and use
+**Options Strategy Builder**:
+
+Use **Predefined strategies** and **Load preset** to start a new editable draft from a long or short straddle,
+long or short strangle, short iron condor, bull put spread, or bear call spread. Saving creates a new saved
+strategy; it does not change the preset. The examples use one lot per leg, nearest saved expiry, five-minute
+NIFTY candles, and the example's entry and exit times. They have no entry or condition-based exit rules, daily
+limits, fees, or slippage. Zero loss limits provide no protection, and zero costs do not reflect actual costs.
+Review and edit these assumptions before backtesting. The presets are historical examples, not recommendations.
+
+Unlinked legs select their strikes and enter independently. A linked pair waits for both entry conditions before
+signaling entry together. Missing or uneven data can change strike relationships or leave partial positions;
+fills are not atomic and the runner does not guarantee a completed spread or straddle.
+
+1. Name the strategy and choose the underlying, candle interval, default expiry, and exit mode.
+2. Set the entry window, scheduled exit, daily loss/profit limits, per-fill all-in fee, and adverse slippage.
+   A zero daily limit disables that limit. The initial bull put spread is an example, not a recommended strategy
+   or trading-rule defaults from the regime Markdown. **New / reset to example** never changes saved strategies
+   or journals.
+3. Add up to eight expandable option legs. Choose buy/sell, CE/PE, lots, a fixed/ATM/OTM/ITM/delta/premium strike,
+   and inherited or overridden expiry. **Front-week** selects the nearest saved expiry, including monthly
+   dates; **Front-week + N** selects a later saved expiry. **Front-month** selects the last saved expiry in
+   the nearest eligible month; **Front-month + N** selects a later eligible month. Missing saved dates can
+   change the result, so these labels do not imply a verified exchange expiry calendar. A specific expiry date
+   can be set per leg. Signed delta uses the closest signed quote, for example `-0.5` for a put; premium
+   uses the closest positive option price, for example `100`. Ties use the lower strike. If no usable quote
+   exists, selection is reported unavailable rather than substituting a value.
+4. Add overall and per-leg entry/exit conditions, with **Match ALL/ANY**, comparisons, numeric/time values,
+   or indicator-to-indicator comparisons. Add nested condition groups to express, for example,
+   `(A AND B) OR (C AND B)`: select **Match ANY** on the outer group and **Match ALL** in each inner group.
+   Nested groups must not be empty. Each group supports up to 20 items, with up to 5 nested levels and
+   100 items per condition tree. Overall price/EMA/RSI use the underlying; leg indicators use the option.
+   Option VWAP requires observed volume. Spot-index VWAP is deliberately unavailable, not replaced with futures
+   VWAP. EMA(9/21) and Wilder RSI(14) warm up from each session's start and reset after data gaps.
+5. To express a 50% leg stop, use **P&L / entry premium (%) <= -50**; a 50% target uses **>= 50**.
+   P&L includes configured fees and slippage. Percentage denominators use absolute entry premium times units,
+   not margin or account capital. A leg percentage uses its own entry; the overall percentage includes every
+   filled entry that session, including closed legs and renewals. Empty root entry groups allow entries; empty
+   root exit groups do not trigger exits.
+   Optionally enable replacements and use **Add next leg** to build an ordered chain, for example,
+   original leg -> replacement 1 -> replacement 2 -> replacement 3. Edit each leg's copied contract and
+   condition settings. **Maximum replacement legs** defaults to 3 per original leg and can be changed;
+   reducing it does not delete configured legs. Each next leg waits for the preceding condition exit to fill,
+   then for its own and overall entry conditions to match. Non-final legs enter once; only the final leg can
+   repeat, from 1 to 20 entries per session, selecting its strike again for each entry. To add a successor,
+   first set the current final leg's entry limit to 1. Existing saved single replacements retain their limits.
+   Alternatively, enable **Automatically renew this leg after it exits** and set 1 to 25 renewals per session;
+   the original entry is not counted. Each renewal reuses the original leg's settings and conditions, selects a
+   contract again after the previous exit fills, and waits for entry and risk rules. For example, select the
+   strike by absolute delta 0.5 and set an exit of delta >= 0.7 for a call or <= -0.7 for a put. Selection uses
+   the closest available absolute delta; it does not guarantee exactly 0.5. Renewal and configured replacements
+   are separate choices. Inactive settings remain in the current draft but are not saved or used in a backtest.
+   To coordinate two legs, add a **Linked pair**, choose a trigger leg with automatic renewal and a follower,
+   then choose whether the follower uses its original settings or its next configured replacement or renewal.
+   A leader exit signals both open legs to close. Once both exit fills complete, the pair waits until both entry
+   conditions match before signaling entries together. Other legs continue independently. A follower's own exit
+   and replacement rules remain independent until the leader triggers a linked cycle. If original settings are
+   selected for a follower with a replacement chain, the linked entry consumes the next chain entry while using
+   the original settings. The pair does not re-enter when either applicable renewal limit is exhausted.
+   Alternatively, choose **Either leg exits both; do not renew** under **Linked exit behavior**. Either leg's
+   exit condition then closes both positions, and neither leg re-enters during that session, even if renewal
+   or replacement is configured. Other legs remain independent. A new session can enter the pair again.
+   To re-enter after either leg exits, choose **Either leg exits both; renew the pair** and set a per-session
+   pair renewal limit. Turn off individual renewal and replacement for both linked legs.
+   See [strategy lifecycle examples](#strategy-lifecycle-examples) for event sequences and review cases.
+6. **Save options strategy** persists a new definition in the journal's SQLite file. **Load selected** opens
+   the latest saved revision in a read-only summary, where you can review its configured rules or backtest it.
+   The summary omits unused optional controls but shows disabled risk limits and zero costs explicitly.
+   Select **Edit strategy** to see all controls and make changes. **Save changes** is enabled only when the
+   saved definition changes. Select it to choose **Overwrite original** or enter a different name and choose
+   **Save as new** to keep both. **Cancel edits** restores the loaded revision. Concurrent stale overwrites
+   fail instead of replacing another editor's revision.
+7. Select an inclusive historical range (maximum 51 calendar days) and **Run historical backtest**.
+   **Strategy Runner** opens the new run and shows progress, after-cost P&L, open exposure, and
+   missing-input counts. Its bounded decision journal, simulated-order signals, and simulated fills cover the
+   selected 100-event page. Signals show newly queued simulated actions, not confirmed fills or broker orders.
+   Older journal entries created before signal recording do not have a signals list.
+   **Pause/Resume** uses the run's immutable definition, not later edits to the builder. Runs created with an
+   incompatible older strategy version cannot resume; start a new run instead.
+
+Scheduled exits and daily limits apply in every exit mode. **Leg-wise** ignores overall condition exits;
+**Overall** ignores leg condition exits; **Hybrid** evaluates overall exits first. A leg exit can leave the other
+legs under their own rules or signal all remaining legs to close. Original legs enter at most once per session.
+Configured replacement chains advance in order, and their final legs may repeat within their entry limits.
+Overall exits, daily limits, scheduled exits, and **Close all remaining legs** prevent replacement entry.
+There is no overnight strategy, liquidity/volume
+fill constraint, margin model, or guarantee of atomic spread execution.
+
+Signals use only completed candles. Market orders are simulated at the next bar's observed opening price,
+with adverse basis-point slippage and the configured fee on each entry/exit fill. A scheduled exit must leave
+one complete bar before the last session bar, so it can fill without looking ahead. Missing next-bar fill
+prices fail the run rather than substituting a later price. Missing marks produce unavailable P&L, not zero;
+unclosed exposure at session end fails visibly. Missing condition inputs do not satisfy rules. Lots use only
+the repository's dated historical lot-size table; unknown underlyings fail instead of using today's broker size.
+Backtests are limited to 1,000,000 option minutes and use the repository's existing holiday calendar.
+Option delta and open interest come from the bar's final minute. If that value is missing, it remains unavailable
+instead of carrying forward an earlier minute from the same bar.
+
+`OptionBuilderStrategy` is injected into the same `ResearchRunner` as the audit. It receives no data/order
+client. The runner's optional execution adapter calls the local execution HTTP API before each strategy event.
+Execution responses, fills, positions, and costs are durable and idempotent by run/event in
+`research_executions`; a restart after an execution response but before the corresponding decision reuses
+that response instead of filling the order again. All decisions still record `trade_eligible: false`:
+this permission concerns real trading, not the historical simulation.
+
+Builder APIs use the existing loopback host/origin protections:
+
+- `GET /api/strategy-definitions` returns saved definitions, predefined examples, condition metrics, the editable example, and a
+  separate research-only Markdown reference.
+- `POST /api/strategy-definitions` accepts `definition`, optional `strategy_id`, and expected `revision`.
+- `POST /api/strategy-backtests` accepts `definition`, `start`, and `end`.
+- `POST /api/research-streams` additionally accepts `kind: "historical_options"`.
+- `POST /api/research-execution` accepts `run_id`, `stream_id`, and string `after`; it processes only that run's
+  next event and persisted order intents. It does not expose a live brokerage operation.
+
+### Strategy lifecycle examples
+
+These examples describe the current historical simulator, not trading advice or live orders. Assume five-minute
+candles, valid market data, satisfied overall entry conditions, and no global risk or scheduled exit unless
+stated otherwise. A signal based on a completed candle is queued for the next bar's observed open. A fill is
+recorded when that next bar is processed, before the next decision; a queued signal is not a fill.
+
+#### Ordered replacement legs
+
+Configure leg 1 with **Enter a replacement after this leg exits**, then add three replacement stages:
+
+1. Leg 1, a CE, enters and later reaches its own exit condition. The simulator queues its exit.
+2. After leg 1's exit fills, replacement 1, a PE with its own strike and entry/exit conditions, becomes
+   eligible. It waits until its entry conditions and the overall entry conditions match.
+3. After replacement 1 exits and that exit fills, replacement 2 becomes eligible. After replacement 2 exits
+   and its exit fills, replacement 3 becomes eligible.
+4. If replacement 3 has a maximum of two entries, it can enter once, exit, then enter once more. After the
+   second exit fills, the chain stops for the session. Earlier stages enter at most once.
+
+All stages are configured before the run. The maximum replacement-leg setting limits configured stages; it
+does not create them. The original entry is not one of those stages. A saved legacy single-replacement
+definition instead repeats its one replacement up to its configured entry limit.
+
+#### Automatic renewal of one leg
+
+Configure leg 1 as CE with **Strike by absolute delta** `0.5`, an exit of delta `>= 0.7`, and two automatic
+renewals. Do not configure a replacement chain on the same leg.
+
+1. The first entry selects the available CE closest to absolute delta `0.5`, for example `0.49`.
+2. If that contract's completed-candle delta reaches `0.7`, the simulator signals an exit. It waits for the
+   exit fill, then selects the currently available CE closest to absolute delta `0.5` and waits for the
+   original entry conditions before signaling renewal 1.
+3. Renewal 1 uses the original side, lots, expiry policy, strike selector, and entry/exit conditions. If it
+   exits, renewal 2 can follow in the same way. After renewal 2 exits, no further renewal occurs that session.
+   A new session starts with the original leg and a fresh limit.
+
+Selection uses absolute delta; conditions use the signed value. For a PE, a comparable example uses absolute
+delta `0.5` for selection and delta `<= -0.7` for exit. Selection waits if no usable delta is available;
+the closest available delta need not equal `0.5`.
+
+#### One-way linked pair with renewal
+
+Set leg 1 as the **Trigger leg**, leg 2 as its **Linked follower**, and **Linked exit behavior** to
+**Trigger leg exits both; renew the pair**. Enable automatic renewal on leg 1 and choose a follower policy.
+For example, leg 1 can be CE and leg 2 PE, each selecting its own contract near absolute delta `0.5`.
+
+For a concrete five-minute sequence, leg 1 exits when its CE delta is `>= 0.7`, and leg 2 uses original
+follower settings:
+
+1. At the `09:20` completed event, both entries qualify and two entry signals are queued.
+2. At the `09:25` event, those entries are recorded at the `09:20` bar open. If leg 1's completed-candle delta
+   is now `0.7`, the simulator queues both exit signals.
+3. At the `09:30` event, the exits are recorded at the `09:25` bar open. If both new contracts and entry
+   conditions qualify at `09:30`, two renewal entry signals are queued; otherwise the pair continues waiting.
+4. At the `09:35` event, those queued entries are recorded at the `09:30` bar open, if the required opens exist.
+
+The general behavior is:
+
+1. Initial entries wait until both legs can select a contract and both entry conditions match. The simulator
+   signals the two entries together. An unrelated leg 3 follows its own rules.
+2. If leg 1's exit condition matches, the simulator signals exits for leg 1 and the current open leg 2
+   position. It does not close leg 3 solely because of the link.
+3. The next pair entry waits until the required exit fills and any pending linked orders are resolved. It
+   then waits for both legs' entry conditions and the overall entry conditions to match on the same event.
+   The simulator reselects each contract and signals both entries together.
+4. With **Reuse original follower settings**, the new leg 2 uses its original side, option type, strike
+   selector, lots, expiry policy, and conditions. With **Use follower's next replacement or renewal**, it
+   uses the next configured follower stage or renewal; that option requires follower replacement or renewal.
+5. If leg 2 has a replacement chain and original settings are selected, the linked entry still consumes the
+   next chain entry, but uses the original settings and exit rules for that position. If the follower has no
+   replacement or renewal, original settings can be used again while the trigger leg has renewals available.
+6. If either leg has exhausted its applicable renewal or replacement entries, the pair does not re-enter.
+
+Before leg 1 triggers, leg 2 can independently exit and follow its own configured replacement or renewal.
+For example, if leg 2 has already renewed, a later leg 1 exit closes that current renewed leg 2, not its
+already-closed original position. A pending follower entry is cancelled when the trigger leg exits.
+
+#### Either leg exits the pair without renewal
+
+Create one linked pair, select both legs, and choose **Either leg exits both; do not renew**. No automatic
+renewal is required for this mode.
+
+- If leg 1 meets its exit condition, both open positions receive exit signals.
+- If leg 2 meets its exit condition first, both open positions receive exit signals.
+- If both conditions match on the same candle, each open position receives one exit signal.
+- After either exit, neither leg re-enters in that session, even if it has renewal or replacement settings.
+  Other unlinked legs continue unless a strategy-wide exit applies. The pair can enter again in a new session.
+
+This mode does not infer a market direction: each leg's configured exit conditions determine the trigger.
+
+#### Either leg exits and renews the pair
+
+Choose **Either leg exits both; renew the pair**, disable individual renewal and replacement for both legs,
+and set the maximum pair renewals per session. The initial entry is not counted. For example, with a limit
+of 3, either leg's exit closes both, then the original settings select fresh contracts and signal a new pair
+once both exit fills and entry conditions are satisfied. After the third renewed pair exits, it does not
+re-enter until a new session. Unrelated legs remain independent.
+
+Pair entries and exits are separate simulated orders, not atomic transactions. The pair limit is reserved when
+entry signals are made, counted when the first entry fills, and released if neither fills and all pending entries
+are cancelled. If only one entry fills and the other is no longer pending, the filled position is closed before
+another pair can enter. Overall exits, daily limits and scheduled exits take priority over renewal.
+
+#### Boundaries and failure cases
+
+- Multiple disjoint pairs are supported, for example leg 1 linked to leg 2 and leg 3 linked to leg 4.
+  A leg cannot be linked to itself, to multiple legs, or to an unknown leg. Overlapping links and cycles
+  are rejected.
+- Use **Leg-wise** or **Hybrid** exit mode for leg exit conditions. **Overall** ignores them. An overall
+  exit, a triggered daily limit, or the scheduled exit halts entries for the session. Choosing
+  **Close all remaining legs** also closes unrelated open legs and prevents further replacements.
+- If a required entry condition is false or unavailable, the affected entry waits. A linked initial entry or
+  linked re-entry waits for both legs. A comparison with missing input is unknown; another rule in a matching
+  `ANY` group can still trigger the exit. Empty condition groups are optional, and disabled exit modes ignore
+  their condition rules. The journal reports unavailable configured condition inputs as informational waiting
+  messages, while independent exits and scheduled closures continue.
+- A missing open-position mark makes P&L unavailable. If a daily loss or target is enabled, new entries wait
+  for P&L and the journal explains why; if both limits are disabled, missing daily P&L alone does not block
+  an otherwise eligible entry. An unavailable configured overall exit also blocks new entries, except before
+  the first fill when entry-premium P&L percentage is the only unavailable input affecting the exit. Missing
+  marks remain visible as data-quality issues, and P&L-based conditions cannot be evaluated from missing values.
+- A missing next-bar opening price fails the run rather than fabricating a fill. Open exposure at session end
+  or carried into the next session also fails. Simulated signals and fills are separate journal fields;
+  neither is a broker order. Fees apply per fill and adverse slippage applies to simulated fill prices.
+- Checkpoint replay reuses a committed execution result instead of filling the same order twice. The current
+  adapter does not model live order acknowledgements, partial fills, liquidity, broker rejection, or atomic
+  execution across legs.
+
+#### Review references and remaining coverage
+
+The implementation is in [option_strategy.py](strategy_engine/option_strategy.py),
+[definitions.py](strategy_engine/definitions.py), and [simulation.py](strategy_engine/simulation.py). The
+builder controls are in [strategy-builder.js](chain_viewer/strategy-builder.js). Focused lifecycle and
+checkpoint examples are exercised in [test_options_builder.py](../../tests/test_options_builder.py), and the
+link editor is covered in [strategy-builder.test.js](chain_viewer/tests/strategy-builder.test.js).
+
+Start with `test_chain_advances_after_fills_and_repeats_only_the_last_stage`,
+`test_auto_renew_reselects_delta_contract_and_reuses_conditions`,
+`test_linked_follower_independently_renews_until_leader_triggers`, and
+`test_linked_either_exit_closes_both_without_renewal`. From the repository root, run the focused cases with:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\test_options_builder.py -q -k "linked or renew or replacement or chain"
+```
+
+The linked-order cancellation tests inject pending orders into the execution snapshot passed to the strategy;
+the current simulation adapter does not emit pending open orders after processing an event. A real broker
+integration needs separate end-to-end tests for delayed acknowledgement, cancellation races, partial fills,
+rejection, and recovery.
+`test_linked_leg_lifecycle_runs_through_http` covers saving and running one-way renewal and either-leg exit
+through the HTTP endpoints. It does not cover every follower policy or replacement configuration. Browser
+inspection has not verified populated simulated-order rows against a real run.
+
+### Load and run the Markdown strategy
+
+In **Strategy Runner**, select `md-regime-v1` in **Shared research runner**, choose NIFTY and five-minute
+candles, then choose historical dates and select **Start research run**.
+
+The research strategy evaluates bullish/bearish/neutral conditions, two-bar confirmation, invalidation, and
+volatility using the existing engine's implementation assumptions. It is not an options definition and does not
+create option legs or place orders. The built-in strategy remains available after restart.
+
+`MarkdownRegimeStrategy` uses the existing `ResearchRunner` and historical HTTP event API. A `historical_regime`
+stream uses the existing replay's observation/indicator preparation, with no optional futures, VIX or PCR/OI.
+Both the strategy and legacy classifier replay call the same `RegimeClassifier.evaluate` and `Stabilizer`;
+there is no second implementation of the regime rules. The CLI's existing `run` command remains candle-audit only.
+
+Warm-up uses up to 30 calendar days of saved prior history, requiring at least 100 valid bars and a valid
+previous session. Earlier warm-up events are explicitly journaled before the selected date range. They update
+confirmation state but never produce selected-period research signals. Missing data remains invalid and visible.
+If the range exceeds available warm-up, affected decisions stay UNCERTAIN instead of inventing data.
+The UI reports warm-up and selected-period counts separately.
+
+Every event, indicator input, data assessment, decision and confirmation checkpoint persists in the same SQLite
+research journal. Pause/restart/resume restores the pending confirmation count without duplicate events.
+Regime, confirmation, volatility and research-signal columns appear in the decision journal. No execution
+adapter or order operation is enabled for this strategy.
+
+Select **Use sample in Market Regime Replay** to load NIFTY, five-minute candles, and **Spot-only V1**.
+Choose historical dates, select **Check data**, then **Run replay**. Previous-session candles and at least
+100 valid warm-up bars are required. No test date or synthetic market prices are supplied by the sample.
+This optional comparison view is separate from the shared runner and does not create a research run.
+
+Spot-only V1 sends `spot_only=1` to `GET /api/market-regime`. It does not load futures, VIX or option-chain data,
+and its saved availability checks are isolated from context-enabled checks. Choose **Available optional context**
+to restore the existing replay. Replay results can be downloaded as JSON; no order-execution journal or trading
+P&L is created by this reference.
+
+The MD gives initial trend ADX >20 and a hysteresis example >22; the engine uses >22. It also uses a 2-to-12 ATR
+range-width filter, two consecutive higher/lower structure bars, and an ATR-only EXTREME threshold >2.5.
+These additional choices are displayed as experimental implementation assumptions, not claimed MD defaults.
+Optional contexts and live feed freshness are outside the sample. Real trade eligibility remains false.
+
+### Run from the viewer
+
+After active downloads finish, restart the viewer and refresh the browser. Open **Strategy Runner**, then use
+the **Shared research runner** section. The legacy mark-to-market form and its JavaScript
+module have been removed; the compatibility HTTP endpoint and Python calculation helpers remain unchanged.
+
+1. Select `candle-audit`, a symbol, an inclusive historical date range, and a candle interval.
+2. Select **Start research run**. Progress shows committed events, valid/invalid counts, the last event time,
+   and any run failure. The worker continues when you leave the tab; journal polling stops while it is hidden.
+3. Use **Pause** to finish the current event and save its checkpoint. Wait for the worker to stop, then select
+   **Resume saved run** to continue with the original saved configuration, not edited form fields.
+4. Choose a saved run to read its journal. **Previous/Next 100 events** navigate bounded journal pages.
+   The selector lists the latest 100 runs; older run IDs remain accessible through the API or journal CLI.
+5. **Reset new-run settings** clears the form and restores the default five-minute interval. It does not alter
+   an active run, delete any journal, or supply trading-rule defaults.
+
+The viewer runs one managed research job at a time, outside its single-threaded request handlers. The worker
+uses the same `ResearchRunner` and historical HTTP market API as the CLI. Failures remain in the journal and
+are shown in the UI. Saved runs survive a viewer restart and do not automatically resume. Confirm that no other
+process owns a recovered run before resuming it; this foundation does not implement a distributed execution lease.
+
+UI runs default to `.strategy_research.sqlite` under the option store; the UI displays its full path. To choose
+a local, non-synced journal file instead, start the viewer with:
+
+```powershell
+.\.venv\Scripts\python.exe -m history_option_data.storage.chain_server --research-journal .\results\strategy-journal.sqlite
+```
+
+Additional viewer APIs:
+
+- `GET /api/research-runs` lists saved runs, available research strategies, and the journal path without creating
+  an empty journal.
+- `POST /api/research-runs` accepts `strategy`, `symbol`, `start`, `end`, and string `interval` to start a new run.
+- `GET /api/research-run?run_id=...&after=0&limit=100` reads a consistent checkpoint and decision page.
+- `POST /api/research-runs/control` accepts `run_id` and `action` (`pause` or `resume`).
+
+The historical adapter uses the viewer's HTTP API even for local replay:
+
+- `POST /api/research-streams` accepts `symbol`, `start`, `end`, and string `interval` (default `"5"`).
+- `GET /api/research-stream-event?stream_id=...&after=0` returns `pending`, one `event`, or `complete`.
+- `POST /api/research-streams/close` accepts `stream_id` and releases the stream.
+
+Mutations require the viewer's existing loopback host and origin protections. Each stream reads saved candles
+in its own process, without using the viewer's shared DuckDB connection. At most two streams remain allocated,
+including closing streams whose results are still being collected. Each loader writes its result to a private
+temporary directory, which is removed when the stream closes. Closing a stream stops its loader process; viewer
+shutdown stops its remaining loaders. An abrupt termination of the viewer does not guarantee cleanup of child
+processes or temporary files. An unresponsive temporary filesystem can still delay result collection or cleanup.
+Close streams when finished; abandoned stream IDs must be closed through the API. A stream
+snapshots its data at load time. Start another stream to see downloads that finish later. Historical ranges must
+end before today and span at most 366 calendar days. Scripts embedding the viewer or streams must start them
+under an `if __name__ == "__main__":` guard so spawned workers can import the script safely.
+
+An API cursor selects the next event after the committed sequence; the runner rejects gaps, duplicate IDs, and
+decreasing event times. Bar timestamps denote completion, not the opening minute. Missing or invalid minutes
+produce explicit invalid events with null prices; no prices are fabricated. Short final bars are excluded.
+The injected wait function controls pending-data polling and optional event pacing without changing decisions.
+The same runner can consume other normalized event APIs, but paper/live behavior has not been implemented or
+certified. The source fingerprint covers the complete delivered stream; changes require a new run ID rather
+than silently resuming a different dataset.
+
+To run a candle audit from another terminal instead, choose a local, non-synced journal path:
+
+```powershell
+.\.venv\Scripts\python.exe -m history_option_data.storage.strategy_engine run --symbol NSE:NIFTY50-INDEX --start 2026-12-21 --end 2026-12-21 --journal .\results\strategy-journal.sqlite --run-id candle-audit-20261221
+```
+
+### Persistent, multi-process journal
+
+The [journal](strategy_engine/journal.py) is a SQLite file, separate from data-availability checks. Each
+successful event commits its input, decision, updated strategy state, and cursor in one durable transaction.
+Every decision records `trade_eligible: false`. Failures are recorded separately and re-raised. An abrupt
+process exit retains committed events and discards an unfinished transaction. Restart with the same run ID,
+source, strategy version, and configuration to continue after the last committed event without appending
+duplicates. A paused or failed run additionally requires `--resume`; a completed run remains complete.
+Strategies must keep recoverable state in their returned decision and have no external side effects.
+
+WAL mode permits multiple reader processes while a writer commits. `ResearchJournalReader` opens the file
+read-only and never creates a missing journal. Each `report` reads its run checkpoint and paginated decisions
+within one consistent database snapshot. Later calls see later commits. Writes are serialized by SQLite;
+stale checkpoint writes fail explicitly. Run only one active runner per run ID. This is not a distributed
+order-execution ownership or broker-reconciliation mechanism.
+
+Read from another terminal or process, even when the runner is stopped and the server is unavailable:
+
+```powershell
+.\.venv\Scripts\python.exe -m history_option_data.storage.strategy_engine journal --journal .\results\strategy-journal.sqlite --run-id candle-audit-20261221 --after 0 --limit 100
+```
+
+Use the last returned event sequence as `--after` for the next page. Keep the SQLite database on a local disk:
+WAL does not support readers on different machines through a network share. Do not copy just the main file
+while it is active; its `-wal` and `-shm` sidecars may be required. Use SQLite's backup facility for a live copy.
+Approved trading-rule defaults, regime-based option entry conditions, paper/live execution, partial brokerage fills,
+broker reconciliation, and real-order recovery remain separate implementation gates. The builder's example
+reset and historical simulation do not certify these capabilities. No server restart or real order placement
+is required to read an existing journal through the journal CLI.
+
 By default, the viewer reads and downloads option data under `LOCAL_RESULTS_DIR\contracts\expiry-data` and underlying
 candles under `LOCAL_RESULTS_DIR\local_runner\history`, using `LOCAL_RESULTS_DIR` from `local.settings.json`.
 As with the local runner, a shell environment value takes precedence; if neither is set, the runner's default
@@ -194,7 +659,7 @@ expiry, contract, minute or Greek is present.
 
 ## Run historical strategies
 
-The **Strategy Runner** tab calculates historical mark-to-market P&L from saved option candles. Select a saved symbol,
+The compatibility API calculates historical mark-to-market P&L from saved option candles. Select a saved symbol,
 trading day and expiry, choose an entry and end time on that day, and add one or more call or put legs. Each leg
 specifies buy or sell, a positive quantity in units, and a fixed strike or an `ATM`, `ATM+1`, `OTM1` or `ITM1` selector.
 The expiry list contains expiries with saved option candles for the selected symbol and trading day.
@@ -233,7 +698,7 @@ yet supported.
 - Expiry dates, contract lists, and manifests are written as local JSON; the shared writer creates parent directories. [store.py:OptionDataStore.save_expiry_dates] [store.py:OptionDataStore.save_contracts] [manifest.py:ExpiryManifest.save] [layout.py:write_json]
 - Lot-size data is saved as local Parquet under `LOCAL_RESULTS_DIR/lot-sizes` or `results/lot-sizes`; the fallback may call the Fyers symbol master. [lot_size.py:default_lot_size_dir] [lot_size.py:LotSizeStore.ensure] [lot_size.py:_master_lot_size]
 - Snapshot methods write local Parquet files. [duckdb_reader.py:OptionDataReader.save_chain_snapshot] [duckdb_reader.py:OptionDataReader.save_day_snapshots]
-- `serve` binds an HTTP server to `127.0.0.1`, can open the browser, and serves the bundled page (`chain_viewer/index.html` and `style.css`, plus the ES modules `main.js`, `shared.js`, `chain.js`, `downloader.js` and `strategy.js`, all under `/static/`) and JSON routes. Strategy form validation lives in `strategy_request.py` and the background availability and selector scans in `chain_jobs.py`. [chain_server.py:serve] [chain_server.py:make_handler] [strategy_request.py:StrategyWindow] [strategy_request.py:parse_legs] [chain_jobs.py:AvailabilityChecks] [chain_jobs.py:SelectorScans]
+- `serve` binds an HTTP server to `127.0.0.1`, can open the browser, and serves the bundled page (`chain_viewer/index.html` and `style.css`, plus the ES modules `main.js`, `shared.js`, `chain.js`, `downloader.js`, `strategy-builder.js`, `research-runner.js` and `regime.js`, all under `/static/`) and JSON routes. Compatibility API validation lives in `strategy_request.py` and the background availability and selector scans in `chain_jobs.py`. [chain_server.py:serve] [chain_server.py:make_handler] [strategy_request.py:StrategyWindow] [strategy_request.py:parse_legs] [chain_jobs.py:AvailabilityChecks] [chain_jobs.py:SelectorScans]
 
 ## R2/S3 and Local Output Boundary
 
