@@ -6,6 +6,16 @@ export function enableTableScrolling(element) {
   element.closest(".bootstrap-table").querySelector(".fixed-table-container").tabIndex = 0;
 }
 
+export function preserveTableScroll(element, update) {
+  const container = element.closest(".bootstrap-table")?.querySelector(".fixed-table-container");
+  if (!container) return update();
+  const { scrollLeft, scrollTop } = container;
+  const result = update();
+  container.scrollLeft = scrollLeft;
+  container.scrollTop = scrollTop;
+  return result;
+}
+
 export function paginateTable(element, options = {}) {
   if (!window.jQuery?.fn.bootstrapTable) throw new Error(DEPENDENCY_MESSAGE);
   window.jQuery(element).bootstrapTable({ ...PAGINATION_OPTIONS, ...options });
@@ -190,8 +200,8 @@ export class HeaderFilters {
 }
 
 export function createServerTable({ id, columns, fetchRows, onMessage, sort, order, empty, label,
-  errorLabel = label, scopeKey = "job_id", noSelection = "No job selected." }) {
-  let table = null, scope = "", ticket = 0, pending = false;
+  errorLabel = label, scopeKey = "job_id", noSelection = "No job selected.", preserveScroll = false }) {
+  let table = null, scope = "", renderedScope = "", ticket = 0, pending = false;
   const filters = new HeaderFilters(id, columns,
     (field, selected) => scope ? fetchRows({ [scopeKey]: scope, distinct: field, selected: JSON.stringify(selected) })
       .then(result => result.values) : Promise.resolve([]),
@@ -201,6 +211,7 @@ export function createServerTable({ id, columns, fetchRows, onMessage, sort, ord
     if (!selectedScope) {
       pending = false;
       request.success({ total: 0, rows: [] });
+      renderedScope = "";
       onMessage(noSelection);
       return;
     }
@@ -210,7 +221,12 @@ export function createServerTable({ id, columns, fetchRows, onMessage, sort, ord
     fetchRows(query).then(result => {
       if (mine !== ticket) return;
       pending = false;
-      request.success(result);
+      if (preserveScroll && renderedScope === selectedScope) {
+        preserveTableScroll(table[0], () => request.success(result));
+      } else {
+        request.success(result);
+      }
+      renderedScope = selectedScope;
       onMessage(result.total ? `${result.total} matching ${label} records.` : empty);
     }).catch(error => {
       if (mine !== ticket) return;

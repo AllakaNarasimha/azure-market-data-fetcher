@@ -139,3 +139,44 @@
   .strategy-form input { max-width: 150px; }
   .strategy { background: #fff; padding: 10px; }
   .strategy h2 { font-size: 15px; margin: 0 0 8px; }
+
+
+.pv-layout { display: grid; grid-template-columns: minmax(260px, 340px) minmax(0, 1fr); gap: 16px; align-items: start; }
+.pv-right { min-width: 0; }
+#pv-tab-pnl .download-table { overflow: auto; max-height: min(320px, 50vh); }
+#pv-pnl th:first-child, #pv-pnl td:first-child { position: sticky; left: 0; background: #fff; z-index: 1; }
+#pv-pnl th:first-child { background: #fafafa; z-index: 2; }
+#pv-pnl th:nth-child(7), #pv-pnl td:nth-child(7) { text-align: left; }
+#pv-pnl td:nth-child(7) { min-width: 180px; max-width: 320px; white-space: normal; overflow-wrap: anywhere; }
+.pv-left { border: 1px solid #ddd; border-radius: 4px; padding: 10px; }
+.pv-left h5 { margin: 0 0 8px; font-size: 14px; }
+#pv-legs { list-style: none; margin: 8px 0; padding: 0; }
+.pv-leg { display: flex; gap: 6px; align-items: center; padding: 4px 0; border-bottom: 1px solid #eee; font-size: 12px; }
+.pv-side { padding: 0 6px; border-radius: 3px; font-weight: 600; }
+.pv-side.buy { background: #d4edda; color: #198754; }
+.pv-side.sell { background: #f8d7da; color: #dc3545; }
+.pv-row { display: flex; justify-content: space-between; padding: 5px 0; font-size: 13px; }
+.pv-gain { color: #198754; }
+.pv-loss { color: #dc3545; }
+.pv-tabs { display: flex; gap: 4px; border-bottom: 2px solid #ddd; margin-bottom: 8px; }
+.pv-tabs button { border: 0; background: none; padding: 8px 14px; cursor: pointer; font-weight: 600; }
+.pv-tabs button[aria-pressed="true"] { border-bottom: 3px solid #2f6f7a; margin-bottom: -2px; }
+.pv-chart { width: 100%; height: auto; }
+.pv-line { stroke-width: 2; }
+.pv-line.expiry { stroke: #0d6efd; }
+.pv-line.t0 { stroke: #fd7e14; stroke-dasharray: 5 3; }
+.pv-line.equity { stroke: #198754; }
+.pv-line.price { stroke: #2f6f7a; }
+.pv-area.gain { fill: rgba(40, 167, 69, 0.18); }
+.pv-area.loss { fill: rgba(253, 126, 20, 0.2); }
+.pv-band { fill: rgba(108, 117, 125, 0.12); }
+.pv-grid { stroke: #e3e3e3; }
+.pv-zero { stroke: #666; }
+.pv-marker { stroke: #999; stroke-dasharray: 3 3; }
+.pv-marker.spot { stroke: #198754; }
+.pv-label { font-size: 10px; fill: #444; }
+@media (max-width: 800px) { .pv-layout { grid-template-columns: 1fr; } }
+.pv-dot { width: 12px; height: 12px; border-radius: 50%; margin-left: auto; flex: none; }
+.pv-dot.open { background: #28c940; }
+.pv-dot.closed { background: #adb5bd; }
+.pv-leg.closed { opacity: 0.8; }

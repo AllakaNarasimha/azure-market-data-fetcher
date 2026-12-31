@@ -87,7 +87,7 @@ def load_option_events(underlying: Path, store_root: Path, symbol: str, start: s
         grouped = minutes.resample(f"{interval}min", origin=origin)
         aggregated = grouped.agg({"open": "first", "high": "max", "low": "min", "close": "last",
                                   "volume": "sum"})
-        for field in ("open_interest", "delta"):
+        for field in ("open_interest", "implied_volatility", "delta", "gamma", "theta", "vega"):
             aggregated[field] = minutes[field].iloc[interval - 1::interval].to_numpy()
         complete = valid.resample(f"{interval}min", origin=origin).sum().eq(interval)
         aggregated["close"] = aggregated["close"].where(complete)
@@ -111,6 +111,9 @@ def load_option_events(underlying: Path, store_root: Path, symbol: str, start: s
                      "lot_size": lot_size, "open": finite(row.open), "close": finite(row.close),
                      "delta": finite(row.delta) if complete.loc[at] else None,
                      "oi": finite(row.open_interest) if complete.loc[at] else None}
+            quote.update({name: finite(row[column]) if complete.loc[at] else None
+                          for name, column in (("iv", "implied_volatility"), ("gamma", "gamma"),
+                                               ("theta", "theta"), ("vega", "vega"))})
             quote.update({name: finite(row[name]) for name in ("ema9", "ema21", "rsi14", "vwap")})
             quotes.setdefault(stamp, []).append(quote)
     digest = hashlib.sha256()

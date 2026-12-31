@@ -144,6 +144,131 @@ def test_condition_groups_compare_indicators_and_do_not_treat_missing_data_as_a_
         validate_definition(config)
 
 
+def test_nearest_entry_selects_closest_contract_on_either_side_within_tolerance():
+    config = strategy_config()
+    leg = config["legs"][0]
+    leg.update(option_type="CE", strike=100)
+    leg["entry"] = group({**rule("delta", "nearest", 0.5), "tolerance": 0.05})
+    strategy = OptionBuilderStrategy(config)
+    base = event()
+    data = base.data
+    data["options"] = [
+        {**data["options"][0], "contract": f"call-{strike}", "option_type": "CE",
+         "strike": strike, "delta": delta}
+        for strike, delta in [(100, 0.44), (110, 0.48), (120, 0.53)]
+    ]
+    current = MarketEvent(base.sequence, base.event_id, base.as_of, base.kind, json_object(data))
+    state, _ = apply(strategy, current, strategy.initial_state())
+    assert [order["contract"] for order in state["orders"]] == ["call-110"]
+
+    data["options"][1]["delta"] = 0.56
+    current = MarketEvent(base.sequence, base.event_id, base.as_of, base.kind, json_object(data))
+    state, _ = apply(strategy, current, strategy.initial_state())
+    assert [order["contract"] for order in state["orders"]] == ["call-120"]
+
+    data["options"][2]["delta"] = 0.56
+    current = MarketEvent(base.sequence, base.event_id, base.as_of, base.kind, json_object(data))
+    state, _ = apply(strategy, current, strategy.initial_state())
+    assert state["orders"] == []
+
+
+def test_nearest_entry_checks_only_closest_contract_before_other_conditions():
+    config = strategy_config()
+    leg = config["legs"][0]
+    leg["entry"] = group({**rule("delta", "nearest", -0.5), "tolerance": 0.05}, rule("price", "gt", 100))
+    strategy = OptionBuilderStrategy(config)
+    base = event()
+    data = base.data
+    data["options"] = [
+        {**data["options"][0], "contract": "closest", "strike": 100, "delta": -0.49, "close": 90},
+        {**data["options"][0], "contract": "other", "strike": 110, "delta": -0.52, "close": 110},
+    ]
+    current = MarketEvent(base.sequence, base.event_id, base.as_of, base.kind, json_object(data))
+    state, _ = apply(strategy, current, strategy.initial_state())
+    assert state["orders"] == []
+
+
+@pytest.mark.parametrize(("delta", "enters"), [(-0.6, False), (-0.51, True)])
+def test_nearest_entry_enforces_tolerance_with_nested_match_any(delta, enters):
+    config = strategy_config()
+    nearest = {**rule("delta", "nearest", -0.5), "tolerance": 0.05}
+    config["legs"][0]["entry"] = group(group(nearest), rule("price", "gt", 50), mode="any")
+    strategy = OptionBuilderStrategy(config)
+    state, _ = apply(strategy, event(delta=delta), strategy.initial_state())
+    assert bool(state["orders"]) is enters
+
+
+def test_nearest_entry_uses_selected_expiry_breaks_ties_by_strike_and_waits_for_data():
+    config = strategy_config()
+    config["legs"][0]["entry"] = group({**rule("delta", "nearest", -0.5), "tolerance": 0.05})
+    strategy = OptionBuilderStrategy(config)
+    base = event()
+    data = base.data
+    data["options"] = [
+        {**data["options"][0], "contract": "lower", "strike": 90, "delta": -0.45},
+        {**data["options"][0], "contract": "upper", "strike": 110, "delta": -0.55},
+        {**data["options"][0], "contract": "next-expiry", "strike": 100, "delta": -0.5,
+         "expiry": "2026-12-29"},
+    ]
+    current = MarketEvent(base.sequence, base.event_id, base.as_of, base.kind, json_object(data))
+    state, _ = apply(strategy, current, strategy.initial_state())
+    assert [order["contract"] for order in state["orders"]] == ["lower"]
+
+    data["options"][0]["delta"] = data["options"][1]["delta"] = None
+    current = MarketEvent(base.sequence, base.event_id, base.as_of, base.kind, json_object(data))
+    state, decision = apply(strategy, current, strategy.initial_state())
+    assert state["orders"] == []
+    assert "Waiting for leg-1 nearest entry input" in decision.reason
+
+
+def test_nearest_exit_uses_open_contract_and_current_option_chain():
+    config = strategy_config()
+    config["legs"][0]["exit"] = group({**rule("delta", "nearest", -0.7), "tolerance": 0.05})
+    strategy = OptionBuilderStrategy(config)
+    state, _ = apply(strategy, event(), strategy.initial_state())
+    base = event(2, "09:25", delta=-0.68)
+    data = base.data
+    data["options"].append({**data["options"][0], "contract": "other", "strike": 110, "delta": -0.71})
+    current = MarketEvent(base.sequence, base.event_id, base.as_of, base.kind, json_object(data))
+    state, _ = apply(strategy, current, state)
+    assert state["orders"] == []
+
+    base = event(3, "09:30", delta=-0.69)
+    data = base.data
+    data["options"].append({**data["options"][0], "contract": "other", "strike": 110, "delta": -0.74})
+    current = MarketEvent(base.sequence, base.event_id, base.as_of, base.kind, json_object(data))
+    state, _ = apply(strategy, current, state)
+    assert [order["action"] for order in state["orders"]] == ["close"]
+    assert "Option delta -0.69 nearest to -0.7 (tolerance 0.05)" in state["orders"][0]["reason"]
+
+
+def test_nearest_overall_conditions_support_numeric_and_time_tolerances():
+    assert evaluate(group({**rule("price", "nearest", 100), "tolerance": 0.05}),
+                    {"price": 100.05}, entry=True) is True
+    assert evaluate(group({**rule("price", "nearest", 100), "tolerance": 0.05}),
+                    {"price": 99.94}, entry=True) is False
+    assert evaluate(group({**rule("time", "nearest", "09:30"), "tolerance": 5}),
+                    {"time": "09:25"}, entry=True) is True
+    assert evaluate(group({**rule("price", "nearest", 100), "tolerance": 0.05}),
+                    {"price": None}, entry=True) is None
+
+
+def test_nearest_validation_rejects_missing_tolerance_and_multiple_contract_selectors():
+    config = strategy_config()
+    config["legs"][0]["entry"] = group(rule("delta", "nearest", -0.5))
+    with pytest.raises(ValueError):
+        validate_definition(config)
+    config["legs"][0]["entry"] = group({**rule("delta", "nearest", -0.5), "tolerance": -0.01})
+    with pytest.raises(ValueError, match="tolerance"):
+        validate_definition(config)
+    config["legs"][0]["entry"] = group(
+        {**rule("delta", "nearest", -0.5), "tolerance": 0.05},
+        {**rule("price", "nearest", 100), "tolerance": 2},
+    )
+    with pytest.raises(ValueError, match="one nearest"):
+        validate_definition(config)
+
+
 @pytest.mark.parametrize("metric", ["pnl", "pnl_percent"])
 def test_entry_validation_does_not_remove_supported_overall_exit_metrics(metric):
     config = strategy_config()
@@ -224,6 +349,28 @@ def test_missing_percentage_after_first_fill_blocks_later_entries():
     assert state["orders"] == []
     assert state["execution"]["positions"]["leg-1"]["status"] == "open"
     assert "overall exit input" in decision.reason
+
+
+def test_open_positions_carry_mark_lot_size_greeks_and_spot_for_the_viewer():
+    strategy = OptionBuilderStrategy(strategy_config())
+    state, _ = apply(strategy, event(), strategy.initial_state())
+    state, _ = apply(strategy, event(2, "09:25", price=90, iv=18.5, gamma=0.02, theta=-3, vega=7), state)
+    position = state["execution"]["positions"]["leg-1"]
+    assert (position["lot_size"], position["mark"], position["iv"]) == (65, 90, 18.5)
+    assert (position["delta"], position["gamma"], position["theta"], position["vega"]) == (-0.5, 0.02, -3, 7)
+    assert state["execution"]["spot"] == 100
+
+
+def test_position_keeps_signal_time_greeks_and_indicators_at_entry():
+    strategy = OptionBuilderStrategy(strategy_config())
+    state, _ = apply(strategy, event(), strategy.initial_state())
+    state, _ = apply(strategy, event(2, "09:25", price=90, iv=18.5, delta=-.2), state)
+    position = state["execution"]["positions"]["leg-1"]
+    snapshot = position["entry_snapshot"]
+    assert snapshot["spot"] == 100
+    assert snapshot["option"]["delta"] == -0.5 and snapshot["option"]["iv"] != 18.5
+    assert set(snapshot["underlying"]) == {"ema9", "ema21", "rsi14"}
+    assert position["entry_reason"] == "Entry condition met"
 
 
 @pytest.mark.parametrize("condition", ["entry", "exit"])
@@ -1541,6 +1688,63 @@ def test_hybrid_overall_exit_and_daily_limit_halt_waiting_entries():
     assert "priority" in decision.reason
 
 
+@pytest.mark.parametrize(("cause", "price", "time", "expected"), [
+    ("loss", 120, "09:25", "Daily loss limit reached"),
+    ("target", 80, "09:25", "Daily profit target reached"),
+    ("scheduled", 100, "15:20", "Scheduled exit time reached"),
+    ("overall", 100, "09:25", "Overall exit condition met"),
+    ("loss_and_scheduled", 120, "15:20", "Daily loss limit reached"),
+])
+def test_exit_reason_identifies_global_trigger_and_survives_fill(cause, price, time, expected):
+    config = strategy_config()
+    if cause in ("loss", "loss_and_scheduled"):
+        config["daily_loss"] = 1
+    elif cause == "target":
+        config["daily_target"] = 1
+    elif cause == "overall":
+        config["exit"] = group(rule("time", "ge", "09:25"))
+    strategy = OptionBuilderStrategy(config)
+    state, _ = apply(strategy, event(), strategy.initial_state())
+    state, decision = apply(strategy, event(2, time, price=price), state)
+    reason = state["orders"][0]["reason"]
+    assert expected in reason
+    assert expected in decision.reason
+    if cause == "loss_and_scheduled":
+        assert "Scheduled exit time reached" in reason
+    if cause == "overall":
+        assert "09:25" in reason
+    next_time = "15:25" if time == "15:20" else "09:30"
+    state, decision = apply(strategy, event(3, next_time, price=price), state)
+    assert state["execution"]["positions"]["leg-1"]["exit_reason"] == reason
+    assert expected in decision.reason
+
+
+def test_leg_exit_reason_reports_only_matched_nested_conditions():
+    config = strategy_config()
+    config["legs"][0]["exit"] = group(
+        group(rule("delta", "ge", 0.7), rule("delta", "le", -0.7), mode="any"))
+    strategy = OptionBuilderStrategy(config)
+    state, _ = apply(strategy, event(), strategy.initial_state())
+    state, _ = apply(strategy, event(2, "09:25", delta=-0.72), state)
+    reason = state["orders"][0]["reason"]
+    assert "Option delta -0.72 <= -0.7" in reason
+    assert ">= 0.7" not in reason
+
+
+def test_linked_leg_exit_reasons_show_the_matched_rule_and_triggering_leg():
+    strategy = OptionBuilderStrategy(either_renew_config())
+    state, _ = apply(strategy, linked_event(1, "09:20"), strategy.initial_state())
+    state, _ = apply(strategy, linked_event(2, "09:25", call=(.7, .5)), state)
+    orders = {order["leg_id"]: order for order in state["orders"]}
+    assert "Option delta 0.7 >= 0.7" in orders["leg-1"]["reason"]
+    assert "linked leg" in orders["leg-2"]["reason"]
+    assert "Option delta 0.7 >= 0.7" in orders["leg-2"]["reason"]
+    assert orders["leg-2"]["trigger_leg"] == "leg-1"
+    state, _ = apply(strategy, linked_event(3, "09:30", call=(.7, .5)), state)
+    assert state["execution"]["positions"]["leg-1"]["exit_reason"] == orders["leg-1"]["reason"]
+    assert state["execution"]["positions"]["leg-2"]["exit_reason"] == orders["leg-2"]["reason"]
+
+
 @pytest.mark.parametrize("remaining,expected", [("reevaluate", 1), ("close_all", 2)])
 def test_remaining_leg_action_and_hybrid_overall_priority(remaining, expected):
     config = strategy_config()
@@ -1558,6 +1762,21 @@ def test_remaining_leg_action_and_hybrid_overall_priority(remaining, expected):
     state, decision = apply(strategy, event(2, "09:25", price=90), state)
     assert len(state["orders"]) == 2
     assert "priority" in decision.reason
+
+
+def test_legs_closed_after_another_exit_name_the_leg_that_triggered_it():
+    config = strategy_config()
+    config["legs"].append({**copy.deepcopy(config["legs"][0]), "id": "hedge", "side": "buy"})
+    config["remaining_action"] = "close_all"
+    config["legs"][0]["exit"] = group(rule("pnl", "gt", 0))
+    strategy = OptionBuilderStrategy(config)
+    state, _ = apply(strategy, event(), strategy.initial_state())
+    state, _ = apply(strategy, event(2, "09:25", price=90), state)
+    triggers = {order["leg_id"]: order["trigger_leg"] for order in state["orders"]}
+    first = config["legs"][0]["id"]
+    assert triggers == {first: first, "hedge": first}
+    assert "P&L after costs (INR)" in next(order["reason"] for order in state["orders"] if order["leg_id"] == "hedge")
+
 
 def test_unpriced_fill_or_unclosed_exposure_fails_instead_of_fabricating_a_trade():
     strategy = OptionBuilderStrategy(strategy_config())

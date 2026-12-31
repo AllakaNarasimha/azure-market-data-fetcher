@@ -228,14 +228,20 @@
   <section id="panel-strategy" class="strategy" role="tabpanel" aria-labelledby="tab-strategy" hidden>
     <h2>Strategy Runner</h2>
     <section class="download-section" aria-labelledby="saved-backtest-title">
-      <h3 id="saved-backtest-title">Run a saved options strategy</h3>
-      <p>Runs use the latest saved strategy revision and simulate orders only. Select an inclusive range of up to 51 calendar days.</p>
+      <h3 id="saved-backtest-title">Run a saved or predefined options strategy</h3>
+      <p>Runs use the latest saved strategy revision or predefined example and simulate orders only. Select an inclusive range of up to 51 calendar days. Interval and times apply only to this run; the strategy stays unchanged.</p>
+      <p>Entry must be at or after the start, and exit at or before the end: 1 min 09:16-15:29; 5 min 09:20-15:25; 15 min 09:30-15:15; 30 min 09:45-14:45; 60 min 10:15-14:15 (IST). Entry must be before exit.</p>
       <form id="saved-backtest-form" class="strategy-form">
-        <label>Saved strategy <select id="saved-backtest-strategy" required disabled></select></label>
+        <label>Strategy <select id="saved-backtest-strategy" required disabled></select></label>
         <label>From <input id="saved-backtest-start" type="date" required></label>
         <label>To <input id="saved-backtest-end" type="date" required></label>
+        <label>Interval <select id="saved-backtest-interval" required disabled><option value="" selected disabled>Choose interval</option><option value="1">1 minute</option><option value="5">5 minutes</option><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">60 minutes</option></select></label>
+        <label>Entry time IST <input id="saved-backtest-entry-time" type="time" required disabled></label>
+        <label>Exit time IST <input id="saved-backtest-exit-time" type="time" required disabled></label>
         <button id="saved-backtest-start-run" type="submit" disabled>Start historical backtest</button>
       </form>
+      <p id="saved-backtest-preset-warning" role="status" aria-live="polite" hidden>Predefined examples have no daily loss or profit limits, fees, or slippage. To change these, configure and save a copy in Strategy Builder.</p>
+      <p id="saved-backtest-preset-status" role="status" aria-live="polite"></p>
       <p id="saved-backtest-message" role="status" aria-live="polite"></p>
     </section>
     <section class="download-section" aria-labelledby="research-title">
@@ -257,6 +263,7 @@
         <button id="research-refresh" type="button">Refresh runs and journal</button>
         <button id="research-pause" type="button" disabled>Pause</button>
         <button id="research-resume" type="button" disabled>Resume saved run</button>
+        <button id="research-delete" type="button" disabled>Delete saved run</button>
       </div>
       <p>Resume a recovered run only after confirming that no other process owns it. Pausing finishes the current event before saving the checkpoint.</p>
       <p id="research-message" role="status" aria-live="polite"></p>
@@ -265,6 +272,45 @@
       <p id="research-profile"></p>
       <p id="research-simulation" role="status" aria-live="polite"></p>
       <p id="research-regime" role="status" aria-live="polite"></p>
+      <section id="research-position-view" aria-label="Positions and payoff" hidden>
+        <h4>Positions and payoff</h4>
+        <div class="strategy-form">
+          <label>Bar <input id="pv-bar" type="range" min="0" max="0" value="0"></label>
+          <span id="pv-bar-label" role="status"></span>
+          <label>Risk-free rate % <input id="pv-rate" type="number" value="7" step="0.25" min="0" max="25"></label>
+          <label>IV shift % <input id="pv-iv" type="number" value="0" step="1" min="-50" max="100"></label>
+          <label>Days ahead <input id="pv-days" type="number" value="0" step="1" min="0" max="365"></label>
+        </div>
+        <div class="pv-layout">
+          <aside class="pv-left" aria-label="Strategy positions">
+            <h5>Strategy Positions</h5>
+            <label><input id="pv-select-all" type="checkbox" checked> Select All</label>
+            <ul id="pv-legs"></ul>
+            <div id="pv-stats" role="status"></div>
+          </aside>
+          <div class="pv-right">
+            <div class="pv-tabs">
+              <button type="button" data-pv-tab="payoff" aria-pressed="true">Payoff chart</button>
+              <button type="button" data-pv-tab="underlying" aria-pressed="false">Underlying chart</button>
+              <button type="button" data-pv-tab="greeks" aria-pressed="false">Greeks</button>
+              <button type="button" data-pv-tab="pnl" aria-pressed="false">P&amp;L</button>
+            </div>
+            <div id="pv-tab-payoff"><div id="pv-payoff"></div></div>
+            <div id="pv-tab-underlying" hidden><div id="pv-underlying"></div></div>
+            <div id="pv-tab-greeks" hidden>
+              <div class="download-table"><table id="pv-greeks"></table></div>
+            </div>
+            <div id="pv-tab-pnl" hidden>
+              <p>Entry and exit Greeks are per-unit values from signal candles. Current Greeks are quantity-weighted exposures for open positions.</p>
+              <div class="download-table" role="region" aria-label="Profit and loss positions" tabindex="0"><table id="pv-pnl"></table></div>
+              <details>
+                <summary>P&amp;L chart</summary>
+                <div id="pv-equity"></div>
+              </details>
+            </div>
+          </div>
+        </div>
+      </section>
       <p>Simulated signals and fills show the selected 100-event page.</p>
       <div class="strategy-form">
         <button id="research-previous" type="button" disabled>Previous 100 events</button>

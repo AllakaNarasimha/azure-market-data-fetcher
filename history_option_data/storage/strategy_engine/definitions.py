@@ -22,7 +22,8 @@ METRICS = {
     "pnl": "P&L after costs (INR)", "pnl_percent": "P&L / entry premium (%)",
 }
 OVERALL_METRICS = {"time", "price", "ema9", "ema21", "rsi14", "pnl", "pnl_percent"}
-COMPARISONS = ("lt", "le", "eq", "ge", "gt")
+OPTION_METRICS = {"price", "ema9", "ema21", "rsi14", "vwap", "oi", "delta"}
+COMPARISONS = ("lt", "le", "eq", "ge", "gt", "nearest")
 EXPIRIES = ("nearest", "next")
 
 
@@ -86,9 +87,10 @@ def validate_group(group, *, leg: bool, entry: bool) -> None:
     if entry:
         metrics -= {"pnl", "pnl_percent"}
     count = 0
+    nearest_contract_rules = 0
 
     def visit(node, depth):
-        nonlocal count
+        nonlocal count, nearest_contract_rules
         if depth > 5:
             raise ValueError("A condition group cannot be nested more than 5 levels")
         if (not isinstance(node, dict) or set(node) != {"operator", "rules"}
@@ -102,9 +104,20 @@ def validate_group(group, *, leg: bool, entry: bool) -> None:
             if isinstance(rule, dict) and "rules" in rule:
                 visit(rule, depth + 1)
                 continue
-            if (not isinstance(rule, dict) or set(rule) != {"metric", "comparison", "value", "value_metric"}
+            if not isinstance(rule, dict):
+                raise ValueError("Unknown or unavailable condition metric/comparison")
+            fields = {"metric", "comparison", "value", "value_metric"}
+            if rule.get("comparison") == "nearest":
+                fields.add("tolerance")
+            if (set(rule) != fields
                     or rule["metric"] not in metrics or rule["comparison"] not in COMPARISONS):
                 raise ValueError("Unknown or unavailable condition metric/comparison")
+            if rule["comparison"] == "nearest":
+                number(rule["tolerance"], "Nearest tolerance", 0, 1e12)
+                if leg and entry and rule["metric"] in OPTION_METRICS:
+                    nearest_contract_rules += 1
+                    if nearest_contract_rules > 1:
+                        raise ValueError("Use only one nearest contract rule per leg entry")
             if rule["value_metric"] is not None:
                 if rule["metric"] == "time" or rule["value_metric"] not in metrics - {"time"}:
                     raise ValueError("Choose a compatible comparison indicator")

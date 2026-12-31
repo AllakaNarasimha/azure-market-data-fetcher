@@ -212,11 +212,17 @@ class ChainApi:
     def research_decisions(self, **settings) -> dict:
         return self._research_runs.decision_table(**settings)
 
+    def research_series(self, run_id: str) -> dict:
+        return self._research_runs.series(run_id)
+
     def start_research_run(self, server_url: str, **settings) -> dict:
         return self._research_runs.start(server_url, **settings)
 
     def control_research_run(self, server_url: str, run_id: str, action: str) -> dict:
         return self._research_runs.control(server_url, run_id, action)
+
+    def delete_research_run(self, run_id: str) -> dict:
+        return self._research_runs.delete(run_id)
 
     def jobs(self) -> list[dict]:
         if self.queue is None:
@@ -431,6 +437,7 @@ def make_handler(api: ChainApi):
         "/api/research-stream-event": api.research_stream_event,
         "/api/research-runs": api.research_runs,
         "/api/research-run": api.research_run,
+        "/api/research-run-series": api.research_series,
         "/api/strategy-definitions": api.strategy_definitions,
     }
 
@@ -512,6 +519,8 @@ def make_handler(api: ChainApi):
                 return api.start_research_run(f"http://127.0.0.1:{self.server.server_port}", **body)
             if parts == ["api", "research-runs", "control"]:
                 return api.control_research_run(f"http://127.0.0.1:{self.server.server_port}", **body)
+            if parts == ["api", "research-runs", "delete"]:
+                return api.delete_research_run(**body)
             if parts == ["api", "contract-events"]:
                 return api.contract_events(**body)
             if parts == ["api", "retry-details"]:

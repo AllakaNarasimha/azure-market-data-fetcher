@@ -805,6 +805,141 @@ test("saved strategies open in view mode and can be backtested without editing",
   assert.equal(link.querySelector('input[type="number"]').disabled, false);
 });
 
+test("leg entry shows an informational strike selection that follows edits", async t => {
+  const definition = template();
+  definition.legs[0].strike = "SIGNED_DELTA=0.5";
+  definition.legs[0].exit.rules.push({ metric: "delta", comparison: "ge", value: 0.7, value_metric: null });
+  let submitted;
+  const { dom, get } = await setup(t, async (_path, body) => {
+    submitted = body.definition;
+    return { id: "saved", revision: 2, definition: submitted };
+  }, [{ id: "saved", revision: 1, definition }]);
+  get("builder-load").click();
+  await tick();
+  get("builder-edit").click();
+
+  const leg = get("builder-legs").children[0];
+  const entry = leg.querySelector(".builder-grid").children[0];
+  const exit = leg.querySelector(".builder-grid").children[1];
+  const fields = leg.querySelector(".strategy-form");
+  const mode = fields.querySelectorAll("select")[2];
+  const strike = fields.querySelector('input[type="number"]');
+  assert.match(entry.textContent, /Strike selection: Closest signed delta 0\.5.*not an entry condition/);
+  assert.equal(entry.querySelectorAll(".builder-rule").length, 0);
+  assert.equal(exit.querySelectorAll(".builder-rule").length, 1);
+  assert.equal(get("builder-save").disabled, true);
+
+  mode.value = "delta";
+  mode.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  strike.value = "0.6";
+  strike.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  assert.match(entry.textContent, /Closest absolute delta 0\.6/);
+  mode.value = "signed_delta";
+  mode.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  assert.match(entry.textContent, /Closest signed delta 0\.5/);
+  strike.value = "";
+  strike.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  assert.match(entry.textContent, /enter a strike value/);
+  strike.value = "-0.5";
+  strike.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  assert.match(entry.textContent, /Closest signed delta -0\.5/);
+
+  get("builder-save").click();
+  get("builder-save-overwrite").click();
+  await tick();
+  assert.equal(submitted.legs[0].strike, "SIGNED_DELTA=-0.5");
+  assert.deepEqual(submitted.legs[0].entry.rules, []);
+  assert.deepEqual(submitted.legs[0].exit, definition.legs[0].exit);
+});
+
+test("editing saved absolute-delta legs suggests editable entry rules without changing saved rules", async t => {
+  const definition = template();
+  definition.legs = ["CE", "PE", "CE"].map((option_type, index) => ({
+    ...definition.legs[0], id: `leg-${index + 1}`, option_type, strike: "DELTA=0.5",
+    entry: index === 2 ? { operator: "all", rules: [
+      { metric: "price", comparison: "gt", value: 100, value_metric: null },
+    ] } : group(),
+  }));
+  let submitted;
+  const { dom, get } = await setup(t, async (_path, body) => {
+    submitted = body.definition;
+    return { id: "saved", revision: 2, definition: submitted };
+  }, [{ id: "saved", revision: 1, definition }]);
+  get("builder-load").click();
+  await tick();
+  get("builder-edit").click();
+  const entryFor = index => get("builder-legs").children[index].querySelector(".builder-grid").children[0];
+  const rowFor = index => entryFor(index).querySelector(".builder-rule");
+  assert.deepEqual([...rowFor(0).querySelectorAll("select")].slice(0, 2).map(select => select.value), ["delta", "nearest"]);
+  assert.equal(rowFor(0).querySelector('input[type="number"]').value, "0.5");
+  assert.deepEqual([...rowFor(1).querySelectorAll("select")].slice(0, 2).map(select => select.value), ["delta", "nearest"]);
+  assert.equal(rowFor(1).querySelector('input[type="number"]').value, "-0.5");
+  assert.equal(rowFor(0).querySelectorAll('input[type="number"]')[1].value, "0.05");
+  assert.equal(rowFor(2).querySelector("select").value, "price");
+  assert.equal(get("builder-save").disabled, false);
+  assert.match(get("builder-message").textContent, /unsaved.*backtest/i);
+  assert.deepEqual(definition.legs[0].entry.rules, []);
+
+  const emptyHint = [...entryFor(0).querySelectorAll("small")].find(node => node.textContent.startsWith("No rules:"));
+  assert.equal(emptyHint.hidden, true);
+  [...rowFor(0).querySelectorAll("button")].find(button => button.textContent === "Remove condition").click();
+  assert.equal(emptyHint.hidden, false);
+  get("builder-cancel-edit").click();
+  assert.equal(get("builder-fields").hidden, true);
+  assert.deepEqual(definition.legs[1].entry.rules, []);
+  get("builder-edit").click();
+  const value = rowFor(0).querySelector('input[type="number"]');
+  value.value = "0.6";
+  value.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  get("builder-save").click();
+  get("builder-save-overwrite").click();
+  await tick();
+  assert.deepEqual(submitted.legs[0].entry.rules, [
+    { metric: "delta", comparison: "nearest", value: 0.6, value_metric: null, tolerance: 0.05 },
+  ]);
+  assert.deepEqual(submitted.legs[1].entry.rules, [
+    { metric: "delta", comparison: "nearest", value: -0.5, value_metric: null, tolerance: 0.05 },
+  ]);
+  assert.deepEqual(submitted.legs[2].entry, definition.legs[2].entry);
+});
+
+test("nearest comparisons expose tolerance and survive saving and reopening", async t => {
+  let saved;
+  const { dom, get, setSaved } = await setup(t, async (_path, body) => {
+    saved = { id: "nearest", revision: 1, definition: body.definition };
+    return saved;
+  });
+  const overall = get("builder-overall").firstElementChild;
+  [...overall.children].find(element => element.textContent === "Add condition").click();
+  const row = overall.querySelector(".builder-rule");
+  const comparison = row.querySelectorAll("select")[1];
+  const tolerance = row.querySelectorAll('input[type="number"]')[1];
+  assert.equal(tolerance.disabled, true);
+  comparison.value = "nearest";
+  comparison.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  assert.equal(tolerance.disabled, false);
+  assert.equal(tolerance.closest("label").firstChild.textContent, "Tolerance (metric units)");
+  const metric = row.querySelector("select");
+  metric.value = "time";
+  metric.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  assert.equal(tolerance.closest("label").firstChild.textContent, "Tolerance (minutes)");
+  metric.value = "price";
+  metric.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  row.querySelector('input[type="number"]').value = "100";
+  tolerance.value = "2";
+  tolerance.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  get("builder-save").click();
+  await tick();
+  assert.deepEqual(saved.definition.entry.rules[0],
+    { metric: "price", comparison: "nearest", value: 100, value_metric: null, tolerance: 2 });
+  setSaved([saved]);
+  get("builder-load").click();
+  await tick();
+  assert.match(get("builder-summary").textContent, /Price nearest to 100 \(tolerance 2\)/);
+  get("builder-edit").click();
+  assert.equal(get("builder-overall").querySelector(".builder-rule").querySelectorAll('input[type="number"]')[1].value, "2");
+});
+
 test("saved summary shows effective risks, delta exits and linked renewal without unused controls", async t => {
   const definition = template();
   definition.name = "<strong>Delta pair</strong>";

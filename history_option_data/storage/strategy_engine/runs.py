@@ -60,6 +60,11 @@ class ResearchRuns:
         result = ResearchJournalReader(self.path).report(run_id, int(after), int(limit))
         return {**result, "run": self._decorate(result["run"]), "journal": str(self.path.resolve())}
 
+    def series(self, run_id: str) -> dict:
+        if not self.path.exists():
+            raise ValueError("No research journal has been created yet")
+        return {"run_id": run_id, "points": ResearchJournalReader(self.path).series(run_id)}
+
     def decision_table(self, run_id: str, offset: str = "0", limit: str = "100", *,
                        sort: str = "sequence", order: str = "asc", selected: str = "{}",
                        distinct: str = "") -> dict:
@@ -156,6 +161,14 @@ class ResearchRuns:
         journal.open_run(run_id, profile, implementation.initial_state(), resume=True)
         self._launch(server_url, run_id, profile, journal)
         return self.report(run_id)
+
+    def delete(self, run_id: str) -> dict:
+        if not self.path.exists():
+            raise ValueError("No research journal has been created yet")
+        if run_id == self._active_id and self._future is not None and not self._future.done():
+            raise ValueError("This run is active; pause it and wait for its worker to finish before deleting")
+        ResearchJournal(self.path).delete_run(run_id)
+        return {"deleted": run_id}
 
     def _launch(self, server_url: str, run_id: str, profile: dict, journal: ResearchJournal) -> None:
         self._stop = Event()

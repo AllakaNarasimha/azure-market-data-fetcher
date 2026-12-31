@@ -529,6 +529,53 @@ def test_visual_strategy_definition_runs_real_option_simulation_through_shared_h
     assert _get(base, "strategy-definitions")["definitions"][0]["definition"] == definition
 
 
+@pytest.mark.parametrize("interval", [1, 5, 15, 30, 60])
+def test_saved_strategy_run_interval_and_times_do_not_change_saved_definition(api_server, interval):
+    base, api, _ = api_server
+    _save_builder_options(api)
+    definition = _builder_config()
+    saved = _post(base, "strategy-definitions", {"definition": definition})
+
+    if interval > 5:
+        with pytest.raises(urllib.error.HTTPError) as failure:
+            _post(base, "strategy-backtests", {
+                "definition": {**definition, "interval": interval}, "start": DAY, "end": DAY,
+            })
+        assert failure.value.code == 400
+        assert "Entry must follow the first completed bar" in json.load(failure.value)["error"]
+        failure.value.close()
+        assert api.research_runs()["runs"] == []
+
+    settings = {**definition, "interval": interval, "entry_time": "10:15", "exit_time": "11:15"}
+    initial = _post(base, "strategy-backtests", {"definition": settings, "start": DAY, "end": DAY})
+    final = _wait_run(base, initial["run"]["run_id"],
+                      lambda run: run["state"] in ("failed", "complete") and not run["worker_active"],
+                      timeout=30)
+    assert final["run"]["state"] == "complete", final["run"]["error"]
+    assert final["run"]["profile"]["configuration"] == settings
+    assert final["run"]["profile"]["source"]["interval"] == interval
+    assert final["run"]["cursor"] == 375 // interval
+    positions = final["run"]["strategy_state"]["execution"]["positions"]
+    assert len(positions) == 2
+    assert all(position["status"] == "closed" for position in positions.values())
+    assert _get(base, "strategy-definitions")["definitions"] == [saved]
+
+
+def test_predefined_strategy_runs_without_saving_a_definition(api_server):
+    base, api, _ = api_server
+    _save_builder_options(api)
+    catalogue = _get(base, "strategy-definitions")
+    preset = next(item["definition"] for item in catalogue["presets"] if item["id"] == "bull-put-spread")
+
+    initial = _post(base, "strategy-backtests", {"definition": preset, "start": DAY, "end": DAY})
+    final = _wait_run(base, initial["run"]["run_id"],
+                      lambda run: run["state"] in ("failed", "complete") and not run["worker_active"])
+    assert final["run"]["state"] == "complete", final["run"]["error"]
+    assert final["run"]["profile"]["configuration"] == preset
+    assert final["run"]["cursor"] == 75
+    assert _get(base, "strategy-definitions")["definitions"] == catalogue["definitions"]
+
+
 def test_overall_pnl_percentage_exit_allows_first_entry_through_http(api_server):
     base, api, _ = api_server
     _save_builder_options(api)

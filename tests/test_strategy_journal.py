@@ -143,6 +143,37 @@ def test_reader_is_read_only_and_does_not_create_missing_journals(tmp_path):
     assert journal.snapshot("run")["cursor"] == 1
 
 
+def test_series_returns_thinned_pnl_ending_on_the_last_event(tmp_path):
+    journal = ResearchJournal(tmp_path / "journal.sqlite")
+    journal.open_run("run", {"fixture": "series"}, {"count": 0})
+    for sequence in range(1, 8):
+        journal.commit("run", sequence - 1, "source", _event(sequence), Decision("observe", "x", '{"count":1}'))
+    with closing(sqlite3.connect(journal.path)) as connection, connection:
+        connection.executemany("INSERT INTO research_executions VALUES (?, ?, ?, ?, ?)", [
+            ("run", sequence, "source", f"event-{sequence}", json.dumps({"pnl": sequence * 10, "daily_pnl": sequence}))
+            for sequence in range(1, 8)])
+    series = ResearchJournalReader(journal.path).series("run", max_points=3)
+    assert [point["sequence"] for point in series] == [1, 4, 7]
+    assert series[-1]["pnl"] == 70 and series[0]["as_of"].startswith("2026-12-21T04:01")
+    with pytest.raises(ValueError, match="Unknown research run"):
+        ResearchJournalReader(journal.path).series("missing")
+
+
+def test_delete_run_removes_only_that_runs_rows(tmp_path):
+    journal = _journal(tmp_path)
+    journal.open_run("other", {"fixture": "keep"}, {"count": 0})
+    with closing(sqlite3.connect(journal.path)) as connection, connection:
+        connection.execute("INSERT INTO research_executions VALUES ('run', 1, 'source', 'event-1', '{}')")
+    journal.delete_run("run")
+    reader = ResearchJournalReader(journal.path)
+    assert [run["run_id"] for run in reader.runs()] == ["other"]
+    with closing(sqlite3.connect(journal.path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM research_decisions").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM research_executions").fetchone()[0] == 0
+    with pytest.raises(ValueError, match="Unknown research run"):
+        journal.delete_run("run")
+
+
 def test_decision_table_filters_and_sorts_the_entire_run(tmp_path):
     journal = ResearchJournal(tmp_path / "table.sqlite")
     journal.open_run("run", {"fixture": "table"}, {})

@@ -37,6 +37,12 @@ Node.js 18 or later is required to install and test these dependencies. Run the 
 If viewer files fail to load after an update, wait for active downloads to finish and restart the viewer.
 If the problem continues, reinstall the dependencies and check the server logs.
 
+On Windows, run `.\restart-viewer.bat wait` from the repository root to wait for active backtests and running or
+queued downloads before restarting. Paused downloads stay paused. `.\restart-viewer.bat force` restarts immediately
+and can interrupt active work; interrupted backtests do not resume automatically. Running the batch file without
+an argument uses `wait`. The restart preserves the viewer's data paths. If no viewer is running, it starts one with
+default paths. Do not start new work while waiting; the final status check and restart are not atomic.
+
 ## Market regime replay
 
 The **Market Regime** tab replays saved underlying candles for a selected symbol and date range. It does not place
@@ -123,12 +129,25 @@ fills are not atomic and the runner does not guarantee a completed spread or str
    change the result, so these labels do not imply a verified exchange expiry calendar. A specific expiry date
    can be set per leg. Signed delta uses the closest signed quote, for example `-0.5` for a put; premium
    uses the closest positive option price, for example `100`. Ties use the lower strike. If no usable quote
-   exists, selection is reported unavailable rather than substituting a value.
+   exists, selection is reported unavailable rather than substituting a value. The leg entry section displays
+   the current strike selection for reference. When you edit a saved strategy, each original leg with an
+   absolute-delta selector and no entry rules gets a suggested nearest-delta rule with a tolerance of 0.05.
+   The put target is negative. These suggestions are unsaved changes and apply to backtests run from the draft;
+   review or remove them before saving or running. Existing entry rules and replacement legs are unchanged.
 4. Add overall and per-leg entry/exit conditions, with **Match ALL/ANY**, comparisons, numeric/time values,
    or indicator-to-indicator comparisons. Add nested condition groups to express, for example,
    `(A AND B) OR (C AND B)`: select **Match ANY** on the outer group and **Match ALL** in each inner group.
    Nested groups must not be empty. Each group supports up to 20 items, with up to 5 nested levels and
    100 items per condition tree. Overall price/EMA/RSI use the underlying; leg indicators use the option.
+   **Nearest to (~)** uses the chosen tolerance on both sides of the target: delta 0.5 with tolerance 0.05
+   accepts 0.45 through 0.55. Time tolerances are in minutes; other tolerances use the metric's units.
+   For a leg option metric, entry selects the closest available contract of the same type and selected expiry,
+   overriding the strike selector, then evaluates the other rules. The closest contract must be within tolerance
+   even in a **Match ANY** group. If it fails another rule, the leg waits rather than selecting the next closest.
+   Only one such nearest rule is allowed per leg entry.
+   A leg exit matches only when its open contract is the closest within tolerance among the same option type and
+   expiry; this can trigger immediately after entry. Ties use the lower strike. Overall rules and leg time/P&L
+   rules check whether the current value is within tolerance rather than selecting a contract.
    Option VWAP requires observed volume. Spot-index VWAP is deliberately unavailable, not replaced with futures
    VWAP. EMA(9/21) and Wilder RSI(14) warm up from each session's start and reset after data gaps.
 5. To express a 50% leg stop, use **P&L / entry premium (%) <= -50**; a 50% target uses **>= 50**.
@@ -173,8 +192,19 @@ fills are not atomic and the runner does not guarantee a completed spread or str
    **Strategy Runner** opens the new run and shows progress, after-cost P&L, open exposure, and
    missing-input counts. Simulated-order signals and simulated fills cover the selected 100-event page.
    Signals show newly queued simulated actions, not confirmed fills or broker orders.
-   You can also select a saved options strategy and start a backtest directly from **Strategy Runner**.
+   You can also select a saved strategy or predefined example and start a backtest directly from
+   **Strategy Runner**. Predefined examples have no daily risk limits, fees, or slippage; configure and
+   save a copy in **Strategy Builder** to change those assumptions. The interval and entry and exit times
+   default to the selected strategy. You can change them for the new run without changing the strategy.
+   Choose times compatible with the interval: entry must
+   follow the first completed bar, and exit must leave a full bar for fills before session end.
    The runner displays the active strategy and labels saved runs with their strategy names.
+   The P&L table shows entry and exit Greeks and IV in paired columns. These are per-unit values from the
+   signal candles, while current Greeks are quantity-weighted exposures for open positions. A dash means
+   the value is unavailable or not applicable. Expand **P&L chart** below the table to show the equity curve.
+   The exit reason identifies matched leg or overall rules, daily loss or profit limits, scheduled exits,
+   and closures caused by another leg. Reasons use signal-candle values. Older runs retain their recorded
+   reasons; run a new backtest to see the more specific explanations.
    The decision journal filters, sorts, and paginates all events in the selected run. The separate
    100-event navigation controls apply to simulated signals and fills.
    Older journal entries created before signal recording do not have a signals list.

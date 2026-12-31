@@ -30,9 +30,10 @@ const HELP = {
   "Adverse slippage (bps)": "Move each simulated fill against the trade by this many basis points. For example, 10 bps is 0.1% of the observed opening price.",
   "Condition matching": "ALL requires every item in this group; ANY requires at least one. For example, use ALL for price above EMA and RSI above 55.",
   "Metric": "Choose the value to test. Overall price and indicators use the underlying; leg metrics use the option. For example, Delta tests the selected option's delta. Missing data does not satisfy a rule.",
-  "Comparison": "Choose how to compare the metric with the value or indicator. For example, > tests whether the metric is greater than the target.",
+  "Comparison": "Choose how to compare the metric with the value or indicator. Nearest uses the closest option contract within the tolerance for leg option metrics; overall and other metrics use the tolerance around the target.",
   "Compare with": "Compare the metric with a fixed value or another available indicator. For example, compare option price with its VWAP.",
   "Value (time in IST)": "Enter the fixed comparison value. For example, use 100 for price, 0.5 for delta, or 09:30 for a time condition in IST.",
+  "Tolerance": "Set the maximum distance from the target on either side. Use minutes for time; otherwise use the metric's units.",
   "Indicator": "Choose the indicator on the right side of the comparison. For example, price > EMA9 checks whether price is above the 9-period EMA.",
   "Add condition": "Add a rule to this group. For example, add price > 100.",
   "Add condition group": "Add a nested ALL or ANY group. For example, require price > 100 AND either RSI > 55 or time > 10:00.",
@@ -196,9 +197,10 @@ function summaryConditions(title, group, metrics) {
       if ("rules" in rule) {
         item.append(renderGroup(rule));
       } else {
-        const comparison = { gt: ">", ge: ">=", eq: "=", le: "<=", lt: "<" }[rule.comparison];
+        const comparison = { gt: ">", ge: ">=", eq: "=", le: "<=", lt: "<", nearest: "nearest to" }[rule.comparison];
         const value = rule.value_metric === null ? rule.value : metrics[rule.value_metric] ?? rule.value_metric;
-        item.textContent = `${metrics[rule.metric] ?? rule.metric} ${comparison} ${value}`;
+        item.textContent = `${metrics[rule.metric] ?? rule.metric} ${comparison} ${value}` +
+          (rule.comparison === "nearest" ? ` (tolerance ${rule.tolerance}${rule.metric === "time" ? " minutes" : ""})` : "");
       }
       list.append(item);
     }
@@ -379,10 +381,11 @@ class ConditionGroup {
       this.addGroupButton = button("Add condition group", () => this.addGroup(emptyGroup()));
       this.element.append(this.addGroupButton);
     }
-    this.updateButtons();
-    this.element.append(node("small", depth ? "A condition group must contain at least one condition."
+    this.emptyHint = node("small", depth ? "A condition group must contain at least one condition."
       : entry ? "No rules: enter when the entry window and overall rules allow."
-        : "No rules: no condition exit. Scheduled exits and daily limits still apply."));
+        : "No rules: no condition exit. Scheduled exits and daily limits still apply.");
+    this.element.append(this.emptyHint);
+    this.updateButtons();
     addHelp(this.element);
   }
 
@@ -403,15 +406,19 @@ class ConditionGroup {
   updateButtons() {
     if (this.addConditionButton) this.addConditionButton.disabled = this.rows.children.length >= 20;
     if (this.addGroupButton) this.addGroupButton.disabled = this.rows.children.length >= 20;
+    if (this.emptyHint) this.emptyHint.hidden = this.rows.children.length > 0;
   }
 
   add(rule) {
     const row = node("div", undefined, "builder-rule");
     const metric = select(this.metrics, rule.metric);
-    const comparison = select([["gt", ">"], ["ge", ">="], ["eq", "="], ["le", "<="], ["lt", "<"]], rule.comparison);
+    const comparison = select([["gt", ">"], ["ge", ">="], ["eq", "="], ["le", "<="], ["lt", "<"],
+      ["nearest", "Nearest to (~)"]], rule.comparison);
     const kind = select([["constant", "Value"], ["indicator", "Indicator"]], rule.value_metric === null ? "constant" : "indicator");
     const value = input("number", rule.value, { step: "any", required: true });
     const indicator = select(this.metrics.filter(([id]) => id !== "time"), rule.value_metric ?? "ema9");
+    const tolerance = input("number", rule.tolerance ?? 0.05, { min: "0", max: "1000000000000", step: "any" });
+    const toleranceField = field("Tolerance", tolerance);
     const update = () => {
       if (metric.value === "time") kind.value = "constant";
       kind.disabled = metric.value === "time";
@@ -419,19 +426,25 @@ class ConditionGroup {
       value.hidden = kind.value !== "constant";
       value.required = !value.hidden;
       indicator.hidden = !value.hidden;
+      toleranceField.firstChild.textContent = metric.value === "time" ? "Tolerance (minutes)" : "Tolerance (metric units)";
+      toleranceField.hidden = comparison.value !== "nearest";
+      tolerance.disabled = toleranceField.hidden;
+      tolerance.required = !toleranceField.hidden;
     };
     metric.onchange = update;
     kind.onchange = update;
+    comparison.onchange = update;
     update();
     value.value = rule.value ?? "";
     row.append(field("Metric", metric), field("Comparison", comparison), field("Compare with", kind),
-      field("Value (time in IST)", value), field("Indicator", indicator), button("Remove condition", () => {
+      field("Value (time in IST)", value), field("Indicator", indicator), toleranceField, button("Remove condition", () => {
         row.remove();
         this.updateButtons();
       }));
     row.read = () => ({ metric: metric.value, comparison: comparison.value,
       value: kind.value === "indicator" ? null : metric.value === "time" ? value.value : numeric(value),
-      value_metric: kind.value === "indicator" ? indicator.value : null });
+      value_metric: kind.value === "indicator" ? indicator.value : null,
+      ...(comparison.value === "nearest" ? { tolerance: numeric(tolerance) } : {}) });
     this.rows.append(row);
     addHelp(row);
     this.updateButtons();
@@ -475,7 +488,13 @@ class StrategyBuilder {
     $("builder-edit").onclick = () => {
       if (!this.saved || this.busy) return;
       this.editing = true;
+      const suggested = this.legs.map(leg => leg.suggestEntry()).some(Boolean);
+      this.updateChanges();
       this.controls();
+      if (suggested) {
+        $("builder-message").textContent =
+          "Suggested delta entry rules are unsaved and apply to backtests run from this draft. Review them before saving or running.";
+      }
       $("builder-name").focus();
     };
     $("builder-cancel-edit").onclick = () => {
@@ -802,6 +821,10 @@ class StrategyBuilder {
     strikeMode.onchange = () => updateStrike(true);
     strike.oninput = validateStrike;
     updateStrike();
+    const readStrike = () => strikeMode.value === "fixed" ? numeric(strike) : strikeMode.value === "delta"
+      ? `DELTA=${strike.value}` : strikeMode.value === "signed_delta" ? `SIGNED_DELTA=${strike.value}`
+        : strikeMode.value === "premium" ? `PREMIUM=${strike.value}`
+          : `${strikeMode.value}${Number(strike.value) >= 0 ? "+" : ""}${strike.value}`;
     const lots = input("number", value.lots, { min: "1", max: "1000", step: "1", required: true });
     const expiryMode = select([["inherit", "Inherit default"], ["nearest", "Front-week"],
       ["next", "Front-week + N"], ["month+0", "Front-month"], ["month+N", "Front-month + N"],
@@ -841,14 +864,20 @@ class StrategyBuilder {
       }));
     const entry = new ConditionGroup(value.entry, this.catalogue, { leg: true, entry: true, title: "Leg entry conditions" });
     const exit = new ConditionGroup(value.exit, this.catalogue, { leg: true, entry: false, title: "Leg exit conditions" });
+    const strikeInfo = node("p");
+    const updateStrikeInfo = () => {
+      strikeInfo.textContent = strike.value === "" ? "Strike selection: enter a strike value."
+        : `Strike selection: ${strikeSummary(readStrike())}. This selects a contract; it is not an entry condition.`;
+    };
+    strikeMode.addEventListener("change", updateStrikeInfo);
+    strike.addEventListener("input", updateStrikeInfo);
+    updateStrikeInfo();
+    entry.element.insertBefore(strikeInfo, entry.operator.closest("label"));
     const groups = node("div", undefined, "builder-grid");
     groups.append(entry.element, exit.element);
     element.append(summary, fields, groups);
     const readFields = () => ({ id: value.id, side: side.value, option_type: option.value,
-      strike: strikeMode.value === "fixed" ? numeric(strike) : strikeMode.value === "delta"
-        ? `DELTA=${strike.value}` : strikeMode.value === "signed_delta" ? `SIGNED_DELTA=${strike.value}`
-          : strikeMode.value === "premium" ? `PREMIUM=${strike.value}`
-            : `${strikeMode.value}${Number(strike.value) >= 0 ? "+" : ""}${strike.value}`,
+      strike: readStrike(),
       lots: numeric(lots), expiry: expiryMode.value === "inherit" ? null : expiryMode.value === "date"
         ? expiry.value : readExpiry(), entry: entry.read(), exit: exit.read() });
     if (isReplacement) {
@@ -955,7 +984,15 @@ class StrategyBuilder {
       const { id, ...settings } = stage.editor.read();
       return { ...settings, max_entries: numeric(stage.repeat) };
     });
-    return { element, hasInactiveDraft: () =>
+    return { element, suggestEntry: () => {
+      const target = numeric(strike);
+      if (strikeMode.value !== "delta" || entry.read().rules.length || target === null ||
+          !Number.isFinite(target) || target <= 0 || target > 1) return false;
+      const isCall = option.value === "CE";
+      entry.add({ metric: "delta", comparison: "nearest",
+        value: isCall ? target : -target, value_metric: null, tolerance: 0.05 });
+      return true;
+    }, hasInactiveDraft: () =>
       (!enabled.checked && (stages.length > 0 || Boolean(draft?.stages?.length))) ||
       (!auto.checked && autoConfigured), read: () => {
       const result = readFields();

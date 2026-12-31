@@ -1,5 +1,6 @@
 import { $, api, post, fillSymbols } from "/static/shared.js";
-import { column, createServerTable, paginateTable } from "/static/data-table.js";
+import { column, createServerTable, paginateTable, preserveTableScroll } from "/static/data-table.js";
+import { bindTabs, renderPositionView } from "/static/position-view.js";
 
 function strategyName(run) {
   return run.profile?.configuration?.name || run.profile?.strategy || "Unknown strategy";
@@ -18,12 +19,18 @@ class ResearchRunnerViewer {
     this.ready = false;
     this.active = false;
     this.watching = false;
+    this.bar = null;
+    this.series = [];
+    this.seriesKey = "";
+    this.excluded = new Set();
+    this.simulationRows = {};
     this.timer = null;
     this.strategies = [];
+    this.savedStrategies = [];
     this.savedStrategiesReady = false;
     this.savedStrategiesTicket = 0;
     this.journalTable = createServerTable({
-      id: "research-journal-table", scopeKey: "run_id", sort: "sequence", order: "asc",
+      id: "research-journal-table", scopeKey: "run_id", sort: "sequence", order: "asc", preserveScroll: true,
       columns: [
         column("sequence", "Event"), column("as_of", "Event time"),
         column("kind", "Kind"), column("quality", "Data quality"),
@@ -45,8 +52,11 @@ class ResearchRunnerViewer {
       this.mutate("strategy-backtests", {
         strategy_id: $("saved-backtest-strategy").value,
         start: $("saved-backtest-start").value, end: $("saved-backtest-end").value,
+        interval: Number($("saved-backtest-interval").value),
+        entry_time: $("saved-backtest-entry-time").value, exit_time: $("saved-backtest-exit-time").value,
       });
     };
+    $("saved-backtest-strategy").onchange = () => this.setSavedSettings();
     this.form.onsubmit = event => {
       event.preventDefault();
       if (this.busy || !this.ready || !this.form.reportValidity()) return;
@@ -65,10 +75,20 @@ class ResearchRunnerViewer {
       this.selected = $("research-run").value;
       this.after = 0;
       this.previous = [];
+      this.bar = null;
+      this.series = [];
+      this.seriesKey = "";
+      this.excluded.clear();
       this.clearReport();
       this.journalTable("");
       this.refresh();
     };
+    $("pv-bar").oninput = () => {
+      this.bar = Number($("pv-bar").value);
+      this.drawPositions();
+    };
+    for (const id of ["pv-rate", "pv-iv", "pv-days"]) $(id).oninput = () => this.drawPositions();
+    bindTabs($("research-position-view"));
     $("research-refresh").onclick = () => {
       this.loadSavedStrategies();
       this.refresh();
@@ -80,16 +100,19 @@ class ResearchRunnerViewer {
         }
       };
     }
+    $("research-delete").onclick = () => this.deleteRun();
     $("research-next").onclick = () => {
       if (!this.rows.length) return;
       this.previous.push(this.after);
       this.after = this.rows.at(-1).event.sequence;
+      this.bar = null;
       this.clearReport();
       this.refresh();
     };
     $("research-previous").onclick = () => {
       if (!this.previous.length) return;
       this.after = this.previous.pop();
+      this.bar = null;
       this.clearReport();
       this.refresh();
     };
@@ -113,29 +136,50 @@ class ResearchRunnerViewer {
     $("research-resume").disabled = this.busy || !this.run || this.run.worker_active ||
       this.run.state === "complete";
     $("research-previous").disabled = this.busy || !this.previous.length;
+    $("research-delete").disabled = this.busy || !this.run || this.run.worker_active;
     $("research-next").disabled = this.busy || this.rows.length !== 100 ||
       this.rows.at(-1).event.sequence >= this.run?.cursor;
     $("saved-backtest-strategy").disabled = this.busy || !this.savedStrategiesReady;
+    for (const id of ["saved-backtest-interval", "saved-backtest-entry-time", "saved-backtest-exit-time"]) {
+      $(id).disabled = this.busy || !this.savedStrategiesReady || !$("saved-backtest-strategy").value;
+    }
     $("saved-backtest-start-run").disabled = this.busy || !this.savedStrategiesReady ||
       !$("saved-backtest-strategy").value;
   }
 
-  clearReport() {
+  clearReport({ keepTables = false } = {}) {
     this.run = null;
     this.rows = [];
+    $("research-position-view").hidden = true;
     $("research-progress").textContent = "";
     $("research-profile").textContent = "";
     $("research-simulation").textContent = "";
     $("research-regime").textContent = "";
     $("research-page").textContent = "";
-    for (const id of ["research-orders-table", "research-fills-table"]) {
-      const table = $(id);
-      if (window.jQuery?.fn.bootstrapTable && window.jQuery(table).data("bootstrap.table")) {
-        window.jQuery(table).bootstrapTable("destroy");
+    if (!keepTables) {
+      this.simulationRows = {};
+      for (const id of ["research-orders-table", "research-fills-table"]) {
+        const table = $(id);
+        if (window.jQuery?.fn.bootstrapTable && window.jQuery(table).data("bootstrap.table")) {
+          window.jQuery(table).bootstrapTable("destroy");
+        }
+        table.replaceChildren();
       }
-      table.replaceChildren();
     }
     this.controls();
+  }
+
+  updateSimulationTable(id, options) {
+    const table = $(id), rows = JSON.stringify(options.data);
+    if (this.simulationRows[id] === rows) return;
+    if (window.jQuery?.fn.bootstrapTable && window.jQuery(table).data("bootstrap.table")) {
+      preserveTableScroll(table, () => window.jQuery(table).bootstrapTable("load", {
+        rows: options.data, fixedScroll: true,
+      }));
+    } else {
+      paginateTable(table, options);
+    }
+    this.simulationRows[id] = rows;
   }
 
   activate() {
@@ -146,15 +190,37 @@ class ResearchRunnerViewer {
 
   async loadSavedStrategies() {
     const mine = ++this.savedStrategiesTicket;
+    this.savedStrategiesReady = false;
+    this.controls();
     try {
       const catalogue = await api("strategy-definitions");
       if (mine !== this.savedStrategiesTicket) return;
       const select = $("saved-backtest-strategy"), previous = select.value;
-      select.replaceChildren(...catalogue.definitions.map(item =>
-        new window.Option(`${item.definition.name} (revision ${item.revision})`, item.id)));
-      if (catalogue.definitions.some(item => item.id === previous)) select.value = previous;
+      const presets = catalogue.presets;
+      const validPresets = Array.isArray(presets) && presets.length > 0 &&
+        presets.every(item => item && typeof item.id === "string" && item.id &&
+          typeof item.definition?.name === "string" && item.definition.name) &&
+        new Set(presets.map(item => item.id)).size === presets.length;
+      const saved = catalogue.definitions.map(item => ({ ...item, key: `saved:${item.id}` }));
+      const predefined = validPresets ? presets.map(item => ({ ...item, key: `preset:${item.id}` })) : [];
+      this.savedStrategies = [...saved, ...predefined];
+      const groups = [];
+      for (const [label, items] of [["Saved strategies", saved], ["Predefined strategies", predefined]]) {
+        if (!items.length) continue;
+        const group = document.createElement("optgroup");
+        group.label = label;
+        group.replaceChildren(...items.map(item => new window.Option(
+          item.revision === undefined ? item.definition.name : `${item.definition.name} (revision ${item.revision})`,
+          item.key)));
+        groups.push(group);
+      }
+      select.replaceChildren(...groups);
+      if (this.savedStrategies.some(item => item.key === previous)) select.value = previous;
+      if (!previous || select.value !== previous) this.setSavedSettings();
       this.savedStrategiesReady = true;
-      $("saved-backtest-message").textContent = catalogue.definitions.length
+      $("saved-backtest-preset-status").textContent = validPresets ? ""
+        : "Predefined strategies are unavailable or incomplete. Restart the viewer after active downloads finish.";
+      $("saved-backtest-message").textContent = this.savedStrategies.length
         ? "" : "No saved options strategies. Save one in Strategy Builder first.";
     } catch (error) {
       if (mine !== this.savedStrategiesTicket) return;
@@ -163,6 +229,16 @@ class ResearchRunnerViewer {
     } finally {
       if (mine === this.savedStrategiesTicket) this.controls();
     }
+  }
+
+  setSavedSettings() {
+    const selected = $("saved-backtest-strategy").value;
+    const saved = this.savedStrategies.find(item => item.key === selected);
+    $("saved-backtest-interval").value = saved ? String(saved.definition.interval) : "";
+    $("saved-backtest-entry-time").value = saved?.definition.entry_time ?? "";
+    $("saved-backtest-exit-time").value = saved?.definition.exit_time ?? "";
+    $("saved-backtest-preset-warning").hidden = !saved || !selected.startsWith("preset:");
+    this.controls();
   }
 
   suspend() {
@@ -201,6 +277,7 @@ class ResearchRunnerViewer {
       if (selected !== this.selected) {
         this.after = 0;
         this.previous = [];
+        this.clearReport();
       }
       this.selected = selected;
       select.value = this.selected;
@@ -238,7 +315,7 @@ class ResearchRunnerViewer {
   }
 
   render(report) {
-    this.clearReport();
+    this.clearReport({ keepTables: Boolean(report.run.strategy_state.execution?.positions) });
     this.run = report.run;
     this.rows = report.decisions;
     const run = this.run, state = run.strategy_state, source = run.profile.source;
@@ -265,7 +342,7 @@ class ResearchRunnerViewer {
         `fees: ${execution.costs}; missing-input events: ${state.missing}. ` +
         `Open legs: ${Object.values(execution.positions).filter(position => position.status === "open").length}. ` +
         "Simulated order signals and fills below cover the current journal page; no real orders are placed.";
-      paginateTable($("research-orders-table"), {
+      this.updateSimulationTable("research-orders-table", {
         data: this.rows.flatMap(({ decision }) => (decision.details?.signals ?? []).map(order => ({
           ...order, status: order.action === "cancel" ? "Simulated cancellation signaled" : "Simulated order signaled",
         }))), escape: true,
@@ -273,10 +350,10 @@ class ResearchRunnerViewer {
           { field: "id", title: "Order" }, { field: "leg_id", title: "Leg" },
           { field: "contract", title: "Contract" }, { field: "action", title: "Action" },
           { field: "status", title: "Status" }, { field: "signal_at", title: "Signal" },
-          { field: "quantity", title: "Units" },
+          { field: "quantity", title: "Units" }, { field: "reason", title: "Reason" },
         ],
       });
-      paginateTable($("research-fills-table"), {
+      this.updateSimulationTable("research-fills-table", {
         data: this.rows.flatMap(({ event }) => event.data.execution?.fills ?? []), escape: true,
         columns: [
           { field: "id", title: "Order" }, { field: "leg_id", title: "Leg" },
@@ -284,6 +361,7 @@ class ResearchRunnerViewer {
           { field: "status", title: "Status" }, { field: "signal_at", title: "Signal" },
           { field: "filled_at", title: "Executed at" }, { field: "quantity", title: "Units" },
           { field: "price", title: "Fill price" }, { field: "fee", title: "Fees INR" },
+          { field: "reason", title: "Reason" },
         ],
       });
     }
@@ -291,6 +369,73 @@ class ResearchRunnerViewer {
     $("research-page").textContent = this.rows.length
       ? `Events ${this.rows[0].event.sequence}-${this.rows.at(-1).event.sequence}; ${run.cursor} committed.`
       : `No committed events after ${this.after}.`;
+    this.drawPositions();
+    this.loadSeries();
+  }
+
+  drawPositions() {
+    const index = Math.min(this.bar ?? this.rows.length - 1, this.rows.length - 1);
+    if (index < 0) return;
+    const bar = $("pv-bar");
+    bar.max = this.rows.length - 1;
+    bar.value = index;
+    $("pv-bar-label").textContent = `Event ${this.rows[index].event.sequence} of ${this.run?.cursor ?? "-"}`;
+    renderPositionView({
+      root: $("research-position-view"), rows: this.rows, series: this.series, index,
+      excluded: this.excluded,
+      onToggle: (ids, checked) => {
+        for (const id of ids) checked ? this.excluded.delete(id) : this.excluded.add(id);
+        this.drawPositions();
+      },
+      scenario: {
+        rate: Number($("pv-rate").value || 0) / 100, ivShift: Number($("pv-iv").value || 0),
+        daysAhead: Number($("pv-days").value || 0),
+      },
+    });
+  }
+
+  // The whole-run P&L series is fetched only when the run or its progress changes, not on every poll.
+  async loadSeries() {
+    const key = `${this.selected}:${this.run?.cursor}`;
+    if (!this.selected || key === this.seriesKey) return;
+    this.seriesKey = key;
+    try {
+      const { points } = await api("research-run-series", { run_id: this.selected });
+      if (key !== this.seriesKey) return;
+      this.series = points;
+    } catch {
+      if (key === this.seriesKey) this.seriesKey = "";
+      return;
+    }
+    this.drawPositions();
+  }
+
+  async deleteRun() {
+    if (this.busy || !this.run || this.run.worker_active) return;
+    if (!window.confirm(`Delete saved run ${this.selected} and its journal? This cannot be undone.`)) return;
+    this.busy = true;
+    ++this.ticket;
+    clearTimeout(this.timer);
+    this.controls();
+    $("research-message").textContent = "Deleting saved run...";
+    let failure;
+    try {
+      await post("research-runs/delete", { run_id: this.selected });
+      this.selected = "";
+      this.after = 0;
+      this.previous = [];
+      this.bar = null;
+      this.series = [];
+      this.seriesKey = "";
+      this.excluded.clear();
+      this.clearReport();
+    } catch (error) {
+      failure = error;
+    } finally {
+      this.busy = false;
+    }
+    await this.refresh();
+    if (failure) $("research-message").textContent = `Delete failed: ${failure.message}`;
   }
 
   async mutate(path, body) {
@@ -308,9 +453,18 @@ class ResearchRunnerViewer {
       let payload = body;
       if (savedBacktest) {
         const catalogue = await api("strategy-definitions");
-        const saved = catalogue.definitions.find(item => item.id === body.strategy_id);
-        if (!saved) throw new Error("Saved strategy no longer exists. Refresh and select another strategy");
-        payload = { definition: saved.definition, start: body.start, end: body.end };
+        const preset = body.strategy_id.startsWith("preset:");
+        const id = body.strategy_id.slice(preset ? "preset:".length : "saved:".length);
+        const strategies = preset ? catalogue.presets : catalogue.definitions;
+        if (!Array.isArray(strategies)) throw new Error(preset
+          ? "Predefined strategies are unavailable. Restart the viewer after active downloads finish"
+          : "Saved strategies are unavailable");
+        const strategy = strategies.find(item => item.id === id);
+        if (!strategy) throw new Error(preset
+          ? "The selected predefined strategy is unavailable. Refresh and select another strategy"
+          : "Saved strategy no longer exists. Refresh and select another strategy");
+        payload = { definition: { ...strategy.definition, interval: body.interval,
+          entry_time: body.entry_time, exit_time: body.exit_time }, start: body.start, end: body.end };
       }
       const report = await post(path, payload);
       if (mine === this.ticket) {

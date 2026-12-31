@@ -52,13 +52,17 @@ def advance_simulation(event: MarketEvent, previous: dict, orders: list[dict], c
             state["positions"][order["leg_id"]] = {
                 "status": "open", "contract": quote["contract"], "strike": quote["strike"],
                 "expiry": quote["expiry"], "option_type": quote["option_type"], "quantity": quantity,
+                "lot_size": quote.get("lot_size"), "entry_reason": order.get("reason", ""),
+                "entry_snapshot": order.get("snapshot"),
                 "entry_price": price, "entry_at": at.isoformat(), "entry_fee": fee, "exit_fee": 0,
             }
         else:
             gross = (price - position["entry_price"]) * position["quantity"]
             state["realized"] += gross
             state["daily_realized"] += gross
-            position.update(status="closed", exit_price=price, exit_at=at.isoformat(), exit_fee=fee)
+            position.update(status="closed", exit_price=price, exit_at=at.isoformat(), exit_fee=fee,
+                            exit_reason=order.get("reason", ""), exit_trigger=order.get("trigger_leg"),
+                            exit_snapshot=order.get("snapshot"))
     unrealized, missing = 0.0, False
     for leg_id, position in state["positions"].items():
         quote = quotes.get(position["contract"])
@@ -74,6 +78,12 @@ def advance_simulation(event: MarketEvent, previous: dict, orders: list[dict], c
             gross = (mark - position["entry_price"]) * position["quantity"]
             unrealized += gross
             position["pnl"] = gross - position["entry_fee"]
+        if position["status"] == "open":
+            # Latest mark and greeks let the viewer chart open exposure without reloading the option chain.
+            position["mark"] = mark
+            position.update({name: quote.get(name) if quote is not None else None
+                             for name in ("iv", "delta", "gamma", "theta", "vega")})
+    state["spot"] = data["close"]
     state["pnl"] = None if missing else state["realized"] + unrealized - state["costs"]
     state["daily_pnl"] = None if missing else state["daily_realized"] + unrealized - state["daily_costs"]
     return state

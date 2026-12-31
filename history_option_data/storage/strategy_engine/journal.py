@@ -78,6 +78,23 @@ class ResearchJournalReader:
         with closing(self._connect()) as connection:
             return self._decisions(connection, run_id, after, limit)
 
+    def series(self, run_id: str, max_points: int = 400) -> list[dict]:
+        """P&L per event for the equity curve, thinned to max_points and always ending on the last event."""
+        if type(max_points) is not int or not 2 <= max_points <= 5000:
+            raise ValueError("Invalid series size")
+        with closing(self._connect()) as connection:
+            self._snapshot(connection, run_id)
+            rows = connection.execute(
+                "SELECT e.sequence, json_extract(d.event, '$.as_of'), json_extract(e.snapshot, '$.pnl'),"
+                " json_extract(e.snapshot, '$.daily_pnl') FROM research_executions e"
+                " JOIN research_decisions d ON d.run_id=e.run_id AND d.sequence=e.sequence"
+                " WHERE e.run_id=? ORDER BY e.sequence", (run_id,)).fetchall()
+        stride = max(1, -(-len(rows) // max_points))
+        kept = rows[::stride]
+        if rows and kept[-1] is not rows[-1]:
+            kept.append(rows[-1])
+        return [{"sequence": row[0], "as_of": row[1], "pnl": row[2], "daily_pnl": row[3]} for row in kept]
+
     @staticmethod
     def _decisions(connection: sqlite3.Connection, run_id: str, after: int, limit: int) -> list[dict]:
         if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 1000:
@@ -193,6 +210,14 @@ class ResearchJournal:
 
     def snapshot(self, run_id: str) -> dict:
         return ResearchJournalReader(self.path).snapshot(run_id)
+
+    def delete_run(self, run_id: str) -> None:
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT 1 FROM research_runs WHERE run_id=?", (run_id,)).fetchone() is None:
+                raise ValueError("Unknown research run")
+            for table in ("research_executions", "research_errors", "research_decisions", "research_runs"):
+                connection.execute(f"DELETE FROM {table} WHERE run_id=?", (run_id,))
 
     def execute(self, run_id: str, source_id: str, event: MarketEvent,
                 advance: Callable[[dict, list[dict], dict], dict]) -> dict:

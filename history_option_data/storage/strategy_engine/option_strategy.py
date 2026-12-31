@@ -1,32 +1,71 @@
 """Pure configurable multi-leg decisions; execution and market access stay outside strategies."""
 
 from dataclasses import dataclass, field
+from decimal import Decimal
 
 import pandas as pd
 
 from history_option_data.storage.strategy_conditions import compare_values
 from history_option_data.storage.strike_selector import StrikeSelector
 
-from .definitions import validate_definition
+from .definitions import METRICS, OPTION_METRICS, validate_definition
 from .models import Decision, MarketEvent, json_object, parse_object
 
 REPLACEMENT_KEYS = ("auto_renew", "replacement", "replacement_chain")
 
 
-def evaluate(group: dict, values: dict, *, entry: bool) -> bool | None:
+def _distance(left, right) -> Decimal | None:
+    if left is None or right is None:
+        return None
+    if isinstance(left, str) and isinstance(right, str):
+        lh, lm = map(int, left.split(":"))
+        rh, rm = map(int, right.split(":"))
+        return Decimal(abs((lh * 60 + lm) - (rh * 60 + rm)))
+    left, right = Decimal(str(left)), Decimal(str(right))
+    return abs(left - right) if left.is_finite() and right.is_finite() else None
+
+
+def _within_tolerance(left, right, tolerance) -> bool | None:
+    distance = _distance(left, right)
+    return None if distance is None else distance <= Decimal(str(tolerance))
+
+
+def evaluate(group: dict, values: dict, *, entry: bool, nearest=None) -> bool | None:
     if not group["rules"]:
         return entry
     results = []
     for rule in group["rules"]:
         if "rules" in rule:
-            results.append(evaluate(rule, values, entry=entry))
+            results.append(evaluate(rule, values, entry=entry, nearest=nearest))
         else:
             left = values.get(rule["metric"])
             right = values.get(rule["value_metric"]) if rule["value_metric"] is not None else rule["value"]
-            results.append(compare_values(rule["comparison"], left, right))
+            if rule["comparison"] == "nearest":
+                results.append(nearest(rule, left, right) if nearest and rule["metric"] in OPTION_METRICS
+                               else _within_tolerance(left, right, rule["tolerance"]))
+            else:
+                results.append(compare_values(rule["comparison"], left, right))
     if group["operator"] == "all":
         return False if False in results else None if None in results else True
     return True if True in results else None if None in results else False
+
+
+def _matched_rules(group: dict, values: dict, nearest=None) -> list[str]:
+    matches = []
+    comparisons = {"lt": "<", "le": "<=", "eq": "=", "ge": ">=", "gt": ">", "nearest": "nearest to"}
+    for rule in group["rules"]:
+        if "rules" in rule:
+            if evaluate(rule, values, entry=False, nearest=nearest) is True:
+                matches.extend(_matched_rules(rule, values, nearest))
+            continue
+        if evaluate({"operator": "all", "rules": [rule]}, values, entry=False, nearest=nearest) is not True:
+            continue
+        metric = rule["value_metric"]
+        right = f"{METRICS[metric]} ({values[metric]})" if metric is not None else str(rule["value"])
+        tolerance = f" (tolerance {rule['tolerance']})" if rule["comparison"] == "nearest" else ""
+        matches.append(f"{METRICS[rule['metric']]} {values[rule['metric']]} "
+                       f"{comparisons[rule['comparison']]} {right}{tolerance}")
+    return matches
 
 
 def missing_metrics(group: dict, values: dict) -> set[str]:
@@ -41,7 +80,7 @@ def missing_metrics(group: dict, values: dict) -> set[str]:
     return missing
 
 
-def select_contract(leg: dict, config: dict, data: dict, day: str) -> dict:
+def _eligible_quotes(leg: dict, config: dict, data: dict, day: str) -> list[dict]:
     policy = leg["expiry"] or config["default_expiry"]
     expiries = sorted(item for item in data["expiries"] if item >= day)
     if policy in ("nearest", "next"):
@@ -68,6 +107,12 @@ def select_contract(leg: dict, config: dict, data: dict, day: str) -> dict:
               and quote["option_type"] == leg["option_type"] and quote["close"] is not None]
     if not quotes:
         raise ValueError(f"No completed option quotes for expiry {selected}")
+    return quotes
+
+
+def select_contract(leg: dict, config: dict, data: dict, day: str) -> dict:
+    quotes = _eligible_quotes(leg, config, data, day)
+    selected = quotes[0]["expiry"]
     strike = leg["strike"]
     if isinstance(strike, str):
         selector = StrikeSelector.parse(strike)
@@ -87,6 +132,39 @@ def select_contract(leg: dict, config: dict, data: dict, day: str) -> dict:
     if not matches:
         raise ValueError(f"No completed candle for strike {strike}, expiry {selected}")
     return matches[0]
+
+
+def _nearest_contract_rule(group: dict) -> dict | None:
+    for rule in group["rules"]:
+        if "rules" in rule:
+            found = _nearest_contract_rule(rule)
+            if found:
+                return found
+        elif rule["comparison"] == "nearest" and rule["metric"] in OPTION_METRICS:
+            return rule
+    return None
+
+
+def _closest_quote(rule: dict, quotes: list[dict], common: dict) -> dict | None:
+    candidates = []
+    for quote in quotes:
+        values = {**common, **OptionBuilderStrategy._metrics(quote)}
+        left = values.get(rule["metric"])
+        right = values.get(rule["value_metric"]) if rule["value_metric"] is not None else rule["value"]
+        distance = _distance(left, right)
+        if distance is not None:
+            candidates.append((distance, quote["strike"], quote["contract"], quote))
+    return min(candidates, key=lambda item: item[:3])[3] if candidates else None
+
+
+def _nearest_check(rule: dict, left, right, quote: dict, quotes: list[dict], common: dict) -> bool | None:
+    within = _within_tolerance(left, right, rule["tolerance"])
+    if within is None or not quote:
+        return None
+    closest = _closest_quote(rule, quotes, common)
+    if closest is None:
+        return None
+    return within and quote["contract"] == closest["contract"]
 
 
 def belongs(leg_id: str, source_id: str) -> bool:
@@ -129,6 +207,7 @@ class _Step:
     exit_ready: bool
     close_all: bool
     halted: bool
+    halt_reason: str | None
     entries: list = field(default_factory=list)
     exits: list = field(default_factory=list)
 
@@ -207,6 +286,16 @@ class OptionBuilderStrategy:
             waiting.append("Waiting for overall exit P&L percentage after the first entry fill" if exit_ready
                            else "Waiting for overall exit input (including indicator warm-up)")
         close_all = halted or risk or moment >= config["exit_time"] or overall_exit is True
+        reasons = []
+        if daily is not None and config["daily_loss"] > 0 and daily <= -config["daily_loss"]:
+            reasons.append(f"Daily loss limit reached (P&L {daily:.2f}, limit -{config['daily_loss']:.2f} INR)")
+        if daily is not None and config["daily_target"] > 0 and daily >= config["daily_target"]:
+            reasons.append(f"Daily profit target reached (P&L {daily:.2f}, target {config['daily_target']:.2f} INR)")
+        if moment >= config["exit_time"]:
+            reasons.append(f"Scheduled exit time reached ({config['exit_time']} IST)")
+        if overall_exit is True:
+            reasons.append("Overall exit condition met: " + "; ".join(_matched_rules(config["exit"], common)))
+        halt_reason = (state.get("halt_reason") or "Trading halted earlier") if halted else "; ".join(reasons) or None
         halted = halted or close_all
         if not risk_ready and not halted and config["entry_time"] <= moment < config["exit_time"]:
             waiting.append("Waiting for daily risk P&L before new entries")
@@ -221,7 +310,7 @@ class OptionBuilderStrategy:
             quotes={quote["contract"]: quote for quote in data["options"]}, common=common,
             link_state=link_state, sources={leg["id"]: leg for leg in config["legs"]}, links=links,
             issues=issues, waiting=waiting, risk_ready=risk_ready, overall_entry=overall_entry,
-            exit_ready=exit_ready, close_all=close_all, halted=halted)
+            exit_ready=exit_ready, close_all=close_all, halted=halted, halt_reason=halt_reason)
 
     def _planned_legs(self, step: _Step) -> list[dict]:
         """Configured legs plus the renewal, replacement and linked-follower legs due on this event."""
@@ -340,29 +429,61 @@ class OptionBuilderStrategy:
                           "pnl": position["pnl"], "pnl_percent": position["pnl"] * 100 /
                           abs(position["entry_price"] * position["quantity"])
                           if position["pnl"] is not None else None}
-                result = evaluate(leg["exit"], values, entry=False) if config["exit_mode"] != "overall" else False
+                peers = [item for item in step.data["options"]
+                         if item["expiry"] == quote.get("expiry") and item["option_type"] == quote.get("option_type")
+                         and item["close"] is not None]
+                nearest = lambda rule, left, right: _nearest_check(rule, left, right, quote, peers, values)
+                result = evaluate(leg["exit"], values, entry=False, nearest=nearest) if config["exit_mode"] != "overall" else False
                 if result is None:
                     step.waiting.append(f"Waiting for {leg_id} exit input (including indicator warm-up)")
                 if step.close_all or result is True:
-                    step.exits.append(self._order(step.event, leg_id, position["contract"], "close", 0))
+                    reason = (step.halt_reason if step.close_all else
+                              "Leg exit condition met: " + "; ".join(_matched_rules(leg["exit"], values, nearest)))
+                    step.exits.append(self._order(step, leg_id, position["contract"], "close", 0, reason,
+                                                  trigger=None if step.close_all else leg_id))
             elif position is None and leg_id not in step.pending and entry_open:
                 try:
-                    quote = select_contract(leg, config, step.data, step.day)
+                    nearest_rule = _nearest_contract_rule(leg["entry"])
+                    peers = _eligible_quotes(leg, config, step.data, step.day) if nearest_rule else []
+                    quote = (_closest_quote(nearest_rule, peers, step.common) if nearest_rule
+                             else select_contract(leg, config, step.data, step.day))
                 except ValueError as error:
                     step.issues.append(f"{leg_id}: {error}")
                     continue
-                result = evaluate(leg["entry"], {**step.common, **self._metrics(quote)}, entry=True)
+                if quote is None:
+                    step.waiting.append(f"Waiting for {leg_id} nearest entry input")
+                    continue
+                values = {**step.common, **self._metrics(quote)}
+                if nearest_rule:
+                    right = (values.get(nearest_rule["value_metric"]) if nearest_rule["value_metric"] is not None
+                             else nearest_rule["value"])
+                    if not _within_tolerance(values.get(nearest_rule["metric"]), right, nearest_rule["tolerance"]):
+                        continue
+                result = evaluate(
+                    leg["entry"], values, entry=True,
+                    nearest=lambda rule, left, right: _nearest_check(rule, left, right, quote, peers, values),
+                )
                 if result is None:
                     step.waiting.append(f"Waiting for {leg_id} entry input (including indicator warm-up)")
                 elif result:
                     quantity = quote["lot_size"] * leg["lots"] * (1 if leg["side"] == "buy" else -1)
-                    step.entries.append(self._order(step.event, leg_id, quote["contract"], "open", quantity))
+                    step.entries.append(self._order(step, leg_id, quote["contract"], "open", quantity,
+                                                    "Entry condition met"))
+
+    @staticmethod
+    def _trigger_leg(step: _Step) -> str | None:
+        """The leg whose own exit condition fired; legs closed because of it point back to this leg."""
+        return next((order["trigger_leg"] for order in step.exits if order.get("trigger_leg")), None)
 
     def _close_open_legs(self, step: _Step, sources: tuple[str, ...]) -> None:
+        trigger = self._trigger_leg(step)
+        cause = next((order["reason"] for order in step.exits if order["leg_id"] == trigger), None)
         for leg_id, position in step.positions.items():
             if (in_sources(leg_id, sources) and position["status"] == "open" and leg_id not in step.pending
                     and not any(order["leg_id"] == leg_id for order in step.exits)):
-                step.exits.append(self._order(step.event, leg_id, position["contract"], "close", 0))
+                reason = f"Closed with its linked leg: {cause}" if cause else "Linked pair closing"
+                step.exits.append(self._order(step, leg_id, position["contract"], "close", 0,
+                                              reason, trigger=trigger))
 
     @staticmethod
     def _pair_ready(step: _Step, paired: list, pair: tuple[str, ...]) -> bool:
@@ -423,10 +544,15 @@ class OptionBuilderStrategy:
         if not step.exits or step.config["remaining_action"] != "close_all":
             return
         step.close_all = step.halted = True
+        step.halt_reason = step.halt_reason or "Remaining legs closed after another exit"
+        trigger = self._trigger_leg(step)
+        cause = next((order["reason"] for order in step.exits if order["leg_id"] == trigger), None)
         closing = {order["leg_id"] for order in step.exits}
         for leg_id, position in step.positions.items():
             if position["status"] == "open" and leg_id not in closing and leg_id not in step.pending:
-                step.exits.append(self._order(step.event, leg_id, position["contract"], "close", 0))
+                reason = "Remaining legs closed after another exit" + (f": {cause}" if cause else "")
+                step.exits.append(self._order(step, leg_id, position["contract"], "close", 0,
+                                              reason, trigger=trigger))
 
     def _decision(self, step: _Step, state: dict) -> Decision:
         event, execution = step.event, step.data["execution"]
@@ -444,10 +570,12 @@ class OptionBuilderStrategy:
         updated = {"orders": orders, "day": step.day, "execution": execution, "halted": step.halted,
                    "observations": state["observations"] + 1,
                    "missing": state["missing"] + bool(issues or waiting)}
+        if step.halted:
+            updated["halt_reason"] = step.halt_reason
         if step.links:
             updated["links"] = step.link_state
         reason = "; ".join(issues + waiting) if issues or waiting else (
-            "Overall/time/daily-risk exit takes priority" if step.close_all else
+            f"{step.halt_reason} (priority)" if step.close_all else
             f"Queued {len(orders)} next-candle order(s)" if orders else "Conditions evaluated")
         return Decision("skip" if issues else "observe", reason, json_object(updated),
                         json_object({"orders": orders, "signals": signals, "fills": execution["fills"],
@@ -460,6 +588,17 @@ class OptionBuilderStrategy:
             "ema9", "ema21", "rsi14", "vwap", "oi", "delta")}}
 
     @staticmethod
-    def _order(event: MarketEvent, leg_id: str, contract: str, action: str, quantity: int) -> dict:
+    def _order(step: _Step, leg_id: str, contract: str, action: str, quantity: int, reason: str,
+               trigger: str | None = None) -> dict:
+        """The snapshot is what the strategy saw at the signal candle, kept so the journal can show it at open and close.
+
+        trigger is the leg whose exit condition caused this close, so the journal can explain a forced exit."""
+        quote, data = step.quotes.get(contract, {}), step.data
+        snapshot = {"spot": data["close"],
+                    "underlying": {name: data[name] for name in ("ema9", "ema21", "rsi14")},
+                    "option": {name: quote.get(name) for name in (
+                        "close", "ema9", "ema21", "rsi14", "vwap", "oi", "iv", "delta", "gamma", "theta", "vega")}}
+        event = step.event
         return {"id": f"{event.sequence}:{leg_id}:{action}", "leg_id": leg_id, "contract": contract,
-                "action": action, "quantity": quantity, "signal_at": event.as_of.isoformat()}
+                "action": action, "quantity": quantity, "signal_at": event.as_of.isoformat(), "reason": reason,
+                "trigger_leg": trigger, "snapshot": snapshot}
