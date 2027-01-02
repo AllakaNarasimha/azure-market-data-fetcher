@@ -88,7 +88,9 @@ test("builder and runner tabs separate strategy editing from research results", 
     assert.ok(builder.querySelector("#builder-form"));
     assert.equal(builder.querySelector("#research-form"), null);
     assert.equal(panel.querySelector("#builder-form"), null);
-    assert.ok(panel.querySelector("#research-form"));
+    assert.equal(panel.querySelector("#research-form"), null);
+    assert.ok(panel.querySelector("#saved-backtest-form"));
+    assert.ok(panel.querySelector("#research-run"));
     assert.equal(panel.querySelector("#strategy-form"), null);
     assert.equal(panel.querySelector("#strategy-leg-template"), null);
     assert.doesNotMatch(panel.textContent, /Legacy option mark-to-market simulator/);

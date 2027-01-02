@@ -637,6 +637,79 @@ test("either linked exit renews the pair with a bounded limit and survives save/
   assert.equal(link.querySelector('input[type="number"]').value, "3");
 });
 
+test("choosing pair renewal clears only linked leg renewal and replacement and preserves drafts", async t => {
+  let saved;
+  const { dom, get } = await setup(t, async (_path, body) => {
+    saved = { id: "automatic-pair", revision: 1, definition: body.definition };
+    return saved;
+  });
+  get("builder-add-leg").click();
+  let legs = [...get("builder-legs").children];
+  legs[0].querySelectorAll('input[type="checkbox"]')[1].click();
+  legs[1].querySelector('input[type="checkbox"]').click();
+  const replacement = legs[1].querySelector(".builder-chain-stage .strategy-form select");
+  replacement.value = "sell";
+  legs[2].querySelectorAll('input[type="checkbox"]')[1].click();
+  get("builder-add-link").click();
+  const link = get("builder-links").querySelector(".builder-linked-pair");
+  const mode = link.querySelectorAll("select")[3];
+  mode.value = "either_renew";
+  mode.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  assert.ok(legs.slice(0, 2).every(leg => [...leg.querySelectorAll('input[type="checkbox"]')]
+    .every(control => !control.checked)));
+  assert.equal(legs[2].querySelectorAll('input[type="checkbox"]')[1].checked, true);
+  assert.equal(legs[1].querySelector(".builder-replacement").hidden, true);
+  assert.match(link.textContent, /Individual renewal and replacement are turned off/);
+  assert.equal(get("builder-form").checkValidity(), true);
+  get("builder-save").click();
+  await tick();
+  assert.ok(saved);
+  assert.ok(saved.definition.legs.slice(0, 2).every(leg =>
+    !leg.auto_renew && !leg.replacement && !leg.replacement_chain));
+  assert.deepEqual(saved.definition.legs[2].auto_renew, { max_renewals: 1 });
+  get("builder-edit").click();
+  legs = [...get("builder-legs").children];
+  const loadedLink = get("builder-links").querySelector(".builder-linked-pair");
+  const loadedMode = loadedLink.querySelectorAll("select")[3];
+  loadedMode.value = "leader";
+  loadedMode.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  legs[1].querySelector('input[type="checkbox"]').click();
+  assert.equal(legs[1].querySelector(".builder-chain-stage .strategy-form select").value, "sell");
+  const follower = loadedLink.querySelectorAll("select")[1];
+  loadedMode.value = "either_renew";
+  loadedMode.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  follower.value = saved.definition.legs[2].id;
+  follower.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  assert.equal(legs[2].querySelectorAll('input[type="checkbox"]')[1].checked, false);
+});
+
+test("linked cycle profit target survives save and keeps the daily loss limit", async t => {
+  let saved;
+  const { get, setSaved } = await setup(t, async (_path, body) => {
+    saved = { id: "cycle-profit", revision: 1, definition: body.definition };
+    return saved;
+  });
+  get("builder-add-link").click();
+  get("builder-legs").children[0].querySelectorAll('input[type="checkbox"]')[1].click();
+  const link = get("builder-links").querySelector(".builder-linked-pair");
+  const cycle = link.querySelector('input[type="checkbox"]');
+  const notice = link.querySelector(".builder-linked-notice");
+  assert.equal(notice.hidden, true);
+  assert.equal(link.querySelectorAll(".builder-linked-controls select").length, 4);
+  cycle.click();
+  assert.equal(notice.hidden, false);
+  assert.match(notice.textContent, /replaces the strategy-wide daily profit stop.*daily loss limit still applies/);
+  get("builder-save").click();
+  await tick();
+  assert.equal(saved.definition.leg_links[0].cycle_profit_target, true);
+  assert.equal(saved.definition.daily_loss, 1500);
+  setSaved([saved]);
+  get("builder-load").click();
+  await tick();
+  assert.equal(get("builder-links").querySelector('input[type="checkbox"]').checked, true);
+  assert.match(get("builder-summary").textContent, /Current pair cycle; daily profit stop disabled/);
+});
+
 test("linked pairs prevent overlapping leg selections", async t => {
   const { dom, get } = await setup(t, async () => {});
   get("builder-add-leg").click();

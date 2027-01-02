@@ -38,10 +38,16 @@ If viewer files fail to load after an update, wait for active downloads to finis
 If the problem continues, reinstall the dependencies and check the server logs.
 
 On Windows, run `.\restart-viewer.bat wait` from the repository root to wait for active backtests and running or
-queued downloads before restarting. Paused downloads stay paused. `.\restart-viewer.bat force` restarts immediately
-and can interrupt active work; interrupted backtests do not resume automatically. Running the batch file without
-an argument uses `wait`. The restart preserves the viewer's data paths. If no viewer is running, it starts one with
-default paths. Do not start new work while waiting; the final status check and restart are not atomic.
+queued downloads and in-flight calculation requests before restarting. Paused downloads stay paused.
+`.\restart-viewer.bat force` restarts immediately and can interrupt active work; interrupted backtests do not
+resume automatically. Running the batch file without an argument uses `wait`. The restart preserves the viewer's
+data paths. If no viewer is running, it starts one with default paths. Do not start new work while waiting; the
+final status check and restart are not atomic.
+
+Strategy Runner, Strategy Builder calculations, and Market Regime use a separate local calculation process on an
+automatically selected loopback port. The viewer stays on port 8765. Research requests use a separate data reader
+from Market Regime and Strategy Builder calculations, so those calculations do not block an active research run.
+Calculations in the same group can still wait for each other. The process stops when the viewer stops.
 
 ## Market regime replay
 
@@ -179,7 +185,17 @@ fills are not atomic and the runner does not guarantee a completed spread or str
    exit condition then closes both positions, and neither leg re-enters during that session, even if renewal
    or replacement is configured. Other legs remain independent. A new session can enter the pair again.
    To re-enter after either leg exits, choose **Either leg exits both; renew the pair** and set a per-session
-   pair renewal limit. Turn off individual renewal and replacement for both linked legs.
+   pair renewal limit. Selecting this mode automatically turns off individual renewal and replacement
+   for both linked legs. Choosing another leg while this mode is selected does the same for that leg.
+   Inactive renewal and replacement settings remain in the draft; they are not part of the saved strategy.
+   To apply the configured profit target to each linked-pair cycle, select **Use profit target per pair cycle**
+   in the linked pair. The pair closes at the cycle target and renews when its entry conditions and renewal limit
+   allow. Each cycle includes the pair's entries, exits, and incurred fees since its latest paired entry; other legs and
+   earlier cycles do not contribute. A 1,500 INR target is checked against each cycle's P&L, not the cumulative
+   session P&L. Selecting this option disables the strategy-wide daily profit stop; the daily loss limit and
+   scheduled exit still apply. The actual exit P&L can differ from the target because fills use the next bar.
+   Use a positive profit target and **Re-evaluate remaining legs**. This option is
+   unavailable for a pair that does not renew.
    See [strategy lifecycle examples](#strategy-lifecycle-examples) for event sequences and review cases.
 6. **Save options strategy** persists a new definition in the journal's SQLite file. **Load selected** opens
    the latest saved revision in a read-only summary, where you can review its configured rules or backtest it.
@@ -199,14 +215,66 @@ fills are not atomic and the runner does not guarantee a completed spread or str
    Choose times compatible with the interval: entry must
    follow the first completed bar, and exit must leave a full bar for fills before session end.
    The runner displays the active strategy and labels saved runs with their strategy names.
+   Selecting an options journal loads its dates, interval, and entry and exit times into the backtest form.
+   The form selects a strategy only when exactly one current saved or predefined definition matches the
+   journal's configuration apart from those run-only settings. If the definition has changed, was deleted,
+   or matches more than one strategy, choose a strategy explicitly. New backtests use its latest revision;
+   resuming a saved run still uses its original snapshot.
    The P&L table shows entry and exit Greeks and IV in paired columns. These are per-unit values from the
    signal candles, while current Greeks are quantity-weighted exposures for open positions. A dash means
    the value is unavailable or not applicable. Expand **P&L chart** below the table to show the equity curve.
+   The **Greeks** tab has separate open- and closed-position tables. The closed-position table pairs
+   entry and exit Greeks and IV from signal candles, with entry and exit times. It follows the selected
+   date scope and leg selection; closed positions do not contribute to current net exposure.
+   **Strategy Positions**, Greeks, and P&L show the latest recorded positions for all sessions under
+   **All dates**, or all positions for the selected sessions. Event pagination and the event slider do not limit these
+   positions. Each position shows its trading date, and repeated leg IDs on different dates can be
+   selected independently. The Strategy Positions list orders entries from earliest to latest,
+   with unrecorded entry times last. Equal entry times retain their original order.
+   The event slider controls the chart snapshot.
+   **Select All** affects positions visible under the multi-select **All cycles** filter beside it.
+   Cycle choices use recorded entry links, with separate Unlinked and Not recorded choices; unticked
+   positions remain unticked when changing the cycle filter. Selection updates the tables and estimates.
+   Historical entry estimates include selected closed positions and are calculated separately per session
+   and linked cycle. Entry probability uses recorded entry spot and IV, without fees; missing inputs or
+   mixed expiries remain unavailable. The displayed range is per cycle, not a combined portfolio probability.
+   Historical peak risk is the largest selected group estimate, not a sum of sequential cycles or broker
+   margin. It uses long premium, capped expiry loss for hedged shorts, or worst expiry loss within two
+   entry-IV standard deviations for unbounded shorts. Current open exposure remains separate.
+   Changing dates filters the cached All dates positions immediately, without reloading the run catalogue.
+   Events, signals, and fills still load for the selected date. The server skips the positions query when
+   the cache matches the run's committed cursor; new events refresh the full positions cache. Cached
+   positions remain visible if event loading fails, while stale event snapshots are cleared.
+   The calendar starts with every available date selected. Toggle individual dates or **All dates**,
+   then click **Apply** to filter positions, Greeks, P&L, chart series, and journal events together.
+   **Cancel** discards pending changes. Applying no selected dates shows no positions or events.
    The exit reason identifies matched leg or overall rules, daily loss or profit limits, scheduled exits,
    and closures caused by another leg. Reasons use signal-candle values. Older runs retain their recorded
    reasons; run a new backtest to see the more specific explanations.
-   The decision journal filters, sorts, and paginates all events in the selected run. The separate
-   100-event navigation controls apply to simulated signals and fills.
+   The P&L table also shows the leg identifier, entry cause, and linked-leg cycle (Initial or Cycle 1, 2,
+   and so on). Expand an entry or exit cause to see its linked configuration, trigger leg, exit signal
+   order and time, matched condition, and previous legs. Simulated signals and fills show the same
+   link cause, cycle, and details. Renewal causes remain recorded while entry conditions delay the next
+   cycle and across pause/resume. Each linked group records its own trigger; strategy-wide exits remain
+   separate. Older records show "Linked origin not recorded" when entry provenance is unavailable;
+   their origin is not inferred from generated leg names. New backtests record this information.
+   P&L uses Bootstrap Table: click a column heading to sort, use its filter button to select matching
+   values, and use the Columns menu to show or hide columns. Sorting, filters, and column visibility
+   remain selected when the event changes or data refreshes. Footer totals cover all matching positions,
+   not only the displayed page; these table filters do not change the payoff chart or strategy results.
+   The decision journal filters, sorts, and paginates all events in the selected run.
+   **Trading date** column groups timestamps by their recorded date (IST for option backtests). Use its
+   filter button to select one or more dates across the entire journal, including dates beyond the
+   current page. Existing journals support this without rerunning the backtest. P&L also has a
+   **Trading date** filter based on each position's entry date; it filters positions in the selected event.
+   A calendar beside **Positions and payoff** enables only dates with committed journal events.
+   Selecting a day loads that day's bounded event pages, positions, simulated signals and fills, and
+   filters the decision journal and equity series to that day. **All dates** restores the whole-run view.
+   An indeterminate progress bar stays visible while the selected date's journal data loads.
+   The calendar uses every committed date in the run, not only dates in the current 100-event page;
+   weekends or holidays with recorded events remain selectable. Restart the server and refresh the
+   browser to load this calendar support; existing runs do not need to be repeated.
+   The separate 100-event navigation controls apply to simulated signals and fills.
    Older journal entries created before signal recording do not have a signals list.
    **Pause/Resume** uses the run's immutable definition, not later edits to the builder. Runs created with an
    incompatible older strategy version cannot resume; start a new run instead.
@@ -225,12 +293,19 @@ one complete bar before the last session bar, so it can fill without looking ahe
 prices fail the run rather than substituting a later price. Missing marks produce unavailable P&L, not zero;
 unclosed exposure at session end fails visibly. Missing condition inputs do not satisfy rules. Lots use only
 the repository's dated historical lot-size table; unknown underlyings fail instead of using today's broker size.
-Backtests are limited to 1,000,000 option minutes and use the repository's existing holiday calendar.
+Managed backtests snapshot the selected option minutes and prepare events one trading date at a time, including
+ranges above 1,000,000 minutes. Strategy state and simulated executions remain continuous across dates. Progress
+counts a date only after its final event is committed; partial dates remain visible after a pause or failure.
+Snapshot creation can take time before the first date starts and requires temporary disk space for the full input,
+prepared events, and one date of quotes. Resuming verifies the snapshot fingerprint against the saved source.
+Legacy runs retain their original event fingerprint and loading behavior. The 51-calendar-day range limit and the
+repository's existing holiday calendar still apply.
 Option delta and open interest come from the bar's final minute. If that value is missing, it remains unavailable
 instead of carrying forward an earlier minute from the same bar.
 
 `OptionBuilderStrategy` is injected into the same `ResearchRunner` as the audit. It receives no data/order
-client. The runner's optional execution adapter calls the local execution HTTP API before each strategy event.
+client. An HTTP request starts a managed option backtest in the background. The viewer polls a separate status
+endpoint and retries status checks after connection errors; the job does not make an HTTP request for every event.
 Execution responses, fills, positions, and costs are durable and idempotent by run/event in
 `research_executions`; a restart after an execution response but before the corresponding decision reuses
 that response instead of filling the order again. All decisions still record `trade_eligible: false`:
@@ -399,10 +474,10 @@ rejection, and recovery.
 through the HTTP endpoints. It does not cover every follower policy or replacement configuration. Browser
 inspection has not verified populated simulated-order rows against a real run.
 
-### Load and run the Markdown strategy
+### Markdown research strategy
 
-In **Strategy Runner**, select `md-regime-v1` in **Shared research runner**, choose NIFTY and five-minute
-candles, then choose historical dates and select **Start research run**.
+Start `md-regime-v1` through `POST /api/research-runs` using NIFTY and five-minute candles. The viewer no
+longer has a separate form for starting research runs, but it can display and resume existing journals.
 
 The research strategy evaluates bullish/bearish/neutral conditions, two-bar confirmation, invalidation, and
 volatility using the existing engine's implementation assumptions. It is not an options definition and does not
@@ -442,23 +517,31 @@ Optional contexts and live feed freshness are outside the sample. Real trade eli
 ### Run from the viewer
 
 After active downloads finish, restart the viewer and refresh the browser. Open **Strategy Runner**, then use
-the **Shared research runner** section. The legacy mark-to-market form and its JavaScript
+the **Saved runs and journal** section. The legacy mark-to-market form and its JavaScript
 module have been removed; the compatibility HTTP endpoint and Python calculation helpers remain unchanged.
 
-1. Select `candle-audit`, a symbol, an inclusive historical date range, and a candle interval.
-2. Select **Start research run**. Progress shows committed events, valid/invalid counts, the last event time,
-   and any run failure. The worker continues when you leave the tab; journal polling stops while it is hidden.
-3. Use **Pause** to finish the current event and save its checkpoint. Wait for the worker to stop, then select
+1. Start an options backtest using the form above, or select an existing run. Progress shows committed events,
+   completed and partial trading dates, valid/invalid counts, the last event time, and any run failure. The worker continues when you leave the tab;
+   journal polling stops while it is hidden.
+2. Use **Pause** to finish the current event and save its checkpoint. Wait for the worker to stop, then select
    **Resume saved run** to continue with the original saved configuration, not edited form fields.
-4. Choose a saved run to read its journal. **Previous/Next 100 events** navigate bounded journal pages.
-   The selector lists the latest 100 runs; older run IDs remain accessible through the API or journal CLI.
-5. **Reset new-run settings** clears the form and restores the default five-minute interval. It does not alter
-   an active run, delete any journal, or supply trading-rule defaults.
+3. Choose a saved run to read its journal. **Previous/Next 100 events** navigate bounded journal pages.
+   The selector lists the latest 100 runs and any older runs with tracked owners; other older run IDs remain
+   accessible through the API or journal CLI.
 
-The viewer runs one managed research job at a time, outside its single-threaded request handlers. The worker
-uses the same `ResearchRunner` and historical HTTP market API as the CLI. Failures remain in the journal and
-are shown in the UI. Saved runs survive a viewer restart and do not automatically resume. Confirm that no other
-process owns a recovered run before resuming it; this foundation does not implement a distributed execution lease.
+The viewer runs one managed research job at a time, outside its request handlers. The worker
+uses the same `ResearchRunner` as the CLI and processes option events without per-event HTTP connections.
+Failures remain in the journal and
+are shown in the UI. Viewer instances using the same local journal display tracked runs, their owning process
+IDs, and whether an owner is unresponsive. **Stop safely** requests a checkpointed pause, not process
+termination; the owner must still be responsive to finish the request. Tracked runs cannot be resumed or
+deleted while their owner process is alive. An owner that has exited is cleared when the run is next resumed
+or deleted. Saved runs survive a viewer restart and do not automatically resume.
+
+Ownership tracking requires all viewer instances to run this version and use the same local journal.
+Older viewers, direct CLI runs, and processes using a different journal are not tracked. Confirm that no
+other process owns an untracked recovered run before resuming or deleting it. Host identity uses the computer
+name; do not share the journal between computers or rely on it as a distributed execution lease.
 
 UI runs default to `.strategy_research.sqlite` under the option store; the UI displays its full path. To choose
 a local, non-synced journal file instead, start the viewer with:
@@ -473,10 +556,11 @@ Additional viewer APIs:
   an empty journal.
 - `POST /api/research-runs` accepts `strategy`, `symbol`, `start`, `end`, and string `interval` to start a new run.
 - `GET /api/research-run?run_id=...&after=0&limit=100` reads a consistent checkpoint and decision page.
+- `GET /api/research-run-status?run_id=...` returns the job state and progress without the decision page.
 - `POST /api/research-decisions` reads, sorts, filters, and paginates the decision journal for one run.
 - `POST /api/research-runs/control` accepts `run_id` and `action` (`pause` or `resume`).
 
-The historical adapter uses the viewer's HTTP API even for local replay:
+The historical HTTP adapter, including CLI replay, uses the viewer's API:
 
 - `POST /api/research-streams` accepts `symbol`, `start`, `end`, and string `interval` (default `"5"`).
 - `GET /api/research-stream-event?stream_id=...&after=0` returns `pending`, one `event`, or `complete`.

@@ -1,9 +1,12 @@
+import logging
 import time
 from typing import Callable
 
 from history_option_data.clients.call_rate_limiter import CallRateLimiter
 from history_option_data.models.config import HistoryOptionDataConfig
 from history_option_data.clients.interfaces import FyersOptionDataApi
+
+log = logging.getLogger(__name__)
 
 
 class RateLimitedFyersClient:
@@ -22,7 +25,15 @@ class RateLimitedFyersClient:
         return self._call(self._client.history_underlying_symbols, data)
 
     def fno_historical_data(self, data: dict) -> dict:
-        return self._call(self._client.fno_historical_data, data)
+        response = self._call(self._client.fno_historical_data, data)
+        for delay in (1, 2):
+            if response.get("code") != 502:
+                return response
+            log.warning("Fyers expired history returned 502 for %s; retrying in %s seconds",
+                        data.get("symbol"), delay)
+            self._sleep(delay)
+            response = self._call(self._client.fno_historical_data, data)
+        return response
 
     def history(self, data: dict) -> dict:
         return self._call(self._client.history, data)

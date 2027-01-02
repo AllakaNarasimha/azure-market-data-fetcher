@@ -986,6 +986,173 @@ def either_renew_config(limit=3):
     return config
 
 
+@pytest.mark.parametrize("mode", ["leader", "either_renew"])
+def test_linked_journal_preserves_exit_cause_through_delayed_renewal_and_reopen(tmp_path, mode):
+    strategy = OptionBuilderStrategy(linked_config() if mode == "leader" else either_renew_config())
+    path = tmp_path / "linked.sqlite"
+    journal = ResearchJournal(path)
+    journal.open_run("linked", ResearchRunner.profile_for(strategy, {"kind": "historical_options"}),
+                     strategy.initial_state())
+    candles = [
+        linked_event(1, "09:20"),
+        linked_event(2, "09:25", call=(.7, .5)),
+        linked_event(3, "09:30", call=(.7, .5), put=(-.7, -.5), put_second_price=90),
+        linked_event(4, "09:35", call=(.7, .5), put=(-.7, -.5)),
+        linked_event(5, "09:40", call=(.5, .5), put=(-.5, -.5)),
+    ]
+    for current in candles:
+        journal = ResearchJournal(path)
+        state = journal.snapshot("linked")["strategy_state"]
+        execution = journal.execute("linked", "source", current,
+                                    lambda previous, orders, cfg: advance_simulation(current, previous, orders, cfg))
+        prepared = MarketEvent(current.sequence, current.event_id, current.as_of, current.kind,
+                               json_object({**current.data, "execution": execution}))
+        decision = strategy.on_event(prepared, state)
+        journal.commit("linked", current.sequence - 1, "source", prepared, decision)
+    rows = ResearchJournal(path).decisions("linked")
+    exits = {order["leg_id"]: order for order in rows[1]["decision"]["details"]["signals"]}
+    assert exits["leg-1"]["link_context"]["kind"] == "own_exit"
+    cause = exits["leg-2"]["link_context"]
+    assert cause["kind"] == "linked_exit"
+    assert cause["trigger_leg"] == "leg-1"
+    assert cause["trigger_order_id"] == exits["leg-1"]["id"]
+    assert cause["trigger_reason"] == exits["leg-1"]["reason"]
+    assert cause["trigger_at"] == candles[1].as_of.isoformat()
+    assert cause["previous_leg_ids"] == ["leg-1", "leg-2"]
+    assert cause["cycle"] == 0
+    assert rows[2]["decision"]["details"]["signals"] == []
+    entries = rows[3]["decision"]["details"]["signals"]
+    assert len(entries) == 2
+    for order in entries:
+        context = order["link_context"]
+        assert context == {**cause, "kind": "linked_renewal", "cycle": 1}
+    positions = ResearchJournal(path).snapshot("linked")["strategy_state"]["execution"]["positions"]
+    assert positions["leg-2"]["exit_link"] == cause
+    for order in entries:
+        assert positions[order["leg_id"]]["entry_link"] == order["link_context"]
+    assert all(fill["link_context"]["cycle"] == 1 for fill in rows[4]["event"]["data"]["execution"]["fills"])
+
+
+def test_linked_exit_provenance_is_scoped_to_each_pair():
+    config = linked_config()
+    leader = copy.deepcopy(config["legs"][1])
+    leader["id"] = "leg-3"
+    follower = copy.deepcopy(config["legs"][0])
+    follower.update(id="leg-4", exit=group())
+    config["legs"][1]["exit"] = group()
+    config["legs"].extend([leader, follower])
+    config["leg_links"].append({"leader": "leg-3", "follower": "leg-4", "follower_policy": "original"})
+    strategy = OptionBuilderStrategy(config)
+    state, _ = apply(strategy, linked_event(1, "09:20"), strategy.initial_state())
+    state, _ = apply(strategy, linked_event(2, "09:25", call=(.7, .5), put=(-.7, -.5)), state)
+    exits = {order["leg_id"]: order for order in state["orders"]}
+    assert exits["leg-4"]["trigger_leg"] == "leg-3"
+    assert exits["leg-4"]["link_context"]["trigger_order_id"] == exits["leg-3"]["id"]
+    assert exits["leg-2"]["link_context"]["trigger_order_id"] == exits["leg-1"]["id"]
+
+
+@pytest.mark.parametrize("mode", ["leader", "either_renew"])
+def test_legacy_linked_renewal_does_not_invent_a_trigger(mode):
+    strategy = OptionBuilderStrategy(linked_config() if mode == "leader" else either_renew_config())
+    state, _ = apply(strategy, linked_event(1, "09:20"), strategy.initial_state())
+    state, _ = apply(strategy, linked_event(2, "09:25", call=(.7, .5)), state)
+    del state["links"]["leg-1"]["renewal_cause"]
+    for order in state["orders"]:
+        order.pop("link_context", None)
+    state, _ = apply(strategy, linked_event(3, "09:30", call=(.7, .5), put=(-.7, -.5)), state)
+    assert len(state["orders"]) == 2
+    for order in state["orders"]:
+        assert order["link_context"]["kind"] == "linked_renewal"
+        assert order["link_context"]["cycle"] == 1
+        assert order["link_context"]["trigger_leg"] is None
+        assert order["link_context"]["trigger_order_id"] is None
+
+
+@pytest.mark.parametrize("mode", ["leader", "either_renew"])
+def test_linked_cycle_profit_target_resets_and_daily_loss_remains(mode):
+    config = linked_config() if mode == "leader" else either_renew_config()
+    config.update(daily_target=1500, daily_loss=1500, fee_per_order=0, slippage_bps=0)
+    config["leg_links"][0]["cycle_profit_target"] = True
+    for leg in config["legs"]:
+        leg.update(side="buy", entry=group(), exit=group())
+    strategy = OptionBuilderStrategy(config)
+
+    def candle(sequence, time, opening, closing):
+        current = linked_event(sequence, time)
+        data = current.data
+        for quote in data["options"]:
+            quote.update(open=opening, close=closing)
+        return MarketEvent(current.sequence, current.event_id, current.as_of, current.kind, json_object(data))
+
+    state, _ = apply(strategy, candle(1, "09:20", 70, 70), strategy.initial_state())
+    state, _ = apply(strategy, candle(2, "09:25", 70, 82), state)
+    assert not state["halted"]
+    assert len(state["orders"]) == 2
+    assert all(order["action"] == "close" and "cycle profit target" in order["reason"]
+               for order in state["orders"])
+    assert all(order["link_context"]["kind"] == "cycle_target" for order in state["orders"])
+    state, _ = apply(strategy, candle(3, "09:30", 82, 70), state)
+    assert state["execution"]["daily_pnl"] == pytest.approx(1560)
+    assert {order["action"] for order in state["orders"]} == {"open"}
+    state, _ = apply(strategy, candle(4, "09:35", 70, 70), state)
+    assert state["execution"]["daily_pnl"] == pytest.approx(1560)
+    assert state["orders"] == []
+    state, _ = apply(strategy, candle(5, "09:40", 70, 82), state)
+    assert len(state["orders"]) == 2
+    assert all(order["action"] == "close" for order in state["orders"])
+    state, _ = apply(strategy, candle(6, "09:45", 82, 70), state)
+    assert state["execution"]["daily_pnl"] == pytest.approx(3120)
+    assert {order["action"] for order in state["orders"]} == {"open"}
+    state, _ = apply(strategy, candle(7, "09:50", 70, 30), state)
+    assert state["halted"]
+    assert "Daily loss limit" in state["halt_reason"]
+
+
+def test_cycle_profit_target_requires_a_renewing_pair_and_positive_target():
+    config = either_renew_config()
+    config["leg_links"][0]["cycle_profit_target"] = True
+    with pytest.raises(ValueError, match="Cycle profit target"):
+        validate_definition(config)
+    config["daily_target"] = 1500
+    assert validate_definition(config)["leg_links"][0]["cycle_profit_target"]
+    config["remaining_action"] = "close_all"
+    with pytest.raises(ValueError, match="Cycle profit target"):
+        validate_definition(config)
+    config["remaining_action"] = "reevaluate"
+    config["leg_links"][0].update(mode="either_exit")
+    del config["leg_links"][0]["max_renewals"]
+    with pytest.raises(ValueError, match="Cycle profit target"):
+        validate_definition(config)
+
+
+def test_linked_cycle_profit_excludes_earlier_leg_exit():
+    config = either_renew_config()
+    config.update(daily_target=1000, daily_loss=0, fee_per_order=0, slippage_bps=0)
+    config["leg_links"][0]["cycle_profit_target"] = True
+    for leg in config["legs"]:
+        leg.update(side="buy", entry=group())
+    config["legs"][1]["exit"] = group()
+    strategy = OptionBuilderStrategy(config)
+
+    def candle(sequence, time, opening, closing, call=(.49, .3)):
+        current = linked_event(sequence, time, call=call)
+        data = current.data
+        for quote in data["options"]:
+            quote.update(open=opening, close=closing)
+        return MarketEvent(current.sequence, current.event_id, current.as_of, current.kind, json_object(data))
+
+    state, _ = apply(strategy, candle(1, "09:20", 70, 70), strategy.initial_state())
+    state, _ = apply(strategy, candle(2, "09:25", 70, 75, call=(.7, .3)), state)
+    assert {order["action"] for order in state["orders"]} == {"close"}
+    state, _ = apply(strategy, candle(3, "09:30", 75, 70), state)
+    assert state["execution"]["daily_pnl"] == pytest.approx(650)
+    state, _ = apply(strategy, candle(4, "09:35", 70, 74), state)
+    assert state["execution"]["daily_pnl"] == pytest.approx(1170)
+    assert state["orders"] == []
+    state, _ = apply(strategy, candle(5, "09:40", 70, 78), state)
+    assert {order["action"] for order in state["orders"]} == {"close"}
+
+
 @pytest.mark.parametrize("trigger", ["leader", "follower", "both"])
 def test_either_leg_renews_pair_until_pair_limit(trigger):
     strategy = OptionBuilderStrategy(either_renew_config())
@@ -1000,6 +1167,8 @@ def test_either_leg_renews_pair_until_pair_limit(trigger):
         state, _ = apply(strategy, linked_event(sequence, time, call=call, put=put), state)
         assert {order["action"] for order in state["orders"]} == {"close"}
         assert len(state["orders"]) == 2
+        trigger_id = f"leg-{'2' if trigger == 'follower' else '1'}" + (f"~pair~{cycle}" if cycle else "")
+        assert all(order["link_context"]["cycle"] == cycle for order in state["orders"])
         sequence += 1
         time = (datetime(2026, 12, 21, 9, 15) + timedelta(minutes=5 * sequence)).strftime("%H:%M")
         state, _ = apply(strategy, linked_event(sequence, time, call=call, put=put), state)
@@ -1007,6 +1176,8 @@ def test_either_leg_renews_pair_until_pair_limit(trigger):
             assert {order["leg_id"] for order in state["orders"]} == {
                 f"leg-1~pair~{cycle + 1}", f"leg-2~pair~{cycle + 1}"}
             assert {order["action"] for order in state["orders"]} == {"open"}
+            assert all(order["link_context"]["cycle"] == cycle + 1
+                       and order["link_context"]["trigger_leg"] == trigger_id for order in state["orders"])
         else:
             assert state["orders"] == []
 
@@ -1064,6 +1235,8 @@ def test_either_leg_renewal_resets_next_session_and_leaves_other_legs_alone():
     state, _ = apply(strategy, next_day, state)
     assert {order["leg_id"] for order in state["orders"]} == {"leg-1", "leg-2", "leg-3"}
     assert state["links"]["leg-1"]["renewals"] == 0
+    assert all(order["link_context"]["cycle"] == 0 and order["link_context"]["trigger_leg"] is None
+               for order in state["orders"] if order["leg_id"] in ("leg-1", "leg-2"))
 
 
 def test_either_leg_exit_closes_pair_when_partner_exit_input_is_missing():

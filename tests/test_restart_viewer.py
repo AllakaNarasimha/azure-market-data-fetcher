@@ -1,4 +1,3 @@
-import base64
 import os
 import shutil
 import subprocess
@@ -17,6 +16,8 @@ MOCKS = r"""
 $script:phase = if ($env:RESTART_TEST_SCENARIO -eq 'absent') { 'absent' } else { 'old' }
 $script:jobChecks = 0
 $script:runChecks = 0
+$script:calculationChecks = 0
+$script:workerChecks = 0
 function Resolve-Path {
     param($Path)
     [pscustomobject]@{ Path = 'C:\repo\.venv\Scripts\python.exe' }
@@ -42,6 +43,14 @@ function Get-CimInstance {
         [pscustomobject]@{ ExecutablePath = 'C:\repo\.venv\Scripts\python.exe' }
     } elseif ($Filter -eq 'ProcessId=5001') {
         [pscustomobject]@{ ProcessId = 5001; ParentProcessId = 5000 }
+    } elseif ($Filter -eq 'ProcessId=6000') {
+        if ($script:phase -eq 'stopped') {
+            $script:workerChecks++
+            if ($script:workerChecks -gt 1 -and $env:RESTART_TEST_SCENARIO -ne 'calc-stuck') { return }
+        }
+        $parent = if ($env:RESTART_TEST_SCENARIO -eq 'calc-foreign') { 9999 } else { 4321 }
+        [pscustomobject]@{ ProcessId = 6000; ParentProcessId = $parent; Name = 'python.exe';
+            CreationDate = 'worker-original' }
     }
 }
 function Invoke-RestMethod {
@@ -51,8 +60,18 @@ function Invoke-RestMethod {
         $store = if ($script:phase -eq 'started' -and $env:RESTART_TEST_SCENARIO -eq 'changed') {
             'C:\different'
         } else { 'C:\data folder\options' }
-        return [pscustomobject]@{ service = 'option-chain-viewer'; store = $store;
+        $worker = if ($env:RESTART_TEST_SCENARIO -like 'calc-*') { 6000 } else { $null }
+        return [pscustomobject]@{ service = 'option-chain-viewer'; store = $store; calculation_pid = $worker;
             underlying = 'C:\data folder\history'; research_journal = 'C:\data folder\journal.sqlite' }
+    }
+    if ($Uri.EndsWith('/api/calculation-status')) {
+        Write-Host 'MOCK CALCULATIONS'
+        if ($env:RESTART_TEST_SCENARIO -eq 'calc-invalid') {
+            return [pscustomobject]@{ active_requests = 'unknown' }
+        }
+        $script:calculationChecks++
+        $active = if ($env:RESTART_TEST_SCENARIO -eq 'calc-busy' -and $script:calculationChecks -eq 1) { 1 } else { 0 }
+        return [pscustomobject]@{ active_requests = $active }
     }
     if ($Uri.EndsWith('/api/research-runs')) {
         Write-Host 'MOCK RUNS'
@@ -106,12 +125,12 @@ function Start-Sleep {
 
 def _run_script(mode, scenario):
     source = BATCH.read_text(encoding="utf-8").split("# POWERSHELL\n", 1)[1]
-    encoded = base64.b64encode((MOCKS + "\n" + source).encode("utf-16le")).decode("ascii")
     env = {**os.environ, "VIEWER_RESTART_ROOT": r"C:\repo", "VIEWER_RESTART_MODE": mode,
            "RESTART_TEST_SCENARIO": scenario}
     return subprocess.run(
-        [POWERSHELL, "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-        capture_output=True, text=True, env=env, timeout=30, check=False,
+        [POWERSHELL, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+         "$script = [Console]::In.ReadToEnd(); & ([ScriptBlock]::Create($script))"],
+        input=MOCKS + "\n" + source, capture_output=True, text=True, env=env, timeout=30, check=False,
     )
 
 
@@ -137,6 +156,31 @@ def test_wait_waits_for_active_backtests():
     assert result.returncode == 0, result.stderr
     assert result.stdout.count("MOCK RUNS") == 2
     assert result.stdout.index("MOCK SLEEP 5") < result.stdout.index("MOCK STOP 4321")
+
+
+def test_wait_waits_for_calculations_and_the_worker_process():
+    result = _run_script("wait", "calc-busy")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.count("MOCK CALCULATIONS") == 2
+    assert result.stdout.index("MOCK SLEEP 5") < result.stdout.index("MOCK STOP 4321")
+    assert result.stdout.index("MOCK SLEEP 1") > result.stdout.index("MOCK STOP 4321")
+    assert result.stdout.index("MOCK SLEEP 1") < result.stdout.index("MOCK START")
+
+
+@pytest.mark.parametrize("scenario", ["calc-invalid", "calc-foreign"])
+def test_invalid_calculation_status_or_owner_is_not_stopped(scenario):
+    result = _run_script("wait", scenario)
+    assert result.returncode != 0
+    assert "MOCK STOP" not in result.stdout
+    assert "MOCK START" not in result.stdout
+
+
+def test_restart_does_not_start_a_new_viewer_if_calculation_worker_remains():
+    result = _run_script("force", "calc-stuck")
+    assert result.returncode != 0
+    assert "MOCK STOP 4321" in result.stdout
+    assert "MOCK START" not in result.stdout
+    assert "calculation process did not stop" in result.stderr
 
 
 def test_force_skips_waiting_and_stops_only_the_verified_pid():

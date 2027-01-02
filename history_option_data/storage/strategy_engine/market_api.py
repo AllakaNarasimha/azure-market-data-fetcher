@@ -19,9 +19,18 @@ from .models import MarketEvent, MarketPoll, json_object
 logger = logging.getLogger(__name__)
 
 
-def _load_in_process(result_path: Path, loader, args) -> None:
+def _load_in_process(result_path: Path, loader, args, batched_options: bool) -> None:
     try:
-        source_id, events = loader(*args)
+        with result_path.with_name("events").open("w", encoding="utf-8", newline="\n") as file:
+            def emit(event):
+                file.write(json_object(event.to_dict()) + "\n")
+
+            if batched_options:
+                source_id, _ = loader(*args, emit=emit, temp_root=result_path.parent)
+            else:
+                source_id, events = loader(*args)
+                for event in events:
+                    emit(event)
     except Exception as error:
         with result_path.open("w", encoding="utf-8") as file:
             file.write(json_object({"error": str(error), "name": type(error).__name__,
@@ -29,11 +38,31 @@ def _load_in_process(result_path: Path, loader, args) -> None:
         return
     with result_path.open("w", encoding="utf-8") as file:
         file.write(json_object({"source_id": source_id}) + "\n")
-        for event in events:
-            file.write(json_object(event.to_dict()) + "\n")
 
 
-def _collect_process(result_path: Path, process) -> tuple[str, tuple[MarketEvent, ...]]:
+class _DiskEvents:
+    def __init__(self, path: Path):
+        self._path = path
+        self._offsets = []
+        with path.open("rb") as file:
+            while True:
+                offset = file.tell()
+                line = file.readline()
+                if not line:
+                    break
+                MarketEvent.from_dict(json.loads(line))
+                self._offsets.append(offset)
+
+    def __len__(self):
+        return len(self._offsets)
+
+    def __getitem__(self, index: int) -> MarketEvent:
+        with self._path.open("rb") as file:
+            file.seek(self._offsets[index])
+            return MarketEvent.from_dict(json.loads(file.readline()))
+
+
+def _collect_process(result_path: Path, process) -> tuple[str, _DiskEvents]:
     process.join()
     if process.exitcode != 0:
         raise RuntimeError(f"Historical stream worker exited with code {process.exitcode}")
@@ -42,15 +71,16 @@ def _collect_process(result_path: Path, process) -> tuple[str, tuple[MarketEvent
             header = json.loads(file.readline())
             if not isinstance(header, dict):
                 raise ValueError("Invalid result header")
-            events = tuple(MarketEvent.from_dict(json.loads(line)) for line in file)
         except (ValueError, KeyError, TypeError) as error:
             raise RuntimeError("Invalid historical stream worker result") from error
-    result_path.unlink()
     if "error" in header:
         if header["value_error"]:
             raise ValueError(header["error"])
         raise RuntimeError(f"Historical stream worker failed: {header['name']}: {header['error']}")
-    return header["source_id"], events
+    try:
+        return header["source_id"], _DiskEvents(result_path.with_name("events"))
+    except (ValueError, KeyError, TypeError) as error:
+        raise RuntimeError("Invalid historical stream worker result") from error
 
 
 class HistoricalCandleStreams:
@@ -62,7 +92,7 @@ class HistoricalCandleStreams:
         self._context = multiprocessing.get_context("spawn")
         self._candle_loader = self._load
         self._pool = ThreadPoolExecutor(max_workers=self.MAX_STREAMS, thread_name_prefix="research-candles")
-        self._streams: dict[str, Future[tuple[str, tuple[MarketEvent, ...]]]] = {}
+        self._streams: dict[str, Future[tuple[str, _DiskEvents]]] = {}
         self._processes = {}
         self._temporary = {}
         self._sources: dict[str, dict] = {}
@@ -98,7 +128,8 @@ class HistoricalCandleStreams:
             raise ValueError("Unknown historical stream kind")
         temporary = tempfile.TemporaryDirectory(prefix="research-candles-")
         result_path = Path(temporary.name) / "result"
-        process = self._context.Process(target=_load_in_process, args=(result_path, loader, args),
+        process = self._context.Process(target=_load_in_process,
+                                        args=(result_path, loader, args, kind == "historical_options"),
                                         name=f"research-candles-{stream_id}")
         try:
             process.start()

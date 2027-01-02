@@ -2,9 +2,8 @@
 
     python -m history_option_data.storage.chain_server [--store DIR] [--underlying DIR] [--port 8765]
 
-Open http://127.0.0.1:8765/ . Nothing is pre-built: the page asks this server for one minute at a time and the
-answer is the `OptionChainView.build` object, so the browser only draws it. The server is single-threaded on
-purpose, because the reader shares one DuckDB connection and one in-memory day cache.
+Open http://127.0.0.1:8765/ . The viewer serves the browser and routes long-running calculations to a separate
+loopback service. Access to each shared reader is serialized.
 """
 import argparse
 import json
@@ -20,8 +19,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import date, timedelta
 from functools import partial
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import RLock
 from time import monotonic
 from typing import Callable, Optional
 from urllib.parse import parse_qs, unquote, urlparse
@@ -68,6 +68,20 @@ VENDOR_ASSETS = (
 VENDOR_FILES = {f"/vendor/{Path(asset).name}": VENDOR_DIR / asset for asset in VENDOR_ASSETS}
 DEFAULT_PORT = 8765
 SYMBOL_PRIORITY = {to_fyers_symbol(name): index for index, name in enumerate(("NIFTY", "BANKNIFTY"))}
+CALCULATION_GET = {
+    "/api/selector", "/api/availability", "/api/market-regime", "/api/market-regime-symbols",
+    "/api/market-regime-expiries", "/api/research-stream-event", "/api/research-runs",
+    "/api/research-run", "/api/research-run-series", "/api/research-run-status",
+}
+CALCULATION_POST = {
+    "/api/strategy", "/api/strategy-backtests", "/api/research-execution", "/api/research-streams",
+    "/api/research-streams/close", "/api/research-runs", "/api/research-runs/control",
+    "/api/research-runs/delete", "/api/research-decisions",
+}
+GENERAL_CALCULATION_GET = {
+    "/api/selector", "/api/availability", "/api/market-regime", "/api/market-regime-symbols",
+    "/api/market-regime-expiries",
+}
 
 
 def _ordered_symbols(symbols: Iterable[str]) -> list[str]:
@@ -88,18 +102,23 @@ class ChainApi:
         self._lot_size_is_today_value = lot_size_is_today_value
         self.queue: DownloadQueue | None = None
         self._queue_snapshot: list[tuple[int, str, int]] | None = None
+        self._queue_snapshot_provider: Callable[[], list[tuple[int, str, int]]] | None = None
         self._availability = AvailabilityChecks(store, expiry_discovery)
         self._selectors = SelectorScans(store)
         self._research_streams = HistoricalCandleStreams(reader.underlying_dir, store.root)
         self._research_runs = ResearchRuns(research_journal if research_journal is not None
-                                           else store.root / ".strategy_research.sqlite")
+                                           else store.root / ".strategy_research.sqlite",
+                                           underlying=reader.underlying_dir, store_root=store.root)
         self._execution_journal = None
         self._strategy_definitions = StrategyDefinitions(self._research_runs.path)
 
     def refresh_if_changed(self) -> None:
-        if self.queue is None:
+        if self.queue is not None:
+            snapshot = [(job["id"], job["state"], job["calls"]) for job in self.queue.jobs()]
+        elif self._queue_snapshot_provider is not None:
+            snapshot = self._queue_snapshot_provider()
+        else:
             return
-        snapshot = [(job["id"], job["state"], job["calls"]) for job in self.queue.jobs()]
         if snapshot != self._queue_snapshot:
             self._reader.clear_cache()
             previous_states = None if self._queue_snapshot is None else [
@@ -206,8 +225,13 @@ class ChainApi:
     def research_runs(self) -> dict:
         return self._research_runs.list()
 
-    def research_run(self, run_id: str, after: str = "0", limit: str = "100") -> dict:
-        return self._research_runs.report(run_id, after, limit)
+    def research_run(self, run_id: str, after: str = "0", limit: str = "100", include_options: str = "1",
+                     trading_date: str = "", positions_cursor: str = "", trading_dates: str = "") -> dict:
+        return self._research_runs.report(run_id, after, limit, include_options, trading_date, positions_cursor,
+                                          trading_dates)
+
+    def research_run_status(self, run_id: str) -> dict:
+        return self._research_runs.status(run_id)
 
     def research_decisions(self, **settings) -> dict:
         return self._research_runs.decision_table(**settings)
@@ -422,7 +446,13 @@ class ChainApi:
         return {"rows": rows}
 
 
-def make_handler(api: ChainApi):
+class ViewerHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 128
+
+
+def make_handler(api: ChainApi, calculation_service=None, general_api: ChainApi | None = None):
+    api_lock = RLock()
+    general_lock = RLock()
     routes = {
         "/api/symbols": api.symbols, "/api/expiries": api.expiries, "/api/days": api.days,
         "/api/minutes": api.minutes, "/api/chain": api.chain, "/api/selector": api.selector,
@@ -438,8 +468,16 @@ def make_handler(api: ChainApi):
         "/api/research-runs": api.research_runs,
         "/api/research-run": api.research_run,
         "/api/research-run-series": api.research_series,
+        "/api/research-run-status": api.research_run_status,
         "/api/strategy-definitions": api.strategy_definitions,
     }
+    if general_api is not None:
+        routes.update({
+            "/api/selector": general_api.selector, "/api/availability": general_api.availability,
+            "/api/market-regime": general_api.market_regime,
+            "/api/market-regime-symbols": general_api.market_regime_symbols,
+            "/api/market-regime-expiries": general_api.market_regime_expiries,
+        })
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -457,13 +495,26 @@ def make_handler(api: ChainApi):
                     return self._send(503, b"Viewer dependencies are missing; run npm ci in chain_viewer.",
                                       "text/plain; charset=utf-8")
                 return self._send(200, content, STATIC_CONTENT_TYPES[VENDOR_FILES[url.path].suffix])
+            if calculation_service is not None and url.path == "/api/calculation-status":
+                try:
+                    return self._send_json(200, calculation_service.status())
+                except RuntimeError as error:
+                    return self._send_json(503, {"error": str(error)})
+            if calculation_service is not None and url.path in CALCULATION_GET:
+                return self._proxy()
             route = routes.get(url.path)
             if route is None:
                 return self._send_json(404, {"error": f"unknown path {url.path}"})
             arguments = {name: values[0] for name, values in parse_qs(url.query).items()}
             try:
-                api.refresh_if_changed()
-                self._send_json(200, route(**arguments))
+                target = general_api if general_api is not None and url.path in GENERAL_CALCULATION_GET else api
+                lock = general_lock if target is general_api and general_api is not None else api_lock
+                with lock:
+                    target.refresh_if_changed()
+                    result = route(**arguments)
+                    if calculation_service is not None and url.path == "/api/config":
+                        result["calculation_pid"] = calculation_service.pid
+                self._send_json(200, result)
             except (ValueError, TypeError) as error:
                 self._send_json(400, {"error": str(error)})
             except Exception:
@@ -487,10 +538,16 @@ def make_handler(api: ChainApi):
                          16384 if parts == ["api", "strategy"] else 4096)
                 if not 0 < length <= limit:
                     raise ValueError("Invalid request length")
-                body = json.loads(self.rfile.read(length))
+                raw_body = self.rfile.read(length)
+                body = json.loads(raw_body)
                 if not isinstance(body, dict):
                     raise ValueError("Expected a JSON object")
-                result = self._post_result(parts, body)
+                if calculation_service is not None and urlparse(self.path).path in CALCULATION_POST:
+                    return self._proxy(raw_body)
+                target = general_api if general_api is not None and parts == ["api", "strategy"] else api
+                lock = general_lock if target is general_api and general_api is not None else api_lock
+                with lock:
+                    result = self._post_result(parts, body, target)
                 if result is None:
                     return self._send_json(404, {"error": "Unknown path"})
                 self._send_json(200, result)
@@ -500,7 +557,27 @@ def make_handler(api: ChainApi):
                 logging.exception("Option download request failed")
                 self._send_json(500, {"error": "Server error; see server log"})
 
-        def _post_result(self, parts: list[str], body: dict):
+        def _proxy(self, body: bytes | None = None) -> None:
+            calculation_service.begin_request()
+            try:
+                request = urllib.request.Request(
+                    calculation_service.url + self.path, data=body,
+                    headers={"Content-Type": "application/json", "Origin": calculation_service.url},
+                )
+                try:
+                    with urllib.request.urlopen(request, timeout=600) as response:
+                        status, content, content_type = response.status, response.read(), response.headers.get_content_type()
+                except urllib.error.HTTPError as error:
+                    with error:
+                        status, content, content_type = error.code, error.read(), error.headers.get_content_type()
+                except (urllib.error.URLError, TimeoutError, OSError) as error:
+                    logging.error("Calculation service request failed: %s", error)
+                    return self._send_json(503, {"error": "Calculation service unavailable; see server log"})
+                self._send(status, content, content_type)
+            finally:
+                calculation_service.end_request()
+
+        def _post_result(self, parts: list[str], body: dict, api: ChainApi):
             """The JSON answer of a POST route, or None when the path is unknown."""
             if parts == ["api", "strategy"]:
                 api.refresh_if_changed()
@@ -643,23 +720,29 @@ def serve(store_dir=None, underlying_dir=None, port: int = DEFAULT_PORT, open_br
         return
     from local_runner.option_download import run_download
     from brokers.fyers_rate_limit import load_settings
+    from history_option_data.storage.calculation_service import CalculationService
 
     api = build_api(store_dir, underlying_dir, research_journal)
     try:
-        server = HTTPServer(("127.0.0.1", port), make_handler(api))
+        server = ViewerHTTPServer(("127.0.0.1", port), make_handler(api))
         try:
             with ThreadPoolExecutor(max_workers=load_settings()["max_in_flight"],
                                     thread_name_prefix="option-contract") as executor:
                 queue = DownloadQueue(store_dir, underlying_dir, partial(run_download, contract_executor=executor))
                 api.queue = queue
                 try:
-                    print(f"Option chain viewer at {url} (Ctrl+C to stop)")
-                    if open_browser:
-                        webbrowser.open(url)
+                    calculations = CalculationService(store_dir, underlying_dir, research_journal)
                     try:
-                        server.serve_forever()
-                    except KeyboardInterrupt:
-                        pass
+                        server.RequestHandlerClass = make_handler(api, calculations)
+                        print(f"Option chain viewer at {url} (Ctrl+C to stop)")
+                        if open_browser:
+                            webbrowser.open(url)
+                        try:
+                            server.serve_forever()
+                        except KeyboardInterrupt:
+                            pass
+                    finally:
+                        calculations.close()
                 finally:
                     queue.close()
         finally:

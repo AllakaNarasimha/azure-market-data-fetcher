@@ -2,19 +2,20 @@
 
 import json
 import sqlite3
-from collections.abc import Callable
-from contextlib import closing
-from datetime import datetime, timezone
+from collections.abc import Callable, Generator
+from contextlib import closing, contextmanager
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from history_option_data.storage.table_filters import selection_clauses
 
 from .models import Decision, MarketEvent, json_object, parse_object
 
-_DECISION_COLUMNS = {"sequence", "as_of", "kind", "quality", "close", "action", "reason", "state",
+_DECISION_COLUMNS = {"sequence", "as_of", "trading_date", "kind", "quality", "close", "action", "reason", "state",
                      "candidate", "direction", "confirmation", "volatility", "signal", "pnl", "permission"}
 _DECISION_RECORDS = """WITH records AS (
     SELECT run_id, sequence, json_extract(event, '$.as_of') AS as_of,
+           substr(json_extract(event, '$.as_of'), 1, 10) AS trading_date,
            json_extract(event, '$.kind') AS kind,
            CASE json_type(event, '$.data.valid') WHEN 'true' THEN 'Valid' WHEN 'false' THEN 'Invalid'
                 ELSE '-' END AS quality,
@@ -50,6 +51,14 @@ class ResearchJournalReader:
         with closing(self._connect()) as connection:
             return self._snapshot(connection, run_id)
 
+    def pending_execution_source(self, run_id: str) -> str | None:
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                """SELECT e.source_id FROM research_executions e
+                   JOIN research_runs r ON r.run_id = e.run_id
+                   WHERE e.run_id = ? AND e.sequence = r.cursor + 1""", (run_id,)).fetchone()
+            return row["source_id"] if row is not None else None
+
     @staticmethod
     def _decode_snapshot(row: sqlite3.Row) -> dict:
         result = dict(row)
@@ -74,6 +83,27 @@ class ResearchJournalReader:
             ).fetchall()
         return [self._decode_snapshot(row) for row in rows]
 
+    def owners(self) -> dict[str, dict]:
+        with closing(self._connect()) as connection:
+            exists = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_owners'"
+            ).fetchone()
+            if not exists:
+                return {}
+            return {row["run_id"]: dict(row) for row in connection.execute("SELECT * FROM research_owners")}
+
+    def owned_runs(self) -> list[dict]:
+        with closing(self._connect()) as connection:
+            exists = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_owners'"
+            ).fetchone()
+            if not exists:
+                return []
+            rows = connection.execute(
+                "SELECT research_runs.* FROM research_runs JOIN research_owners USING (run_id)"
+            ).fetchall()
+            return [self._decode_snapshot(row) for row in rows]
+
     def decisions(self, run_id: str, after: int = 0, limit: int = 100) -> list[dict]:
         with closing(self._connect()) as connection:
             return self._decisions(connection, run_id, after, limit)
@@ -96,22 +126,72 @@ class ResearchJournalReader:
         return [{"sequence": row[0], "as_of": row[1], "pnl": row[2], "daily_pnl": row[3]} for row in kept]
 
     @staticmethod
-    def _decisions(connection: sqlite3.Connection, run_id: str, after: int, limit: int) -> list[dict]:
+    def _decisions(connection: sqlite3.Connection, run_id: str, after: int, limit: int, *,
+                   include_options: bool = True, trading_dates: list[str] | None = None) -> list[dict]:
         if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("Invalid journal page")
+        event_column = "event" if include_options else "json_remove(event, '$.data.options')"
+        date_clause = "" if trading_dates is None else (
+            f" AND substr(json_extract(event, '$.as_of'), 1, 10) IN ({','.join('?' for _ in trading_dates)})"
+            if trading_dates else " AND 0")
         rows = connection.execute(
-            """SELECT event, decision FROM research_decisions
-               WHERE run_id=? AND sequence>? ORDER BY sequence LIMIT ?""",
-            (run_id, after, limit),
+            f"""SELECT {event_column} AS event, decision FROM research_decisions
+                WHERE run_id=? AND sequence>?{date_clause} ORDER BY sequence LIMIT ?""",
+            (run_id, after, *(trading_dates or []), limit),
         ).fetchall()
         return [{"event": json.loads(row["event"]), "decision": json.loads(row["decision"])} for row in rows]
 
-    def report(self, run_id: str, after: int = 0, limit: int = 100) -> dict:
-        # Both queries share a snapshot so the cursor cannot precede the returned decisions.
+    def report(self, run_id: str, after: int = 0, limit: int = 100, *, include_options: bool = True,
+               trading_date: str = "", positions_cursor: int | None = None,
+               trading_dates: list[str] | None = None) -> dict:
+        if positions_cursor is not None and (type(positions_cursor) is not int or positions_cursor < -1):
+            raise ValueError("Invalid positions cursor")
+        if not isinstance(trading_date, str) or (
+                trading_date and date.fromisoformat(trading_date).isoformat() != trading_date):
+            raise ValueError("Invalid journal trading date")
+        if trading_dates is not None:
+            if not isinstance(trading_dates, list) or trading_date:
+                raise ValueError("Invalid journal trading dates")
+            for value in trading_dates:
+                try:
+                    if not isinstance(value, str) or date.fromisoformat(value).isoformat() != value:
+                        raise ValueError("Invalid date")
+                except ValueError as error:
+                    raise ValueError("Invalid journal trading dates") from error
+        selected_dates = trading_dates if trading_dates is not None else ([trading_date] if trading_date else None)
+        # A shared snapshot keeps positions, decisions and the cursor on the same checkpoint.
         with closing(self._connect()) as connection, connection:
             connection.execute("BEGIN")
-            return {"run": self._snapshot(connection, run_id),
-                    "decisions": self._decisions(connection, run_id, after, limit)}
+            run = self._snapshot(connection, run_id)
+            dates = [dict(row) for row in connection.execute(
+                """SELECT substr(json_extract(event, '$.as_of'), 1, 10) AS date,
+                          MIN(sequence) AS first_sequence, MAX(sequence) AS last_sequence, COUNT(*) AS events
+                   FROM research_decisions WHERE run_id=? GROUP BY date ORDER BY date""", (run_id,))]
+            available_dates = {item["date"] for item in dates}
+            if selected_dates is not None and any(value not in available_dates for value in selected_dates):
+                raise ValueError("No journal events on a selected date")
+            return {"run": run, "trading_dates": dates,
+                    "positions": None if positions_cursor == run["cursor"] else self._positions(
+                        connection, run_id, dates, selected_dates if positions_cursor is None else None),
+                    "decisions": self._decisions(connection, run_id, after, limit, include_options=include_options,
+                                                 trading_dates=selected_dates)}
+
+    @staticmethod
+    def _positions(connection: sqlite3.Connection, run_id: str, dates: list[dict],
+                   trading_dates: list[str] | None) -> list[dict]:
+        selected = [item for item in dates if trading_dates is None or item["date"] in trading_dates]
+        if not selected:
+            return []
+        sequences = [item["last_sequence"] for item in selected]
+        rows = connection.execute(
+            f"""SELECT substr(json_extract(event, '$.as_of'), 1, 10) AS trading_date,
+                       json_extract(event, '$.data.execution.positions') AS positions
+                FROM research_decisions WHERE run_id=? AND sequence IN ({','.join('?' for _ in sequences)})
+                ORDER BY sequence""", (run_id, *sequences)).fetchall()
+        return [{**position, "id": leg_id, "trading_date": row["trading_date"],
+                 "selection_id": f"{row['trading_date']}:{leg_id}"}
+                for row in rows if row["positions"] is not None
+                for leg_id, position in parse_object(row["positions"]).items()]
 
     def decision_table(self, run_id: str, offset: int = 0, limit: int = 100, *,
                        sort: str = "sequence", order: str = "asc", selected: dict | None = None,
@@ -169,6 +249,10 @@ class ResearchJournal:
                     source_id TEXT NOT NULL, event_id TEXT NOT NULL, snapshot TEXT NOT NULL,
                     PRIMARY KEY (run_id, sequence)
                 );
+                CREATE TABLE IF NOT EXISTS research_owners (
+                    run_id TEXT PRIMARY KEY, token TEXT NOT NULL, pid INTEGER NOT NULL,
+                    host TEXT NOT NULL, last_seen TEXT NOT NULL, stop_requested INTEGER NOT NULL DEFAULT 0
+                );
             """)
 
     def _connect(self) -> sqlite3.Connection:
@@ -210,6 +294,59 @@ class ResearchJournal:
 
     def snapshot(self, run_id: str) -> dict:
         return ResearchJournalReader(self.path).snapshot(run_id)
+
+    def claim_owner(self, run_id: str, token: str, pid: int, host: str,
+                    owner_gone: Callable[[dict], bool]) -> None:
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT * FROM research_owners WHERE run_id=?", (run_id,)).fetchone()
+            if row is not None and not owner_gone(dict(row)):
+                raise ValueError("This run is owned by another process; request a safe stop and wait")
+            if row is not None:
+                connection.execute("DELETE FROM research_owners WHERE run_id=?", (run_id,))
+            connection.execute("INSERT INTO research_owners VALUES (?, ?, ?, ?, ?, 0)",
+                               (run_id, token, pid, host, self._now()))
+
+    def heartbeat_owner(self, run_id: str, token: str) -> bool:
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            changed = connection.execute(
+                "UPDATE research_owners SET last_seen=? WHERE run_id=? AND token=?",
+                (self._now(), run_id, token),
+            ).rowcount
+            if not changed:
+                raise RuntimeError("Strategy run ownership was lost")
+            return bool(connection.execute(
+                "SELECT stop_requested FROM research_owners WHERE run_id=? AND token=?", (run_id, token),
+            ).fetchone()[0])
+
+    @contextmanager
+    def owner_stop_reader(self, run_id: str, token: str) -> Generator[Callable[[], bool], None, None]:
+        with closing(ResearchJournalReader(self.path)._connect()) as connection:
+            def requested() -> bool:
+                with closing(connection.execute(
+                    "SELECT stop_requested FROM research_owners WHERE run_id=? AND token=?", (run_id, token),
+                )) as cursor:
+                    row = cursor.fetchone()
+                if row is None:
+                    raise RuntimeError("Strategy run ownership was lost")
+                return bool(row[0])
+
+            yield requested
+
+    def request_owner_stop(self, run_id: str, owner_gone: Callable[[dict], bool]) -> bool:
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT * FROM research_owners WHERE run_id=?", (run_id,)).fetchone()
+            if row is None or owner_gone(dict(row)):
+                return False
+            return bool(connection.execute(
+                "UPDATE research_owners SET stop_requested=1 WHERE run_id=?", (run_id,),
+            ).rowcount)
+
+    def release_owner(self, run_id: str, token: str) -> None:
+        with closing(self._connect()) as connection, connection:
+            connection.execute("DELETE FROM research_owners WHERE run_id=? AND token=?", (run_id, token))
 
     def delete_run(self, run_id: str) -> None:
         with closing(self._connect()) as connection, connection:

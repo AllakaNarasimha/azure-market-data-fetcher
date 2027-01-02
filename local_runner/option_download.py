@@ -1,4 +1,5 @@
 """Connect the viewer's queue to the existing local Fyers downloader."""
+import logging
 import threading
 import time
 from concurrent.futures import Executor
@@ -13,6 +14,7 @@ from history_option_data import HistoryOptionDataConfig, HistoryOptionDataFetche
 from history_option_data.symbols import is_history_only_symbol
 from utils.download_config import load_download_settings
 
+log = logging.getLogger(__name__)
 INDIA_TIME = ZoneInfo("Asia/Kolkata")
 _environment_lock = threading.Lock()
 
@@ -71,7 +73,9 @@ def run_download(job: dict, store: Path, underlying: Path, check: Callable, repo
                 for entry in entries:
                     previous = contract_expiries.setdefault(entry["contract"], entry["expiry"])
                     if previous != entry["expiry"]:
-                        raise ValueError(f"Contract belongs to multiple expiries: {entry['contract']}")
+                        # Fyers can list one contract under two expiries; its events stay with the first.
+                        log.warning("Contract %s is listed under expiries %s and %s; keeping %s",
+                                    entry["contract"], previous, entry["expiry"], previous)
                 report(phase, calls, {"retry_details": entries})
 
     def set_save_check(symbol: str, expiry: str, contract: str, status: str, reason: str) -> None:

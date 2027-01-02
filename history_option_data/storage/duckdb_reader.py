@@ -333,15 +333,17 @@ class OptionDataReader:
                 raise ValueError("these candles were saved without greeks; run option-chain-data again to download them") from error
             raise
 
-    def replay_candles(self, symbol: str, expiries: list[str], start: str, end: str) -> pd.DataFrame:
-        """Exact option minutes for isolated replay, with missing optional fields left null."""
-        frame = self._query(
+    def replay_candle_batches(self, symbol: str, expiries: list[str], start: str, end: str):
+        """Read exact option minutes in bounded batches, grouped by contract."""
+        result = self._run(
             f"""SELECT * FROM {self._candles(symbol, expiries, allow_missing=True)}
                 WHERE CAST(datetime AS DATE) BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)
-                ORDER BY datetime, expiry, strike, option_type LIMIT 1000001""", [start, end])
-        if len(frame) > 1000000:
-            raise ValueError("Backtest exceeds 1,000,000 option minutes; use a shorter date range")
-        return frame
+                ORDER BY expiry, strike, option_type, datetime""", [start, end])
+        while True:
+            frame = result.fetch_df_chunk(32)
+            if frame.empty:
+                break
+            yield frame
 
     def _candles(self, symbol: str, expiries: list[str], *, allow_missing: bool = False) -> str:
         """SQL source of every option candle of the given expiries, with expiry, strike and option_type columns."""

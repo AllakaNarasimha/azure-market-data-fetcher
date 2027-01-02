@@ -232,9 +232,16 @@ def validate_definition(value: dict) -> dict:
         linked = set()
         for link in links:
             fields = {"leader", "follower", "follower_policy"}
-            if not isinstance(link, dict) or set(link) not in (
+            if not isinstance(link, dict):
+                raise ValueError("Invalid linked-leg fields")
+            link_fields = set(link) - {"cycle_profit_target"}
+            if link_fields not in (
                     fields, fields | {"mode"}, fields | {"mode", "max_renewals"}):
                 raise ValueError("Invalid linked-leg fields")
+            if "cycle_profit_target" in link and (
+                    link["cycle_profit_target"] is not True or link.get("mode") == "either_exit"
+                    or value["daily_target"] <= 0 or value["remaining_action"] == "close_all"):
+                raise ValueError("Cycle profit target requires a positive profit target and a renewing pair")
             leader, follower = link["leader"], link["follower"]
             if (not isinstance(leader, str) or not isinstance(follower, str) or leader == follower
                     or leader not in legs or follower not in legs or leader in linked or follower in linked):
@@ -242,14 +249,14 @@ def validate_definition(value: dict) -> dict:
             if link["follower_policy"] not in ("original", "next"):
                 raise ValueError("Choose original or next follower settings")
             if link.get("mode") == "either_renew":
-                if set(link) != fields | {"mode", "max_renewals"} or link["follower_policy"] != "original":
+                if link_fields != fields | {"mode", "max_renewals"} or link["follower_policy"] != "original":
                     raise ValueError("Invalid pair renewal fields or follower policy")
                 number(link["max_renewals"], "Pair renewal limit", 1, 25, integer=True)
                 if any(any(key in legs[leg_id] for key in ("auto_renew", "replacement", "replacement_chain"))
                        for leg_id in (leader, follower)):
                     raise ValueError("Disable leg renewal and replacement when using pair renewal")
             elif "mode" in link and (link["mode"] != "either_exit" or link["follower_policy"] != "original"
-                                     or set(link) != fields | {"mode"}):
+                                     or link_fields != fields | {"mode"}):
                 raise ValueError("Invalid linked-leg mode or follower policy")
             if "mode" not in link and "auto_renew" not in legs[leader]:
                 raise ValueError("A linked leader needs automatic renewal")

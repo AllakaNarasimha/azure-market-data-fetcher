@@ -20,12 +20,12 @@ const HELP = {
   "Underlying": "Choose the saved underlying market used for overall conditions and strike selection. For example, select NIFTY 50.",
   "Candles": "Choose the decision interval. For example, 5 minutes evaluates completed five-minute candles and queues simulated fills for the next bar.",
   "Default expiry": "Front-week is the nearest saved expiry, including monthly dates. Front-month is the last saved expiry in the nearest eligible month. Missing saved dates can change these choices.",
-  "Exit mode": "Example: in Hybrid, leg 1 can exit at delta 0.7, or an overall loss of 2,000 INR can close both legs. Linked-pair rules or Close all can also close the other leg. Scheduled exits and daily limits apply in every mode. Fills are simulated at the next bar's open and are not atomic.",
+  "Exit mode": "Example: in Hybrid, leg 1 can exit at delta 0.7, or an overall loss of 2,000 INR can close both legs. Linked-pair rules or Close all can also close the other leg. Scheduled exits and daily loss limits apply in every mode. A profit target can instead apply per linked-pair cycle. Fills are simulated at the next bar's open and are not atomic.",
   "After a leg exit signal": "Re-evaluate keeps other legs subject to their own rules; Close all also signals every remaining open leg and prevents replacements. For example, one leg hitting its exit can close the whole spread.",
   "Entry from (IST)": "Earliest India time at which new entries may be signalled. For example, 09:30 allows entries from the 09:30 decision.",
   "Scheduled exit signal (IST)": "At this India time, signal exits and stop new entries. For example, 15:20 queues exits for the next bar; leave a full bar for fills.",
   "Daily loss limit INR (0: off)": "Stop the strategy and signal all positions to close when daily P&L after costs reaches this loss. For example, 1500 stops at -1500 INR; 0 disables the limit.",
-  "Daily profit target INR (0: off)": "Stop the strategy and signal all positions to close when daily P&L after costs reaches this profit. For example, 1000 stops at +1000 INR; 0 disables the target.",
+  "Profit target INR (0: off)": "Stop at this daily profit unless a linked pair uses it per cycle. For example, 1000 stops at +1000 INR; 0 disables the target.",
   "All-in fee per fill INR": "Charge this amount for each simulated order fill. For example, 20 charges 20 INR on entry and again on exit for each leg.",
   "Adverse slippage (bps)": "Move each simulated fill against the trade by this many basis points. For example, 10 bps is 0.1% of the observed opening price.",
   "Condition matching": "ALL requires every item in this group; ANY requires at least one. For example, use ALL for price above EMA and RSI above 55.",
@@ -62,6 +62,7 @@ const HELP = {
   "Follower after linked exit": "Reuse original uses the follower's original settings; Next uses its configured next replacement or renewal. For example, choose Next to follow the follower's replacement chain.",
   "Linked exit behavior": "Trigger-leg mode renews after the trigger exits. Either-leg modes close both when either exits, then stop or renew the pair using the original leg settings. Entries and exits fill separately at the next bar.",
   "Maximum pair renewals per session (1 to 25)": "Limit pair renewals per session; the original entry is not counted. For example, 3 allows the pair to re-enter up to three times after either leg exits.",
+  "Use profit target per pair cycle": "Use the strategy profit target for each selected pair's current cycle instead of as a daily stop. The daily loss limit remains active. A target signals both legs to close and renews them when entry conditions allow.",
   "Remove linked pair": "Remove the relationship without removing its legs. For example, both legs then follow their own exit rules.",
   "Add leg (maximum 8)": "Add an independent option leg, up to eight. For example, add a long put to a short put strategy.",
   "Add linked pair": "Link two unused legs. For example, pair leg 1 with leg 2 so a configured exit also closes its partner.",
@@ -81,7 +82,7 @@ const STATIC_HELP = {
   "builder-expiry-offset": "Expiry offset (1 to 25)",
   "builder-remaining_action": "After a leg exit signal", "builder-entry_time": "Entry from (IST)",
   "builder-exit_time": "Scheduled exit signal (IST)", "builder-daily_loss": "Daily loss limit INR (0: off)",
-  "builder-daily_target": "Daily profit target INR (0: off)", "builder-fee_per_order": "All-in fee per fill INR",
+  "builder-daily_target": "Profit target INR (0: off)", "builder-fee_per_order": "All-in fee per fill INR",
   "builder-slippage_bps": "Adverse slippage (bps)", "builder-add-leg": "Add leg (maximum 8)",
   "builder-add-link": "Add linked pair", "builder-start": "Backtest from",
   "builder-end": "Backtest to (maximum 51 days)", "builder-run": "Run historical backtest",
@@ -297,7 +298,8 @@ function renderSummary(definition, metrics) {
       ? "Close all remaining legs; stop further entries" : "Re-evaluate remaining legs"],
     ["Entry from (IST)", definition.entry_time], ["Scheduled exit signal (IST)", definition.exit_time],
     ["Daily loss limit", definition.daily_loss ? `${definition.daily_loss} INR` : "Off (0 INR)"],
-    ["Daily profit target", definition.daily_target ? `${definition.daily_target} INR` : "Off (0 INR)"],
+    [definition.leg_links?.some(link => link.cycle_profit_target) ? "Profit target per selected pair cycle" : "Daily profit target",
+      definition.daily_target ? `${definition.daily_target} INR` : "Off (0 INR)"],
     ["Fee per fill", `${definition.fee_per_order} INR`], ["Adverse slippage", `${definition.slippage_bps} bps`],
   ]));
   if (definition.entry.rules.length) settings.append(summaryConditions("Overall entry conditions", definition.entry, metrics));
@@ -324,11 +326,12 @@ function renderSummary(definition, metrics) {
         ...(link.mode ? [] : [["Follower settings", link.follower_policy === "next"
           ? "Next replacement or renewal" : "Reuse original settings"]]),
         ...(link.mode === "either_renew" ? [["Maximum pair renewals per session", link.max_renewals]] : []),
+        ...(link.cycle_profit_target ? [["Profit target scope", "Current pair cycle; daily profit stop disabled"]] : []),
       ]));
     });
     content.push(links);
   }
-  content.push(node("p", "Unlisted entry conditions do not restrict entry; unlisted exit conditions do not trigger exits. Daily limits and scheduled exits stop further entries."));
+  content.push(node("p", "Unlisted entry conditions do not restrict entry; unlisted exit conditions do not trigger exits. Daily loss, daily profit when enabled, and scheduled exits stop further entries."));
   content.push(node("p", "Simulated fills are not atomic. No margin or liquidity model is applied."));
   summary.replaceChildren(...content);
 }
@@ -711,19 +714,47 @@ class StrategyBuilder {
       ["either_exit", "Either leg exits both; do not renew"],
       ["either_renew", "Either leg exits both; renew the pair"]], value.mode ?? "leader");
     const maxRenewals = input("number", value.max_renewals ?? 3, { min: 1, max: 25, step: 1, required: true });
-    const renewalSettings = node("div");
+    const cycleProfit = input("checkbox", "cycle-profit");
+    cycleProfit.checked = value.cycle_profit_target === true;
+    const cycleNotice = node("small", "Per-cycle profit replaces the strategy-wide daily profit stop. The daily loss limit still applies.", "builder-linked-notice");
+    const renewalSettings = node("div", undefined, "builder-linked-field");
     renewalSettings.append(field("Maximum pair renewals per session (1 to 25)", maxRenewals));
     const leaderLabel = field("Trigger leg", leader), followerLabel = field("Linked follower", follower);
     const message = node("small");
     message.setAttribute("role", "status");
-    const link = { element, leader, follower, leaderLabel, followerLabel, policy, mode, maxRenewals, renewalSettings, message,
+    const renewalNotice = node("small",
+      "Individual renewal and replacement are turned off for both linked legs. Their settings remain in this draft.",
+      "builder-linked-notice");
+    renewalNotice.setAttribute("role", "status");
+    renewalNotice.hidden = true;
+    const link = { element, leader, follower, leaderLabel, followerLabel, policy, mode, maxRenewals, renewalSettings,
+      cycleProfit, cycleNotice, message,
       read: () => ({ leader: leader.value, follower: follower.value,
         follower_policy: mode.value === "leader" ? policy.value : "original",
         ...(mode.value === "leader" ? {} : { mode: mode.value }),
-        ...(mode.value === "either_renew" ? { max_renewals: numeric(maxRenewals) } : {}) }) };
-    element.append(node("legend", "Linked pair"), leaderLabel,
-      followerLabel, field("Follower after linked exit", policy),
-      field("Linked exit behavior", mode), renewalSettings, message,
+        ...(mode.value === "either_renew" ? { max_renewals: numeric(maxRenewals) } : {}),
+        ...(cycleProfit.checked && mode.value !== "either_exit" ? { cycle_profit_target: true } : {}) }) };
+    const fields = node("div", undefined, "builder-linked-controls");
+    for (const label of [leaderLabel, followerLabel, field("Follower after linked exit", policy),
+      field("Linked exit behavior", mode)]) {
+      const wrapper = node("div", undefined, "builder-linked-field");
+      wrapper.append(label);
+      fields.append(wrapper);
+    }
+    fields.append(renewalSettings);
+    const cycleSettings = node("div", undefined, "builder-linked-cycle");
+    cycleSettings.append(field("Use profit target per pair cycle", cycleProfit));
+    for (const control of [mode, leader, follower]) control.addEventListener("change", () => {
+      if (mode.value !== "either_renew") {
+        renewalNotice.hidden = true;
+        return;
+      }
+      const ids = new Set([leader.value, follower.value]);
+      const changed = this.legs.filter(leg => ids.has(leg.read().id))
+        .map(leg => leg.disableIndividualRenewal()).some(Boolean);
+      if (changed) renewalNotice.hidden = false;
+    });
+    element.append(node("legend", "Linked pair"), fields, cycleSettings, cycleNotice, renewalNotice, message,
       button("Remove linked pair", () => {
         this.links.splice(this.links.indexOf(link), 1);
         element.remove();
@@ -756,6 +787,8 @@ class StrategyBuilder {
         help.querySelector('[role="tooltip"]').textContent = HELP[key];
       }
       link.policy.disabled = eitherExit;
+      link.cycleProfit.disabled = link.mode.value === "either_exit";
+      link.cycleNotice.hidden = !link.cycleProfit.checked || link.cycleProfit.disabled;
       link.renewalSettings.hidden = !eitherRenew;
       link.maxRenewals.disabled = !eitherRenew;
       let error = "";
@@ -768,6 +801,9 @@ class StrategyBuilder {
         error = "Enable renewal or replacement on the follower to use its next settings.";
       } else if (eitherRenew && [leader, follower].some(leg => leg.auto_renew || leg.replacement || leg.replacement_chain)) {
         error = "Disable individual leg renewal and replacement when using pair renewal.";
+      } else if (link.cycleProfit.checked && link.mode.value !== "either_exit" &&
+          (!(numeric($("builder-daily_target")) > 0) || $("builder-remaining_action").value === "close_all")) {
+        error = "Set a positive profit target and choose Re-evaluate remaining legs for cycle renewal.";
       }
       link.leader.setCustomValidity(error);
       link.message.textContent = error;
@@ -984,7 +1020,13 @@ class StrategyBuilder {
       const { id, ...settings } = stage.editor.read();
       return { ...settings, max_entries: numeric(stage.repeat) };
     });
-    return { element, suggestEntry: () => {
+    return { element, disableIndividualRenewal: () => {
+      const changed = enabled.checked || auto.checked;
+      enabled.checked = auto.checked = false;
+      updateReplacement();
+      updateAuto();
+      return changed;
+    }, suggestEntry: () => {
       const target = numeric(strike);
       if (strikeMode.value !== "delta" || entry.read().rules.length || target === null ||
           !Number.isFinite(target) || target <= 0 || target > 1) return false;

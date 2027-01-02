@@ -892,6 +892,59 @@ def test_retries_each_take_a_shared_slot(tmp_path):
     assert calls == [0, 1]
 
 
+@pytest.mark.parametrize(
+    ("responses", "expected_attempts", "expected"),
+    [
+        ([{"s": "error", "code": 502}, {"s": "ok", "candles": [1]}], 2, {"s": "ok", "candles": [1]}),
+        ([{"s": "error", "code": 502}] * 3, 3, {"s": "error", "code": 502}),
+        ([{"s": "error", "code": 400}], 1, {"s": "error", "code": 400}),
+        ([{"s": "no_data"}], 1, {"s": "no_data"}),
+    ],
+)
+def test_expired_history_retries_gateway_errors_with_shared_slots(tmp_path, responses, expected_attempts, expected):
+    settings(tmp_path, max_calls_per_second=100, max_calls_per_minute=100)
+    clock = Clock()
+    calls = []
+
+    def history(data):
+        calls.append(data)
+        return responses[len(calls) - 1]
+
+    shared = SharedFyersClient(
+        SimpleNamespace(fno_historical_data=history),
+        SharedCallRateLimiter(tmp_path, clock.read, clock.sleep),
+    )
+    config = HistoryOptionDataConfig(
+        symbols=("NIFTY",), max_calls_per_second=None, max_calls_per_minute=None, call_interval_seconds=0,
+    )
+    result = RateLimitedFyersClient(shared, config, sleep=clock.sleep).fno_historical_data({"symbol": "TEST"})
+
+    assert result == expected
+    assert len(calls) == expected_attempts
+    with sqlite3.connect(tmp_path / "fyers-calls.sqlite3") as db:
+        assert db.execute("SELECT COUNT(*) FROM calls").fetchone()[0] == expected_attempts
+
+
+def test_expired_history_gateway_retry_wait_can_be_interrupted():
+    calls = []
+
+    def history(data):
+        calls.append(data)
+        return {"s": "error", "code": 502}
+
+    def sleep(seconds):
+        if seconds:
+            raise DownloadInterrupted()
+
+    config = HistoryOptionDataConfig(
+        symbols=("NIFTY",), max_calls_per_second=None, max_calls_per_minute=None, call_interval_seconds=0,
+    )
+    client = RateLimitedFyersClient(SimpleNamespace(fno_historical_data=history), config, sleep=sleep)
+    with pytest.raises(DownloadInterrupted):
+        client.fno_historical_data({"symbol": "TEST"})
+    assert len(calls) == 1
+
+
 def test_underlying_history_windows_use_shared_slots(tmp_path):
     from brokers.broker_data_manager import FyersDataManager
 

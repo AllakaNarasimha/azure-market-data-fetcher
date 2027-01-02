@@ -248,7 +248,9 @@ class OptionBuilderStrategy:
     def on_event(self, event: MarketEvent, state: dict) -> Decision:
         step = self._begin(event, state)
         self._evaluate_legs(step, self._planned_legs(step))
+        self._evaluate_pair_profit_targets(step)
         for link in step.links:
+            self._record_link_exits(step, link)
             if link.get("mode") == "either_renew":
                 self._sync_renewing_pair(step, link)
             else:
@@ -271,11 +273,13 @@ class OptionBuilderStrategy:
         common = {"time": moment, "price": data["close"], "ema9": data["ema9"], "ema21": data["ema21"],
                   "rsi14": data["rsi14"], "pnl": daily,
                   "pnl_percent": daily * 100 / premium if premium and daily is not None else None}
-        risk_enabled = config["daily_loss"] > 0 or config["daily_target"] > 0
+        cycle_target = any(link.get("cycle_profit_target") for link in config.get("leg_links", []))
+        daily_target = 0 if cycle_target else config["daily_target"]
+        risk_enabled = config["daily_loss"] > 0 or daily_target > 0
         risk_ready = not risk_enabled or daily is not None
         risk = daily is not None and (
             (config["daily_loss"] > 0 and daily <= -config["daily_loss"])
-            or (config["daily_target"] > 0 and daily >= config["daily_target"]))
+            or (daily_target > 0 and daily >= daily_target))
         overall_exit = evaluate(config["exit"], common, entry=False) if config["exit_mode"] != "leg" else False
         overall_entry = evaluate(config["entry"], common, entry=True)
         exit_ready = (overall_exit is False or (
@@ -289,8 +293,8 @@ class OptionBuilderStrategy:
         reasons = []
         if daily is not None and config["daily_loss"] > 0 and daily <= -config["daily_loss"]:
             reasons.append(f"Daily loss limit reached (P&L {daily:.2f}, limit -{config['daily_loss']:.2f} INR)")
-        if daily is not None and config["daily_target"] > 0 and daily >= config["daily_target"]:
-            reasons.append(f"Daily profit target reached (P&L {daily:.2f}, target {config['daily_target']:.2f} INR)")
+        if daily is not None and daily_target > 0 and daily >= daily_target:
+            reasons.append(f"Daily profit target reached (P&L {daily:.2f}, target {daily_target:.2f} INR)")
         if moment >= config["exit_time"]:
             reasons.append(f"Scheduled exit time reached ({config['exit_time']} IST)")
         if overall_exit is True:
@@ -475,15 +479,90 @@ class OptionBuilderStrategy:
         """The leg whose own exit condition fired; legs closed because of it point back to this leg."""
         return next((order["trigger_leg"] for order in step.exits if order.get("trigger_leg")), None)
 
-    def _close_open_legs(self, step: _Step, sources: tuple[str, ...]) -> None:
-        trigger = self._trigger_leg(step)
-        cause = next((order["reason"] for order in step.exits if order["leg_id"] == trigger), None)
+    @staticmethod
+    def _link_context(step: _Step, link: dict, kind: str, order: dict | None = None) -> dict:
+        pair = (link["leader"], link["follower"])
+        entry = step.positions.get(order["leg_id"], {}).get("entry_link") if order else None
+        cycle = entry.get("cycle") if entry else None
+        return {
+            "kind": kind, "link_id": f"{link['leader']}:{link['follower']}",
+            "leader": link["leader"], "follower": link["follower"], "mode": link.get("mode", "leader"),
+            "cycle": cycle if cycle is not None else step.link_state[link["leader"]].get("cycle", 0),
+            "trigger_leg": order.get("trigger_leg") if order else None,
+            "trigger_order_id": order["id"] if order else None,
+            "trigger_at": order["signal_at"] if order else None,
+            "trigger_reason": order["reason"] if order else None,
+            "previous_leg_ids": [leg_id for leg_id, position in step.positions.items()
+                                 if in_sources(leg_id, pair) and position["status"] == "open"] if order else [],
+        }
+
+    def _record_link_exits(self, step: _Step, link: dict) -> None:
+        pair = (link["leader"], link["follower"])
+        exits = [order for order in step.exits if in_sources(order["leg_id"], pair)]
+        for order in exits:
+            if "link_context" not in order:
+                kind = "own_exit" if order.get("trigger_leg") else "strategy_exit"
+                order["link_context"] = self._link_context(step, link, kind, order)
+        if step.close_all:
+            return
+        trigger = next((order for order in exits if order.get("trigger_leg") and (
+            link.get("mode") in ("either_exit", "either_renew")
+            or belongs(order["trigger_leg"], link["leader"]))), None)
+        if trigger:
+            # Keep the signal cause when entry conditions delay the next cycle.
+            step.link_state[link["leader"]]["renewal_cause"] = trigger["link_context"]
+
+    def _record_link_entries(self, step: _Step, link: dict, paired: list, initial: bool) -> None:
+        status = step.link_state[link["leader"]]
+        cause = status.get("renewal_cause") if not initial else None
+        for order in paired:
+            order["link_context"] = {
+                **(cause or self._link_context(step, link, "initial_entry" if initial else "linked_renewal")),
+                "kind": "initial_entry" if initial else "linked_renewal", "cycle": status.get("cycle", 0),
+            }
+
+    def _evaluate_pair_profit_targets(self, step: _Step) -> None:
+        if step.close_all:
+            return
+        for link in step.links:
+            if not link.get("cycle_profit_target"):
+                continue
+            pair = (link["leader"], link["follower"])
+            status = step.link_state[link["leader"]]
+            previous = status.get("cycle_previous_ids")
+            if previous is None or status["phase"] != "active":
+                continue
+            positions = {leg_id: position for leg_id, position in step.positions.items()
+                         if in_sources(leg_id, pair) and leg_id not in previous}
+            if (not positions or not any(position["status"] == "open" for position in positions.values())
+                    or any(position["pnl"] is None for position in positions.values())):
+                continue
+            pnl = sum(position["pnl"] for position in positions.values())
+            if pnl < step.config["daily_target"]:
+                continue
+            reason = f"Linked pair cycle profit target reached (P&L {pnl:.2f}, target {step.config['daily_target']:.2f} INR)"
+            for leg_id, position in positions.items():
+                if (position["status"] == "open" and leg_id not in step.pending
+                        and not any(order["leg_id"] == leg_id for order in step.exits)):
+                    order = self._order(step, leg_id, position["contract"], "close", 0,
+                                        reason, trigger=link["leader"])
+                    order["link_context"] = self._link_context(step, link, "cycle_target", order)
+                    step.exits.append(order)
+
+    def _close_open_legs(self, step: _Step, sources: tuple[str, ...], link: dict) -> None:
+        pair = (link["leader"], link["follower"])
+        source = next((order for order in step.exits
+                       if in_sources(order["leg_id"], pair) and order.get("trigger_leg")), None)
+        trigger = source["trigger_leg"] if source else None
+        cause = source["reason"] if source else None
         for leg_id, position in step.positions.items():
             if (in_sources(leg_id, sources) and position["status"] == "open" and leg_id not in step.pending
                     and not any(order["leg_id"] == leg_id for order in step.exits)):
                 reason = f"Closed with its linked leg: {cause}" if cause else "Linked pair closing"
-                step.exits.append(self._order(step, leg_id, position["contract"], "close", 0,
-                                              reason, trigger=trigger))
+                order = self._order(step, leg_id, position["contract"], "close", 0, reason, trigger=trigger)
+                if source:
+                    order["link_context"] = {**source["link_context"], "kind": "linked_exit"}
+                step.exits.append(order)
 
     @staticmethod
     def _pair_ready(step: _Step, paired: list, pair: tuple[str, ...]) -> bool:
@@ -499,7 +578,7 @@ class OptionBuilderStrategy:
         linked_exit = step.exiting(pair)
         if linked_exit or status["phase"] == "closing":
             status["phase"] = "closing"
-            self._close_open_legs(step, pair)
+            self._close_open_legs(step, pair, link)
             step.cancel_pending_opens(pair)
         paired = step.paired_entries(pair)
         initial = status["cycle"] == 0 and all(source not in step.positions for source in pair)
@@ -509,9 +588,12 @@ class OptionBuilderStrategy:
             step.entries = [order for order in step.entries if order not in paired]
             return
         status["phase"] = "entering"
+        if link.get("cycle_profit_target"):
+            status["cycle_previous_ids"] = [leg_id for leg_id in step.positions if in_sources(leg_id, pair)]
         if not initial:
             status["cycle"] = status["renewals"] + 1
             status["reserved"] = status["cycle"]
+        self._record_link_entries(step, link, paired, initial)
 
     def _sync_linked_pair(self, step: _Step, link: dict) -> None:
         leader, follower = link["leader"], link["follower"]
@@ -523,7 +605,7 @@ class OptionBuilderStrategy:
         if linked_exit and not step.close_all:
             status["phase"] = "stopped" if either_exit else "closing"
             closing = pair if either_exit else (follower,)
-            self._close_open_legs(step, closing)
+            self._close_open_legs(step, closing, link)
             step.cancel_pending_opens(closing)
         if not (initial or status["phase"] in ("closing", "entering", "stopped")):
             return
@@ -539,6 +621,11 @@ class OptionBuilderStrategy:
             if follower_order["leg_id"].startswith(f"{follower}~linked~"):
                 status["synthetic_id"] = follower_order["leg_id"]
         status["phase"] = "entering"
+        if not initial:
+            status["cycle"] = status.get("cycle", 0) + 1
+        self._record_link_entries(step, link, paired, initial)
+        if link.get("cycle_profit_target"):
+            status["cycle_previous_ids"] = [leg_id for leg_id in step.positions if in_sources(leg_id, pair)]
 
     def _close_remaining(self, step: _Step) -> None:
         if not step.exits or step.config["remaining_action"] != "close_all":
@@ -601,4 +688,5 @@ class OptionBuilderStrategy:
         event = step.event
         return {"id": f"{event.sequence}:{leg_id}:{action}", "leg_id": leg_id, "contract": contract,
                 "action": action, "quantity": quantity, "signal_at": event.as_of.isoformat(), "reason": reason,
-                "trigger_leg": trigger, "snapshot": snapshot}
+                "trigger_leg": trigger, "snapshot": snapshot,
+                **({"link_context": {"kind": "own_entry"}} if action == "open" else {})}

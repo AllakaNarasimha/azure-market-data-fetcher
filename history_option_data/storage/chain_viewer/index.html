@@ -197,7 +197,7 @@
             <label>Entry from (IST) <input id="builder-entry_time" type="time" required></label>
             <label>Scheduled exit signal (IST) <input id="builder-exit_time" type="time" required></label>
             <label>Daily loss limit INR (0: off) <input id="builder-daily_loss" type="number" min="0" max="1000000000" step="any" required></label>
-            <label>Daily profit target INR (0: off) <input id="builder-daily_target" type="number" min="0" max="1000000000" step="any" required></label>
+            <label>Profit target INR (0: off) <input id="builder-daily_target" type="number" min="0" max="1000000000" step="any" required></label>
             <label>All-in fee per fill INR <input id="builder-fee_per_order" type="number" min="0" max="100000" step="any" required></label>
             <label>Adverse slippage (bps) <input id="builder-slippage_bps" type="number" min="0" max="1000" step="any" required></label>
           </div>
@@ -241,39 +241,42 @@
         <button id="saved-backtest-start-run" type="submit" disabled>Start historical backtest</button>
       </form>
       <p id="saved-backtest-preset-warning" role="status" aria-live="polite" hidden>Predefined examples have no daily loss or profit limits, fees, or slippage. To change these, configure and save a copy in Strategy Builder.</p>
+      <p id="saved-backtest-selection-status" role="status" aria-live="polite"></p>
       <p id="saved-backtest-preset-status" role="status" aria-live="polite"></p>
       <p id="saved-backtest-message" role="status" aria-live="polite"></p>
     </section>
     <section class="download-section" aria-labelledby="research-title">
-      <h3 id="research-title">Shared research runner</h3>
-      <p>Historical research only. Choose md-regime-v1 to run the Markdown regime strategy, or candle-audit to check candle delivery. Neither places orders. The Markdown strategy journals historical warm-up before the selected dates, followed by research decisions. Paper and live trading are not enabled.</p>
-      <p>Form settings apply to a new run. Resume uses the saved run's original settings. Reset does not change a running strategy or delete its journal.</p>
-      <form id="research-form" class="strategy-form">
-        <label>Research strategy <select id="research-strategy" required disabled></select></label>
-        <label>Symbol <select id="research-symbol" required disabled></select></label>
-        <label>From <input id="research-start" type="date" required></label>
-        <label>To <input id="research-end" type="date" required></label>
-        <label>Interval <select id="research-interval"><option value="1">1 minute</option><option value="5" selected>5 minutes</option><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">60 minutes</option></select></label>
-        <button id="research-start-run" type="submit" disabled>Start research run</button>
-        <button id="research-reset" type="button" disabled>Reset new-run settings</button>
-      </form>
-      <p id="research-description"></p>
+      <h3 id="research-title">Saved runs and journal</h3>
+      <p>Select a saved options run to load its dates and times above. Resume always uses the saved run's original settings. Paper and live trading are not enabled.</p>
       <div class="strategy-form">
-        <label>Saved run (latest 100) <select id="research-run" disabled></select></label>
+        <label>Saved run (latest 100 and active runs) <select id="research-run" disabled></select></label>
         <button id="research-refresh" type="button">Refresh runs and journal</button>
         <button id="research-pause" type="button" disabled>Pause</button>
         <button id="research-resume" type="button" disabled>Resume saved run</button>
         <button id="research-delete" type="button" disabled>Delete saved run</button>
       </div>
-      <p>Resume a recovered run only after confirming that no other process owns it. Pausing finishes the current event before saving the checkpoint.</p>
+      <p>Running processes are shown only when they use this journal and support ownership tracking. Safe stop finishes the current event and saves its checkpoint; it does not terminate the process. Older viewers and command-line runs may be untracked. Confirm that no other process owns an untracked run before resuming it.</p>
       <p id="research-message" role="status" aria-live="polite"></p>
       <p id="research-active" role="status" aria-live="polite"></p>
+      <ul id="research-running"></ul>
       <p id="research-progress" role="status" aria-live="polite"></p>
       <p id="research-profile"></p>
       <p id="research-simulation" role="status" aria-live="polite"></p>
       <p id="research-regime" role="status" aria-live="polite"></p>
+      <div id="research-date-loading" role="status" aria-live="polite" hidden>
+        Loading journal data...
+        <progress aria-label="Loading journal data"></progress>
+      </div>
       <section id="research-position-view" aria-label="Positions and payoff" hidden>
-        <h4>Positions and payoff</h4>
+        <div class="pv-heading">
+          <h4>Positions and payoff</h4>
+          <div class="pv-date-control">
+            <button id="pv-date-picker" type="button" aria-label="Choose journal trading date"
+              aria-expanded="false" aria-controls="pv-date-calendar" disabled>All dates</button>
+            <div id="pv-date-calendar" class="calendar" role="group" aria-label="Journal trading date calendar" hidden></div>
+          </div>
+          <span id="pv-date-message" role="status" aria-live="polite"></span>
+        </div>
         <div class="strategy-form">
           <label>Bar <input id="pv-bar" type="range" min="0" max="0" value="0"></label>
           <span id="pv-bar-label" role="status"></span>
@@ -284,7 +287,10 @@
         <div class="pv-layout">
           <aside class="pv-left" aria-label="Strategy positions">
             <h5>Strategy Positions</h5>
-            <label><input id="pv-select-all" type="checkbox" checked> Select All</label>
+            <div class="pv-selection-controls">
+              <label class="pv-select-label"><input id="pv-select-all" type="checkbox" checked> Select All</label>
+              <details id="pv-cycle-filter"><summary>All cycles</summary><div id="pv-cycle-options"></div></details>
+            </div>
             <ul id="pv-legs"></ul>
             <div id="pv-stats" role="status"></div>
           </aside>
@@ -298,7 +304,11 @@
             <div id="pv-tab-payoff"><div id="pv-payoff"></div></div>
             <div id="pv-tab-underlying" hidden><div id="pv-underlying"></div></div>
             <div id="pv-tab-greeks" hidden>
-              <div class="download-table"><table id="pv-greeks"></table></div>
+              <h5>Open positions</h5>
+              <div class="download-table" role="region" aria-label="Open position Greeks" tabindex="0"><table id="pv-greeks"></table></div>
+              <h5>Closed positions</h5>
+              <p>Entry and exit Greeks and IV are per-unit values from signal candles. Closed positions do not contribute to current net exposure. A dash means the value was not recorded.</p>
+              <div class="download-table" role="region" aria-label="Closed position Greeks" tabindex="0"><table id="pv-closed-greeks"></table></div>
             </div>
             <div id="pv-tab-pnl" hidden>
               <p>Entry and exit Greeks are per-unit values from signal candles. Current Greeks are quantity-weighted exposures for open positions.</p>

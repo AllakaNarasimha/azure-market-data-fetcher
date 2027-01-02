@@ -2,6 +2,7 @@ import json
 import multiprocessing
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -9,14 +10,16 @@ import time
 import urllib.error
 import urllib.request
 from functools import partial
-from http.server import HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import duckdb
 import pandas as pd
 import pytest
 
-from history_option_data.storage.chain_server import ChainApi, make_handler
+from history_option_data.storage.calculation_service import CalculationService, _queue_snapshot
+from history_option_data.storage.chain_server import ChainApi, build_api, make_handler
 from history_option_data.storage.duckdb_reader import OptionDataReader
 from history_option_data.storage.layout import symbol_folder
 from history_option_data.storage.option_chain_view import OptionChainView
@@ -156,6 +159,310 @@ def test_api_is_responsive_while_background_data_load_waits(api_server):
             assert json.load(response)["service"] == "option-chain-viewer"
     finally:
         market.close()
+
+
+def test_viewer_remains_responsive_while_calculation_request_is_blocked():
+    entered, release = threading.Event(), threading.Event()
+
+    class CalculationHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            entered.set()
+            release.wait(5)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"rows":[]}')
+
+        def log_message(self, *_args):
+            pass
+
+    backend = HTTPServer(("127.0.0.1", 0), CalculationHandler)
+    backend_thread = threading.Thread(target=backend.serve_forever)
+    backend_thread.start()
+    calculations = MagicMock()
+    calculations.url = f"http://127.0.0.1:{backend.server_port}"
+    calculations.pid = 1234
+    calculations.status.return_value = {"active_requests": 1}
+    api = MagicMock(spec=ChainApi)
+    api.config.return_value = {"service": "option-chain-viewer"}
+    api.jobs.return_value = []
+    viewer = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(api, calculations))
+    viewer_thread = threading.Thread(target=viewer.serve_forever)
+    viewer_thread.start()
+    base = f"http://127.0.0.1:{viewer.server_port}"
+    result = []
+    client = threading.Thread(target=lambda: result.append(_post(base, "strategy", {})))
+    try:
+        rejected = urllib.request.Request(
+            base + "/api/strategy", data=b"{}",
+            headers={"Content-Type": "application/json", "Origin": "https://example.com"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as failure:
+            urllib.request.urlopen(rejected, timeout=2)
+        assert failure.value.code == 403
+        failure.value.close()
+        assert not entered.is_set()
+        client.start()
+        assert entered.wait(3)
+        with urllib.request.urlopen(base + "/", timeout=1) as response:
+            assert response.status == 200
+        assert _get(base, "config")["service"] == "option-chain-viewer"
+        assert _get(base, "jobs") == []
+        assert _get(base, "calculation-status") == {"active_requests": 1}
+    finally:
+        release.set()
+        if client.ident is not None:
+            client.join(timeout=5)
+        viewer.shutdown()
+        viewer_thread.join(timeout=5)
+        viewer.server_close()
+        backend.shutdown()
+        backend_thread.join(timeout=5)
+        backend.server_close()
+    assert result == [{"rows": []}]
+    calculations.begin_request.assert_called_once()
+    calculations.end_request.assert_called_once()
+
+
+@pytest.mark.parametrize("route", ["market-regime", "strategy"])
+def test_long_calculation_does_not_block_research_run(tmp_path, route):
+    entered, release = threading.Event(), threading.Event()
+    underlying = tmp_path / "underlying"
+    _save_candles(underlying)
+    research = build_api(tmp_path / "options", underlying)
+    general = MagicMock(spec=ChainApi)
+
+    def blocked_calculation(**_kwargs):
+        entered.set()
+        assert release.wait(20)
+        return {"rows": []}
+
+    general.market_regime.side_effect = blocked_calculation
+    general.strategy.side_effect = blocked_calculation
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(research, general_api=general))
+    server_thread = threading.Thread(target=server.serve_forever)
+    server_thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    result = []
+
+    def request_calculation():
+        request = urllib.request.Request(
+            base + "/api/" + route, data=b"{}" if route == "strategy" else None,
+            headers={"Content-Type": "application/json", "Origin": base},
+        )
+        with urllib.request.urlopen(request, timeout=20) as response:
+            result.append(json.load(response))
+
+    client = threading.Thread(target=request_calculation)
+    client.start()
+    try:
+        assert entered.wait(3)
+        started = _start_audit(base)
+        report = _wait_run(base, started["run"]["run_id"],
+                           lambda run: run["state"] == "complete" and not run["worker_active"])
+        assert report["run"]["cursor"] == 75
+        assert not release.is_set()
+    finally:
+        release.set()
+        client.join(timeout=5)
+        research.close()
+        server.shutdown()
+        server_thread.join(timeout=5)
+        server.server_close()
+    assert result == [{"rows": []}]
+
+
+def test_separate_calculation_process_runs_strategy_and_stops_cleanly(tmp_path):
+    underlying = tmp_path / "underlying"
+    _save_candles(underlying)
+    store = tmp_path / "options"
+    api = build_api(store, underlying)
+    calculations = CalculationService(store, underlying, None)
+    viewer = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(api, calculations))
+    thread = threading.Thread(target=viewer.serve_forever)
+    thread.start()
+    base = f"http://127.0.0.1:{viewer.server_port}"
+    try:
+        assert calculations.pid != os.getpid()
+        assert _get(base, "config")["calculation_pid"] == calculations.pid
+        started = _start_audit(base)
+        result = _wait_run(base, started["run"]["run_id"],
+                           lambda run: run["state"] == "complete" and not run["worker_active"])
+        assert result["run"]["cursor"] == 75
+        assert result["run"]["strategy_state"]["observations"] == 75
+        calculations.close()
+        with pytest.raises(urllib.error.HTTPError) as failure:
+            _get(base, "research-runs")
+        assert failure.value.code == 503
+        failure.value.close()
+        assert _get(base, "config")["service"] == "option-chain-viewer"
+    finally:
+        viewer.shutdown()
+        thread.join(timeout=5)
+        viewer.server_close()
+        calculations.close()
+        api.close()
+
+
+def test_option_background_job_completes_through_separate_calculation_service(tmp_path):
+    underlying = tmp_path / "underlying"
+    _save_candles(underlying)
+    store = tmp_path / "options"
+    api = build_api(store, underlying)
+    _save_builder_options(api)
+    calculations = CalculationService(store, underlying, None)
+    viewer = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(api, calculations))
+    thread = threading.Thread(target=viewer.serve_forever)
+    thread.start()
+    base = f"http://127.0.0.1:{viewer.server_port}"
+    try:
+        started = _post(base, "strategy-backtests", {"definition": _builder_config(), "start": DAY, "end": DAY})
+        status = _get(base, f"research-run-status?run_id={started['run']['run_id']}")
+        assert status["state"] in ("running", "complete")
+        final = _wait_run(base, started["run"]["run_id"],
+                          lambda run: run["state"] in ("failed", "complete") and not run["worker_active"],
+                          timeout=30)
+        assert final["run"]["state"] == "complete", final["run"]["error"]
+        assert final["run"]["cursor"] == 75
+        assert final["run"]["date_progress"]["completed"] == 1
+    finally:
+        calculations.close()
+        viewer.shutdown()
+        thread.join(timeout=5)
+        viewer.server_close()
+        api.close()
+
+
+def test_calculation_reader_invalidates_cache_when_download_queue_changes(tmp_path, monkeypatch):
+    store = tmp_path / "options"
+    store.mkdir()
+    database = store / ".download_queue.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE jobs (id INTEGER, state TEXT, calls INTEGER)")
+    api = build_api(store, tmp_path / "underlying")
+    api._queue_snapshot_provider = lambda: _queue_snapshot(store)
+    clear = MagicMock()
+    discard = MagicMock()
+    stale = MagicMock()
+    monkeypatch.setattr(api._reader, "clear_cache", clear)
+    monkeypatch.setattr(api._selectors, "discard_all", discard)
+    monkeypatch.setattr(api._selectors, "mark_stale", stale)
+    try:
+        api.refresh_if_changed()
+        with sqlite3.connect(database) as connection:
+            connection.execute("INSERT INTO jobs VALUES (1, 'running', 0)")
+        api.refresh_if_changed()
+        with sqlite3.connect(database) as connection:
+            connection.execute("UPDATE jobs SET calls=1 WHERE id=1")
+        api.refresh_if_changed()
+        assert clear.call_count == 3
+        assert discard.call_count == 2
+        stale.assert_called_once()
+    finally:
+        api.close()
+
+
+def test_viewer_serve_starts_both_services_and_preserves_backtest_results(tmp_path, monkeypatch):
+    import history_option_data.storage.chain_server as chain_server
+
+    underlying = tmp_path / "underlying"
+    _save_candles(underlying)
+    journal = tmp_path / "custom-journal.sqlite"
+    started = threading.Event()
+    servers, errors = [], []
+
+    class CapturedViewerServer(chain_server.ViewerHTTPServer):
+        def __init__(self, *args):
+            super().__init__(*args)
+            servers.append(self)
+
+        def serve_forever(self, *args, **kwargs):
+            started.set()
+            return super().serve_forever(*args, **kwargs)
+
+    monkeypatch.setattr(chain_server, "ViewerHTTPServer", CapturedViewerServer)
+
+    def run_viewer():
+        try:
+            chain_server.serve(tmp_path / "options", underlying, 0, open_browser=False, research_journal=journal)
+        except Exception as error:
+            errors.append(error)
+            started.set()
+
+    thread = threading.Thread(target=run_viewer)
+    thread.start()
+    try:
+        assert started.wait(30)
+        assert not errors, errors
+        base = f"http://127.0.0.1:{servers[0].server_port}"
+        assert _get(base, "config")["research_journal"] == str(journal.resolve())
+        assert _get(base, "calculation-status") == {"active_requests": 0}
+        assert _get(base, "jobs") == []
+        initial = _start_audit(base)
+        result = _wait_run(base, initial["run"]["run_id"],
+                           lambda run: run["state"] == "complete" and not run["worker_active"])
+        assert result["run"]["cursor"] == 75
+    finally:
+        if servers:
+            servers[0].shutdown()
+        thread.join(timeout=70)
+    assert not thread.is_alive()
+    assert not errors, errors
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows process cleanup")
+def test_calculation_process_stops_after_viewer_process_exits(tmp_path):
+    code = """
+import json, os, sys
+from pathlib import Path
+from history_option_data.storage.calculation_service import CalculationService
+service = CalculationService(Path(sys.argv[1]), Path(sys.argv[2]), None)
+print(json.dumps({"pid": service.pid, "url": service.url}), flush=True)
+os._exit(0)
+"""
+    parent = subprocess.Popen(
+        [sys.executable, "-c", code, str(tmp_path / "store"), str(tmp_path / "underlying")],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    worker = None
+    stopped = False
+    try:
+        lines = []
+        output = threading.Thread(target=lambda: lines.append(parent.stdout.readline()), daemon=True)
+        output.start()
+        output.join(timeout=40)
+        assert lines, "Viewer process did not report calculation-service startup"
+        worker = json.loads(lines[0])
+        assert parent.wait(timeout=15) == 0
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(worker["url"] + "/api/config", timeout=1):
+                    pass
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                stopped = True
+                break
+            time.sleep(0.1)
+        else:
+            pytest.fail("Calculation service remained reachable after its parent exited")
+    finally:
+        if parent.poll() is None:
+            subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", f"Stop-Process -Id {parent.pid}"],
+                capture_output=True, timeout=10, check=False,
+            )
+            parent.wait(timeout=5)
+        if worker and not stopped:
+            port = int(worker["url"].rsplit(":", 1)[1])
+            pid = int(worker["pid"])
+            subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                 f"$p = Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue; "
+                 f"if ($p.OwningProcess -eq {pid}) {{ Stop-Process -Id {pid} }}"],
+                capture_output=True, timeout=30, check=False,
+            )
+        parent.stdout.close()
+        parent.stderr.close()
 
 
 def test_second_stream_loads_while_first_is_blocked(tmp_path):
@@ -336,6 +643,19 @@ def _save_builder_options(api):
         api._store.save_candles(SYMBOL, expiry, f"NSE:NIFTY26D22{strike}{side}",
                                {"s": "ok", "columns": columns, "candles": rows})
     api._store.expiry_manifest(SYMBOL, expiry, DAY, DAY).save()
+
+
+def _save_two_builder_days(api, underlying):
+    _save_builder_options(api)
+    first = _save_candles(underlying)
+    second = first.copy()
+    second["_datetime"] = pd.date_range("2026-12-22 09:15", periods=len(second), freq="min")
+    _save_candles(underlying, pd.concat([first, second], ignore_index=True))
+    for path in api._store.history_folder(SYMBOL, "2026-12-22").glob("*.parquet"):
+        first_day = pd.read_parquet(path)
+        next_day = first_day.copy()
+        next_day["datetime"] = pd.date_range("2026-12-22 09:15", periods=len(next_day), freq="min")
+        pd.concat([first_day, next_day], ignore_index=True).to_parquet(path, index=False)
 
 
 def _builder_config():
@@ -690,6 +1010,27 @@ def test_linked_leg_lifecycle_runs_through_http(api_server, either_exit, missing
     assert {(order["leg_id"], order["action"]) for order in signals[exit_index + 1]} == expected
 
 
+def test_linked_cycle_profit_target_runs_through_http(api_server):
+    base, api, _ = api_server
+    _save_builder_options(api)
+    definition = _builder_config()
+    definition.update(exit_time="09:50", daily_target=20)
+    definition["leg_links"] = [{
+        "leader": "leg-1", "follower": "leg-2", "follower_policy": "original",
+        "mode": "either_renew", "max_renewals": 2, "cycle_profit_target": True,
+    }]
+    saved = _post(base, "strategy-definitions", {"definition": definition})
+    initial = _post(base, "strategy-backtests", {"definition": saved["definition"], "start": DAY, "end": DAY})
+    result = _wait_run(base, initial["run"]["run_id"],
+                       lambda run: run["state"] in ("failed", "complete") and not run["worker_active"], timeout=30)
+    assert result["run"]["state"] == "complete", result["run"]["error"]
+    signals = [order for row in result["decisions"] for order in row["decision"]["details"]["signals"]]
+    target_exits = [order for order in signals if "cycle profit target" in order["reason"]]
+    assert {order["leg_id"] for order in target_exits} == {
+        "leg-1", "leg-2", "leg-1~pair~1", "leg-2~pair~1", "leg-1~pair~2", "leg-2~pair~2",
+    }
+
+
 def test_signed_delta_and_premium_json_select_contracts_through_http(api_server):
     base, api, _ = api_server
     _save_builder_options(api)
@@ -766,19 +1107,373 @@ def test_51_day_backtest_runs_through_historical_stream_with_partial_fixture(api
 
 
 @pytest.mark.parametrize("count", [1_000_000, 1_000_001])
-def test_option_minute_limit_is_independent_of_date_range(api_server, monkeypatch, count):
+def test_option_minutes_are_read_in_bounded_batches(api_server, monkeypatch, count):
     _, api, _ = api_server
     source = (
         "(SELECT TIMESTAMP '2026-12-21 09:15:00' AS datetime, "
-        "DATE '2026-12-22' AS expiry, 100 AS strike, 'PE' AS option_type "
+        "DATE '2026-12-22' AS expiry, range AS strike, 'PE' AS option_type "
         f"FROM range({count}))"
     )
     monkeypatch.setattr(api._reader, "_candles", lambda *_args, **_kwargs: source)
-    if count == 1_000_000:
-        assert len(api._reader.replay_candles(SYMBOL, ["2026-12-22"], DAY, DAY)) == count
+    total = 0
+    sizes = []
+    for batch in api._reader.replay_candle_batches(SYMBOL, ["2026-12-22"], DAY, DAY):
+        sizes.append(len(batch))
+        assert batch["strike"].iloc[0] == total
+        total += len(batch)
+        assert batch["strike"].iloc[-1] == total - 1
+    assert total == count
+    assert len(sizes) > 1
+    assert max(sizes) <= 65_536
+
+
+def _small_replay_batches(monkeypatch, size):
+    original = OptionDataReader.replay_candle_batches
+
+    def batches(reader, *args):
+        for batch in original(reader, *args):
+            for offset in range(0, len(batch), size):
+                yield batch.iloc[offset:offset + size].copy()
+
+    monkeypatch.setattr(OptionDataReader, "replay_candle_batches", batches)
+
+
+@pytest.mark.parametrize("interval", [1, 5])
+def test_option_batches_preserve_events_and_fingerprint(api_server, monkeypatch, interval):
+    _, api, underlying = api_server
+    _save_builder_options(api)
+    expected_source, expected_events = load_option_events(underlying, api._store.root, SYMBOL, DAY, DAY, interval)
+    _small_replay_batches(monkeypatch, 37)
+    source, events = load_option_events(underlying, api._store.root, SYMBOL, DAY, DAY, interval)
+
+    assert source == expected_source
+    if interval == 5:
+        assert source == "4cde77e960e69d0ec9a6c2c31008947fbc8d758eafe2c2a3ed7b3f76d6159ed3"
+    assert events == expected_events
+    assert len(events) == 375 // interval
+    assert len(events[0].data["options"]) == 2
+
+
+def test_option_batch_boundary_rejects_duplicate_minutes(api_server, monkeypatch):
+    _, api, underlying = api_server
+    _save_builder_options(api)
+    file = api._store.history_folder(SYMBOL, "2026-12-22") / "NSE_NIFTY26D2290PE.parquet"
+    frame = pd.read_parquet(file)
+    pd.concat([frame.iloc[:37], frame.iloc[[36]], frame.iloc[37:]], ignore_index=True).to_parquet(file)
+    _small_replay_batches(monkeypatch, 37)
+
+    with pytest.raises(ValueError, match="Duplicate contract minutes"):
+        load_option_events(underlying, api._store.root, SYMBOL, DAY, DAY, 5)
+
+
+def test_option_backtest_loads_more_than_one_million_minutes_in_one_session(api_server, monkeypatch, tmp_path):
+    from history_option_data.storage.strategy_engine.option_batches import _prepare_day, _snapshot
+    from history_option_data.storage.strategy_engine.option_market import _underlying_bars
+
+    _, api, underlying = api_server
+    count = 1_000_001
+    source = (
+        "(SELECT TIMESTAMP '2026-12-21 09:15:00' + (range % 375) * INTERVAL '1 minute' AS datetime, "
+        "DATE '2026-12-22' AS expiry, CAST(floor(range / 375) + 100 AS INTEGER) AS strike, "
+        "'PE' AS option_type, 100.0 AS open, 102.0 AS high, 99.0 AS low, 101.0 AS close, "
+        "100 AS volume, 1000 AS open_interest, NULL::DOUBLE AS implied_volatility, "
+        "NULL::DOUBLE AS delta, NULL::DOUBLE AS gamma, NULL::DOUBLE AS theta, NULL::DOUBLE AS vega "
+        f"FROM range({count}))"
+    )
+    monkeypatch.setattr(OptionDataReader, "expiries", lambda *_args: ["2026-12-22"])
+    monkeypatch.setattr(OptionDataReader, "_candles", lambda *_args, **_kwargs: source)
+
+    source_id, events = load_option_events(underlying, api._store.root, SYMBOL, DAY, DAY, 60)
+
+    assert len(source_id) == 64
+    assert len(events) == 6
+    assert len(events[0].data["options"]) == (count + 374) // 375
+    assert events[0].data["options"][-1]["strike"] == (count - 1) // 375 + 100
+    assert len(events[-1].data["options"]) == count // 375
+
+    definition = {"kind": "historical_options", "symbol": SYMBOL, "start": DAY, "end": DAY, "interval": 60}
+    bars = _underlying_bars(underlying, SYMBOL, DAY, DAY, 60)
+    snapshot = tmp_path / "snapshot.parquet"
+    with duckdb.connect(config={"threads": 1}) as connection, sqlite3.connect(tmp_path / "events.sqlite") as stored:
+        stored.execute("CREATE TABLE events (sequence INTEGER PRIMARY KEY, event TEXT NOT NULL)")
+        _, expiries = _snapshot(connection, api._store.root, definition, snapshot, bars)
+        assert _prepare_day(connection, snapshot, definition, expiries, DAY, bars, stored, 0, tmp_path) == 6
+        prepared = [json.loads(row[0]) for row in stored.execute("SELECT event FROM events ORDER BY sequence")]
+    assert prepared == [event.to_dict() for event in events]
+
+
+def test_option_stream_keeps_events_on_disk_until_closed(api_server):
+    _, api, underlying = api_server
+    _save_builder_options(api)
+    expected_source, expected_events = load_option_events(underlying, api._store.root, SYMBOL, DAY, DAY, 5)
+    streams = HistoricalCandleStreams(underlying, api._store.root)
+    try:
+        stream_id = streams.create(SYMBOL, DAY, DAY, 5, "historical_options")["stream_id"]
+        temporary = Path(streams._temporary[stream_id].name)
+        source_id, stored = streams._streams[stream_id].result(timeout=30)
+        assert not isinstance(stored, tuple)
+        assert len(stored) == 75
+        first = streams.poll(stream_id, "0")
+        last = streams.poll(stream_id, "74")
+        assert first["source_id"] == last["source_id"] == source_id == expected_source
+        assert first["event"] == expected_events[0].to_dict()
+        assert last["event"] == expected_events[-1].to_dict()
+        assert streams.poll(stream_id, "0") == first
+        assert streams.release(stream_id)["state"] == "closed"
+        assert not temporary.exists()
+    finally:
+        streams.close()
+
+
+def test_managed_option_backtest_continues_if_internal_http_is_unavailable(api_server, monkeypatch):
+    base, api, _ = api_server
+    _save_builder_options(api)
+    original = urllib.request.urlopen
+
+    def fail_internal(request, *args, **kwargs):
+        if threading.current_thread().name.startswith("research-runner"):
+            raise urllib.error.URLError(TimeoutError("internal connection timed out"))
+        return original(request, *args, **kwargs)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fail_internal)
+    initial = _post(base, "strategy-backtests", {"definition": _builder_config(), "start": DAY, "end": DAY})
+    final = _wait_run(base, initial["run"]["run_id"],
+                      lambda run: run["state"] in ("failed", "complete") and not run["worker_active"])
+
+    assert final["run"]["state"] == "complete", final["run"]["error"]
+    assert final["run"]["cursor"] == 75
+
+
+def test_backtest_status_api_reports_running_and_completion_without_events(api_server, monkeypatch):
+    from history_option_data.storage.strategy_engine.option_strategy import OptionBuilderStrategy
+
+    base, api, _ = api_server
+    _save_builder_options(api)
+    entered, release = threading.Event(), threading.Event()
+    original = OptionBuilderStrategy.on_event
+
+    def blocked(self, event, state):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(10)
+        return original(self, event, state)
+
+    monkeypatch.setattr(OptionBuilderStrategy, "on_event", blocked)
+    started = _post(base, "strategy-backtests", {"definition": _builder_config(), "start": DAY, "end": DAY})
+    run_id = started["run"]["run_id"]
+    try:
+        assert entered.wait(10)
+        status = _get(base, f"research-run-status?run_id={run_id}")
+        assert status["state"] == "running"
+        assert status["worker_active"]
+        assert status["cursor"] == 0
+        assert status["date_progress"]["completed"] == 0
+        assert "decisions" not in status
+    finally:
+        release.set()
+    _wait_run(base, run_id, lambda run: run["state"] in ("complete", "failed") and not run["worker_active"],
+              timeout=20)
+    status = _get(base, f"research-run-status?run_id={run_id}")
+    assert status["state"] == "complete", status["error"]
+    assert status["cursor"] == 75
+    assert status["date_progress"]["completed"] == 1
+
+
+def test_managed_option_backtest_reports_invalid_snapshot_data(api_server):
+    base, api, _ = api_server
+    _save_builder_options(api)
+    path = next(api._store.history_folder(SYMBOL, "2026-12-22").glob("*.parquet"))
+    frame = pd.read_parquet(path)
+    pd.concat([frame, frame.iloc[[0]]], ignore_index=True).to_parquet(path, index=False)
+    started = _post(base, "strategy-backtests", {"definition": _builder_config(), "start": DAY, "end": DAY})
+    failed = _wait_run(base, started["run"]["run_id"],
+                       lambda run: run["state"] == "failed" and not run["worker_active"], timeout=20)
+    assert failed["run"]["cursor"] == 0
+    assert "Duplicate contract minutes" in failed["run"]["error"]
+    status = _get(base, f"research-run-status?run_id={started['run']['run_id']}")
+    assert status["state"] == "failed"
+    assert "Duplicate contract minutes" in status["error"]
+
+
+def test_option_date_batches_match_legacy_events_and_wait_for_each_day(api_server):
+    from history_option_data.storage.strategy_engine.option_batches import LocalOptionApi
+
+    _, api, underlying = api_server
+    _save_two_builder_days(api, underlying)
+    source = {"kind": "historical_options", "symbol": SYMBOL, "start": DAY, "end": "2026-12-22", "interval": 5}
+    _, expected = load_option_events(underlying, api._store.root, SYMBOL, DAY, source["end"], 5)
+    market = LocalOptionApi(underlying, api._store.root, source, None)
+    actual = []
+    try:
+        deadline = time.monotonic() + 30
+        while len(actual) < len(expected) and time.monotonic() < deadline:
+            response = market.next_event(len(actual))
+            if response.status == "event":
+                actual.append(response.event)
+                if len(actual) == 75:
+                    assert market._events.execute("SELECT count(*) FROM events").fetchone()[0] == 75
+                    assert market._process.is_alive()
+                    path = next(api._store.history_folder(SYMBOL, "2026-12-22").glob("*.parquet"))
+                    changed = pd.read_parquet(path)
+                    changed.loc[400, "close"] += 0.25
+                    changed.to_parquet(path, index=False)
+            else:
+                time.sleep(0.02)
+        assert [event.to_dict() for event in actual] == [event.to_dict() for event in expected]
+        assert actual[74].data["session_end"]
+        assert not actual[75].data["session_end"]
+        assert actual[-1].data["session_end"]
+    finally:
+        market.close()
+
+
+def test_option_date_progress_tracks_only_committed_days_and_survives_pause(api_server, monkeypatch):
+    from history_option_data.storage.strategy_engine.option_strategy import OptionBuilderStrategy
+
+    base, api, underlying = api_server
+    _save_two_builder_days(api, underlying)
+    entered, release = threading.Event(), threading.Event()
+    original = OptionBuilderStrategy.on_event
+
+    def blocked(self, event, state):
+        if event.sequence == 76 and not entered.is_set():
+            entered.set()
+            assert release.wait(10)
+        return original(self, event, state)
+
+    monkeypatch.setattr(OptionBuilderStrategy, "on_event", blocked)
+    started = _post(base, "strategy-backtests",
+                    {"definition": _builder_config(), "start": DAY, "end": "2026-12-22"})
+    run_id = started["run"]["run_id"]
+    try:
+        assert entered.wait(15)
+        progress = _get(base, f"research-run?run_id={run_id}")["run"]["date_progress"]
+        assert progress == {"completed": 1, "total": 2, "last_completed": DAY, "partial": None}
+        _post(base, "research-runs/control", {"run_id": run_id, "action": "pause"})
+    finally:
+        release.set()
+    paused = _wait_run(base, run_id, lambda run: run["state"] == "paused" and not run["worker_active"])
+    assert paused["run"]["cursor"] == 76
+    assert paused["run"]["date_progress"] == {
+        "completed": 1, "total": 2, "last_completed": DAY, "partial": "2026-12-22"}
+    status = _get(base, f"research-run-status?run_id={run_id}")
+    assert status["state"] == "paused"
+    assert status["date_progress"] == paused["run"]["date_progress"]
+    _post(base, "research-runs/control", {"run_id": run_id, "action": "resume"})
+    final = _wait_run(base, run_id, lambda run: run["state"] in ("failed", "complete") and not run["worker_active"],
+                      timeout=20)
+    assert final["run"]["state"] == "complete", final["run"]["error"]
+    assert final["run"]["date_progress"] == {
+        "completed": 2, "total": 2, "last_completed": "2026-12-22", "partial": None}
+    assert final["run"]["cursor"] == 150
+    last_page = _get(base, f"research-run?run_id={run_id}&after=100")
+    fills = [fill for row in final["decisions"] + last_page["decisions"]
+             for fill in row["event"]["data"]["execution"]["fills"]]
+    assert len(fills) == 8
+    assert len({fill["id"] for fill in fills}) == 8
+
+
+@pytest.mark.parametrize(("state", "cursor", "completed", "partial"), [
+    ("running", 0, 0, None),
+    ("failed", 74, 0, "2026-12-21"),
+    ("paused", 75, 1, None),
+    ("paused", 76, 1, "2026-12-22"),
+    ("complete", 150, 2, None),
+])
+def test_option_date_progress_skips_holidays(tmp_path, state, cursor, completed, partial):
+    manager = ResearchRuns(tmp_path / "journal.sqlite")
+    try:
+        run = {"run_id": "progress", "state": state, "cursor": cursor,
+               "profile": {"source": {"kind": "historical_options", "start": "2026-12-19",
+                                      "end": "2026-12-22", "interval": 5}}}
+        progress = manager._decorate(run, {})["date_progress"]
+        assert progress == {"completed": completed, "total": 2,
+                            "last_completed": (["2026-12-21", "2026-12-22"][completed - 1]
+                                               if completed else None),
+                            "partial": partial}
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize("changed_source", ["underlying", "option"])
+def test_option_resume_rejects_changed_later_bar_before_processing(api_server, monkeypatch, changed_source):
+    from history_option_data.storage.strategy_engine.option_strategy import OptionBuilderStrategy
+
+    base, api, underlying = api_server
+    _save_builder_options(api)
+    entered, release = threading.Event(), threading.Event()
+    original = OptionBuilderStrategy.on_event
+
+    def blocked(self, event, state):
+        if event.sequence == 2 and not entered.is_set():
+            entered.set()
+            assert release.wait(10)
+        return original(self, event, state)
+
+    monkeypatch.setattr(OptionBuilderStrategy, "on_event", blocked)
+    started = _post(base, "strategy-backtests", {"definition": _builder_config(), "start": DAY, "end": DAY})
+    run_id = started["run"]["run_id"]
+    try:
+        assert entered.wait(10)
+        _post(base, "research-runs/control", {"run_id": run_id, "action": "pause"})
+    finally:
+        release.set()
+    paused = _wait_run(base, run_id, lambda run: run["state"] == "paused" and not run["worker_active"])
+    if changed_source == "underlying":
+        frame = _save_candles(underlying)
+        frame.loc[204, "close"] = 100.5
+        _save_candles(underlying, frame)
     else:
-        with pytest.raises(ValueError, match="1,000,000 option minutes"):
-            api._reader.replay_candles(SYMBOL, ["2026-12-22"], DAY, DAY)
+        path = next(api._store.history_folder(SYMBOL, "2026-12-22").glob("*.parquet"))
+        frame = pd.read_parquet(path)
+        frame.loc[204, "close"] -= 0.25
+        frame.to_parquet(path, index=False)
+    _post(base, "research-runs/control", {"run_id": run_id, "action": "resume"})
+    failed = _wait_run(base, run_id, lambda run: run["state"] == "failed" and not run["worker_active"], timeout=20)
+    assert failed["run"]["cursor"] == paused["run"]["cursor"]
+    assert "Market data changed" in failed["run"]["error"]
+
+
+@pytest.mark.parametrize("execution_only", [False, True])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_managed_option_backtest_resumes_fingerprint(api_server, execution_only, legacy):
+    from history_option_data.storage.strategy_engine.option_batches import LocalOptionApi, SOURCE_PREFIX
+    from history_option_data.storage.strategy_engine.option_strategy import OptionBuilderStrategy
+
+    base, api, underlying = api_server
+    _save_builder_options(api)
+    source = {"kind": "historical_options", "symbol": SYMBOL, "start": DAY, "end": DAY, "interval": 5}
+    journal = ResearchJournal(api._research_runs.path)
+    market = LocalOptionApi(underlying, api._store.root, source, journal, legacy=legacy)
+    try:
+        runner = ResearchRunner("legacy-option", OptionBuilderStrategy(_builder_config()), market, journal, source,
+                                execution=market)
+        deadline = time.monotonic() + 15
+        if execution_only:
+            while time.monotonic() < deadline:
+                poll = market.next_event(0)
+                if poll.status == "event":
+                    market.prepare("legacy-option", poll.event)
+                    break
+                time.sleep(0.02)
+        else:
+            while runner.step() == "pending" and time.monotonic() < deadline:
+                time.sleep(0.02)
+        journal.pause("legacy-option")
+        checkpoint = journal.snapshot("legacy-option")
+        assert checkpoint["cursor"] == (0 if execution_only else 1)
+        if not execution_only:
+            assert checkpoint["source_id"].startswith(SOURCE_PREFIX) == (not legacy)
+    finally:
+        market.close()
+    _post(base, "research-runs/control", {"run_id": "legacy-option", "action": "resume"})
+    final = _wait_run(base, "legacy-option", lambda run: run["state"] in ("failed", "complete")
+                      and not run["worker_active"], timeout=20)
+    assert final["run"]["state"] == "complete", final["run"]["error"]
+    assert final["run"]["source_id"].startswith(SOURCE_PREFIX) == (not legacy)
+    if not execution_only:
+        assert final["run"]["source_id"] == checkpoint["source_id"]
+    assert final["run"]["cursor"] == 75
 
 
 def test_origin_rejection_does_not_wait_indefinitely_for_the_request_body(api_server):
@@ -820,7 +1515,8 @@ def test_builder_resume_recovers_open_positions_and_does_not_repeat_order_fills(
     assert paused["run"]["cursor"] == 2
     assert len(paused["run"]["strategy_state"]["execution"]["positions"]) == 2
     api._research_runs.close()
-    api._research_runs = ResearchRuns(api._research_runs.path)
+    api._research_runs = ResearchRuns(api._research_runs.path, underlying=api._reader.underlying_dir,
+                                      store_root=api._store.root)
     _post(base, "research-runs/control", {"run_id": run_id, "action": "resume"})
     final = _wait_run(base, run_id, lambda run: run["state"] in ("failed", "complete") and not run["worker_active"])
     assert final["run"]["state"] == "complete", final["run"]["error"]
@@ -883,6 +1579,40 @@ def test_managed_run_uses_shared_runner_and_exposes_paginated_persistent_journal
     assert finished["run"]["strategy_state"] == {"observations": 75, "valid": 75, "invalid": 0}
     page = _get(base, f"research-run?run_id={run_id}&after=10&limit=5")
     assert [row["event"]["sequence"] for row in page["decisions"]] == [11, 12, 13, 14, 15]
+    compact = _get(base, f"research-run?run_id={run_id}&after=10&limit=5&include_options=0")
+    assert compact["decisions"] == page["decisions"]
+    assert compact["trading_dates"] == [
+        {"date": DAY, "first_sequence": 1, "last_sequence": 75, "events": 75}]
+    date_page = _get(base, f"research-run?run_id={run_id}&trading_date={DAY}&after=70")
+    assert [row["event"]["sequence"] for row in date_page["decisions"]] == [71, 72, 73, 74, 75]
+    cached = _get(base, f"research-run?run_id={run_id}&trading_date={DAY}&after=70&positions_cursor=75")
+    assert cached["positions"] is None
+    assert cached["decisions"] == date_page["decisions"]
+    selected_dates = urllib.parse.quote(json.dumps([DAY]))
+    assert _get(base, f"research-run?run_id={run_id}&after=70&trading_dates={selected_dates}")[
+        "decisions"] == date_page["decisions"]
+    empty = _get(base, f"research-run?run_id={run_id}&trading_dates=%5B%5D")
+    assert empty["decisions"] == []
+    assert empty["positions"] == []
+    for dates in ("null", "%7B%7D", "invalid"):
+        with pytest.raises(urllib.error.HTTPError) as invalid_dates:
+            _get(base, f"research-run?run_id={run_id}&trading_dates={dates}")
+        assert invalid_dates.value.code == 400
+        invalid_dates.value.close()
+    assert _get(base, f"research-run?run_id={run_id}&positions_cursor=-1")["positions"] == []
+    for cursor in ("-2", "invalid"):
+        with pytest.raises(urllib.error.HTTPError) as invalid_cursor:
+            _get(base, f"research-run?run_id={run_id}&positions_cursor={cursor}")
+        assert invalid_cursor.value.code == 400
+        invalid_cursor.value.close()
+    with pytest.raises(urllib.error.HTTPError) as unavailable_date:
+        _get(base, f"research-run?run_id={run_id}&trading_date=2026-12-31")
+    assert unavailable_date.value.code == 400
+    unavailable_date.value.close()
+    with pytest.raises(urllib.error.HTTPError) as invalid_options:
+        _get(base, f"research-run?run_id={run_id}&include_options=invalid")
+    assert invalid_options.value.code == 400
+    invalid_options.value.close()
     journal_page = _post(base, "research-decisions", {"run_id": run_id, "offset": "10", "limit": "5",
                          "sort": "sequence", "order": "desc", "selected": "{}"})
     assert journal_page["total"] == 75
@@ -944,6 +1674,130 @@ def test_managed_pause_finishes_current_event_and_restores_checkpoint_after_mana
     assert result["run"]["cursor"] == 75
     assert result["run"]["strategy_state"]["observations"] == 75
     assert [row["event"]["sequence"] for row in result["decisions"]] == list(range(1, 76))
+
+
+def test_another_viewer_can_request_a_safe_stop_without_interrupting_an_event(api_server, monkeypatch):
+    base, api, _ = api_server
+    foreign = ResearchRuns(api._research_runs.path)
+    entered, release = threading.Event(), threading.Event()
+    original = CandleAuditStrategy.on_event
+
+    def blocked_first(self, event, state):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        return original(self, event, state)
+
+    monkeypatch.setattr(CandleAuditStrategy, "on_event", blocked_first)
+    started = _start_audit(base)
+    run_id = started["run"]["run_id"]
+    try:
+        assert entered.wait(5)
+        visible = foreign.list()["runs"][0]
+        assert visible["worker_active"]
+        assert visible["worker_owner"]["pid"] == os.getpid()
+        assert not visible["worker_owner"]["local"]
+        with pytest.raises(ValueError, match="owned by another process"):
+            foreign.control(base, run_id, "resume")
+        with pytest.raises(ValueError, match="owned by another process"):
+            foreign.delete(run_id)
+        requested = foreign.control(base, run_id, "pause")["run"]
+        assert requested["pausing"]
+        assert requested["state"] == "running"
+        assert requested["cursor"] == 0
+    finally:
+        release.set()
+    paused = _wait_run(base, run_id, lambda run: run["state"] == "paused" and not run["worker_active"])
+    assert paused["run"]["cursor"] == 1
+    assert len(paused["decisions"]) == 1
+    assert not foreign.list()["runs"][0]["worker_active"]
+    foreign.close()
+
+
+def _foreign_strategy_worker(path, started, release):
+    manager = ResearchRuns(path)
+
+    def wait_for_stop(_url, run_id, _profile, journal, stop, _token):
+        started.set()
+        if not stop.wait(10):
+            raise RuntimeError("Safe stop was not received")
+        journal.pause(run_id)
+
+    manager._run = wait_for_stop
+    try:
+        manager.start("http://127.0.0.1:1", "candle-audit", SYMBOL, DAY, DAY)
+        release.wait(15)
+    finally:
+        manager.close()
+
+
+def test_safe_stop_reaches_another_process_without_terminating_it(tmp_path):
+    context = multiprocessing.get_context("spawn")
+    started, release = context.Event(), context.Event()
+    path = tmp_path / "shared-journal.sqlite"
+    process = context.Process(target=_foreign_strategy_worker, args=(path, started, release))
+    process.start()
+    foreign = ResearchRuns(path)
+    try:
+        assert started.wait(10)
+        running = foreign.list()["runs"][0]
+        assert running["worker_active"]
+        assert running["worker_owner"]["pid"] == process.pid
+        assert not running["worker_owner"]["local"]
+        run_id = running["run_id"]
+        assert foreign.control("http://127.0.0.1:1", run_id, "pause")["run"]["pausing"]
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            result = foreign.report(run_id)["run"]
+            if result["state"] == "paused" and not result["worker_active"]:
+                break
+            time.sleep(0.05)
+        assert result["state"] == "paused"
+        assert not result["worker_active"]
+        assert process.is_alive()
+    finally:
+        release.set()
+        process.join(20)
+        foreign.close()
+    assert process.exitcode == 0
+
+
+def test_exited_owner_is_recovered_before_resuming(tmp_path, monkeypatch):
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    assert child.wait(timeout=10) == 0
+    path = tmp_path / "shared-journal.sqlite"
+    journal = ResearchJournal(path)
+    strategy = CandleAuditStrategy()
+    source = {"kind": "historical_candles", "symbol": SYMBOL, "start": DAY, "end": DAY, "interval": 5}
+    profile = ResearchRunner.profile_for(strategy, source)
+    journal.open_run("recovered", profile, strategy.initial_state())
+    journal.claim_owner("recovered", "dead-owner", child.pid, socket.gethostname(), lambda _: False)
+    manager = ResearchRuns(path)
+    try:
+        assert not manager.list()["runs"][0]["worker_active"]
+        monkeypatch.setattr(manager, "_launch", lambda *_args: None)
+        recovered = manager.control("http://127.0.0.1:1", "recovered", "resume")["run"]
+        assert recovered["worker_owner"]["pid"] == os.getpid()
+        assert recovered["worker_owner"]["local"]
+    finally:
+        manager.close()
+
+
+def test_running_owner_is_listed_even_outside_latest_hundred_runs(tmp_path):
+    path = tmp_path / "shared-journal.sqlite"
+    journal = ResearchJournal(path)
+    journal.open_run("old-active", {"fixture": "old"}, {})
+    journal.claim_owner("old-active", "owner", os.getpid(), socket.gethostname(), lambda _: False)
+    for index in range(100):
+        journal.open_run(f"recent-{index}", {"fixture": index}, {})
+    manager = ResearchRuns(path)
+    try:
+        runs = manager.list()["runs"]
+        assert len(runs) == 101
+        assert next(run for run in runs if run["run_id"] == "old-active")["worker_active"]
+    finally:
+        journal.release_owner("old-active", "owner")
+        manager.close()
 
 
 def test_failed_managed_run_remains_visible_with_explicit_error(api_server):

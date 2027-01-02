@@ -72,6 +72,26 @@ print(json.dumps(reader.report("run")))
     assert [row["event"]["sequence"] for row in refreshed["decisions"]] == [2]
 
 
+def test_compact_report_omits_option_quotes_without_changing_the_saved_event(tmp_path):
+    journal = _journal(tmp_path)
+    event = MarketEvent(
+        2, "event-2", datetime(2026, 12, 21, 4, 2, tzinfo=timezone.utc), "candle",
+        json_object({"close": 100, "options": [{"contract": "CE", "close": 5}],
+                     "execution": {"fills": [{"contract": "CE"}]}}),
+    )
+    journal.commit("run", 1, "source", event, Decision("observe", "Second observation", '{"count":2}'))
+    reader = ResearchJournalReader(journal.path)
+
+    full = reader.report("run", after=1)
+    compact = reader.report("run", after=1, include_options=False)
+    assert full["decisions"][0]["event"]["data"]["options"] == [{"contract": "CE", "close": 5}]
+    assert compact["decisions"][0]["event"]["data"] == {
+        "close": 100, "execution": {"fills": [{"contract": "CE"}]},
+    }
+    assert compact["decisions"][0]["decision"] == full["decisions"][0]["decision"]
+    assert reader.report("run", after=1) == full
+
+
 def test_long_reader_transaction_does_not_block_another_writer_process(tmp_path):
     journal = _journal(tmp_path)
     code = CHILD_IMPORTS + """
@@ -206,6 +226,90 @@ def test_decision_table_filters_and_sorts_the_entire_run(tmp_path):
         reader.decision_table("run", selected={"reason": "Missing"})
     with pytest.raises(ValueError, match="Unknown research run"):
         reader.decision_table("missing")
+
+
+def test_decision_table_filters_trading_dates_across_pages_and_preserves_local_date(tmp_path):
+    journal = ResearchJournal(tmp_path / "dates.sqlite")
+    journal.open_run("run", {"fixture": "dates"}, {})
+    start = datetime.fromisoformat("2026-12-21T09:20:00+05:30")
+    moments = [start + timedelta(minutes=index) for index in range(125)]
+    moments.extend([datetime.fromisoformat("2026-12-22T00:10:00+05:30"),
+                    datetime.fromisoformat("2026-12-23T09:20:00+05:30")])
+    for sequence, moment in enumerate(moments, 1):
+        current = MarketEvent(sequence, str(sequence), moment, "candle", '{"valid":true}')
+        journal.commit("run", sequence - 1, "source", current,
+                       Decision("observe", "Next date" if sequence > 125 else "First date", "{}"))
+    reader = ResearchJournalReader(journal.path)
+    assert reader.decision_table("run", distinct="trading_date") == {
+        "values": ["2026-12-21", "2026-12-22", "2026-12-23"]}
+    filtered = reader.decision_table("run", selected={"trading_date": ["2026-12-22"]})
+    assert filtered["total"] == 1
+    assert filtered["rows"][0]["sequence"] == 126
+    assert filtered["rows"][0]["trading_date"] == "2026-12-22"
+    assert reader.decision_table("run", selected={"trading_date": {"exclude": ["2026-12-21"]}})["total"] == 2
+    assert reader.decision_table("run", distinct="trading_date",
+                                 selected={"reason": ["Next date"], "trading_date": ["2026-12-22"]}) == {
+        "values": ["2026-12-22", "2026-12-23"]}
+    page = reader.decision_table("run", sort="trading_date", order="desc", limit=1)
+    assert page["rows"][0]["sequence"] == 127
+    report = reader.report("run", limit=100, include_options=False)
+    assert report["trading_dates"] == [
+        {"date": "2026-12-21", "first_sequence": 1, "last_sequence": 125, "events": 125},
+        {"date": "2026-12-22", "first_sequence": 126, "last_sequence": 126, "events": 1},
+        {"date": "2026-12-23", "first_sequence": 127, "last_sequence": 127, "events": 1},
+    ]
+    selected = reader.report("run", trading_date="2026-12-22")
+    assert [row["event"]["sequence"] for row in selected["decisions"]] == [126]
+    last_page = reader.report("run", after=100, trading_date="2026-12-21")
+    assert [row["event"]["sequence"] for row in last_page["decisions"]] == list(range(101, 126))
+    with pytest.raises(ValueError, match="No journal events"):
+        reader.report("run", trading_date="2026-12-24")
+    with pytest.raises(ValueError):
+        reader.report("run", trading_date="20261221")
+
+
+def test_report_positions_cover_dates_independently_of_event_page(tmp_path, monkeypatch):
+    journal = ResearchJournal(tmp_path / "positions.sqlite")
+    journal.open_run("run", {"fixture": "positions"}, {})
+    for sequence, (stamp, positions) in enumerate([
+        ("2026-12-21T09:20:00+05:30", {"leg-1": {"status": "open", "pnl": 0}}),
+        ("2026-12-21T15:25:00+05:30", {"leg-1": {"status": "closed", "pnl": 25}}),
+        ("2026-12-22T09:20:00+05:30", {"leg-1": {"status": "open", "pnl": 10}}),
+        ("2026-12-23T09:20:00+05:30", {}),
+    ], 1):
+        current = MarketEvent(sequence, str(sequence), datetime.fromisoformat(stamp), "candle",
+                              json_object({"execution": {"positions": positions}}))
+        journal.commit("run", sequence - 1, "source", current, Decision("observe", "Positions", "{}"))
+    reader = ResearchJournalReader(journal.path)
+    expected = [
+        {"id": "leg-1", "selection_id": "2026-12-21:leg-1", "trading_date": "2026-12-21",
+         "status": "closed", "pnl": 25},
+        {"id": "leg-1", "selection_id": "2026-12-22:leg-1", "trading_date": "2026-12-22",
+         "status": "open", "pnl": 10},
+    ]
+    assert reader.report("run", limit=1)["positions"] == expected
+    assert reader.report("run", after=3, limit=1)["positions"] == expected
+    assert reader.report("run", trading_date="2026-12-21", limit=1)["positions"] == expected[:1]
+    assert reader.report("run", trading_date="2026-12-23")["positions"] == []
+    multiple = reader.report("run", trading_dates=["2026-12-21", "2026-12-23"])
+    assert [row["event"]["sequence"] for row in multiple["decisions"]] == [1, 2, 4]
+    assert multiple["positions"] == expected[:1]
+    assert [row["event"]["sequence"] for row in reader.report(
+        "run", after=2, trading_dates=["2026-12-21", "2026-12-23"])["decisions"]] == [4]
+    assert reader.report("run", trading_dates=[])["decisions"] == []
+    assert reader.report("run", trading_dates=[])["positions"] == []
+    for invalid in ("2026-12-21", [None], ["not-a-date"]):
+        with pytest.raises(ValueError, match="Invalid journal trading dates"):
+            reader.report("run", trading_dates=invalid)
+    with pytest.raises(ValueError, match="No journal events"):
+        reader.report("run", trading_dates=["2026-12-24"])
+    assert reader.report("run", trading_date="2026-12-21", positions_cursor=-1)["positions"] == expected
+    assert reader.report("run", positions_cursor=4)["positions"] is None
+    assert reader.report("run", positions_cursor=3)["positions"] == expected
+    monkeypatch.setattr(reader, "_positions", lambda *_args: pytest.fail("Cached positions must not be queried"))
+    assert reader.report("run", trading_date="2026-12-21", positions_cursor=4)["positions"] is None
+    with pytest.raises(ValueError, match="Invalid positions cursor"):
+        reader.report("run", positions_cursor=-2)
 
 
 def test_journal_cli_reads_without_running_a_server(tmp_path):

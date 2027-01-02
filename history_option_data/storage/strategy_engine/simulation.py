@@ -53,6 +53,7 @@ def advance_simulation(event: MarketEvent, previous: dict, orders: list[dict], c
                 "status": "open", "contract": quote["contract"], "strike": quote["strike"],
                 "expiry": quote["expiry"], "option_type": quote["option_type"], "quantity": quantity,
                 "lot_size": quote.get("lot_size"), "entry_reason": order.get("reason", ""),
+                "entry_link": order.get("link_context"),
                 "entry_snapshot": order.get("snapshot"),
                 "entry_price": price, "entry_at": at.isoformat(), "entry_fee": fee, "exit_fee": 0,
             }
@@ -62,6 +63,7 @@ def advance_simulation(event: MarketEvent, previous: dict, orders: list[dict], c
             state["daily_realized"] += gross
             position.update(status="closed", exit_price=price, exit_at=at.isoformat(), exit_fee=fee,
                             exit_reason=order.get("reason", ""), exit_trigger=order.get("trigger_leg"),
+                            exit_link=order.get("link_context"),
                             exit_snapshot=order.get("snapshot"))
     unrealized, missing = 0.0, False
     for leg_id, position in state["positions"].items():

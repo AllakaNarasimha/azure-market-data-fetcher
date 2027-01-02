@@ -77,13 +77,34 @@ try {
                 throw "The viewer did not report its $name path; no process was stopped."
             }
         }
+        $calculationOwner = $null
+        if ($null -ne $config.calculation_pid) {
+            $calculationPid = 0
+            if (-not [int]::TryParse([string]$config.calculation_pid, [ref]$calculationPid) -or $calculationPid -lt 1) {
+                throw 'The viewer reported an invalid calculation process; no process was stopped.'
+            }
+            $calculationOwner = Get-CimInstance Win32_Process -Filter "ProcessId=$calculationPid"
+            if ($calculationOwner -and ($calculationOwner.ParentProcessId -ne $serverPid -or
+                $calculationOwner.Name -ine 'python.exe')) {
+                throw 'The calculation process could not be verified; no process was stopped.'
+            }
+        }
         if ($env:VIEWER_RESTART_MODE -ieq 'force') {
-            Write-Host 'Force restart: active downloads and backtests may be interrupted.'
+            Write-Host 'Force restart: active downloads, backtests, and calculations may be interrupted.'
         } else {
-            Write-Host 'Waiting for running and queued downloads and active backtests. Press Ctrl+C to cancel.'
+            Write-Host 'Waiting for running downloads, backtests, and calculations. Press Ctrl+C to cancel.'
             do {
                 $runs = Get-ViewerApi '/api/research-runs'
                 $jobs = Get-ViewerApi '/api/jobs'
+                $busyCalculations = 0
+                if ($calculationOwner) {
+                    $status = Get-ViewerApi '/api/calculation-status'
+                    if (($status.active_requests -isnot [int] -and $status.active_requests -isnot [long]) -or
+                        $status.active_requests -lt 0) {
+                        throw 'The viewer returned an invalid calculation status; no process was stopped.'
+                    }
+                    $busyCalculations = $status.active_requests
+                }
                 if ($runs.runs -isnot [array] -or $jobs -isnot [array]) {
                     throw 'The viewer returned an invalid work status; no process was stopped.'
                 }
@@ -102,10 +123,10 @@ try {
                 $busyJobs = @($jobs | Where-Object {
                     $_.state -in @('queued', 'running', 'pause_requested', 'terminate_requested')
                 })
-                if ($busyRuns.Count -or $busyJobs.Count) {
+                if ($busyRuns.Count -or $busyJobs.Count -or $busyCalculations) {
                     Start-Sleep -Seconds 5
                 }
-            } while ($busyRuns.Count -or $busyJobs.Count)
+            } while ($busyRuns.Count -or $busyJobs.Count -or $busyCalculations)
         }
         $current = @(Get-Listeners)
         if ($current.Count -ne 1 -or $current[0].OwningProcess -ne $serverPid) {
@@ -126,6 +147,18 @@ try {
         }
         if (@(Get-Listeners).Count -ne 0) {
             throw 'The viewer did not release port 8765.'
+        }
+        if ($calculationOwner) {
+            for ($attempt = 0; $attempt -lt 60; $attempt++) {
+                $currentWorker = Get-CimInstance Win32_Process -Filter "ProcessId=$calculationPid"
+                if (-not $currentWorker -or $currentWorker.CreationDate -ne $calculationOwner.CreationDate) {
+                    break
+                }
+                Start-Sleep -Seconds 1
+            }
+            if ($currentWorker -and $currentWorker.CreationDate -eq $calculationOwner.CreationDate) {
+                throw 'The calculation process did not stop; no new viewer was started.'
+            }
         }
     } else {
         Write-Host 'No viewer is running; starting one with the default data paths.'

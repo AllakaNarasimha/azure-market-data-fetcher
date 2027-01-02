@@ -31,9 +31,19 @@
   .builder-exit-help p { margin: 8px 0 0; }
   .builder-help:not(.dismissed):hover [role="tooltip"], .builder-help:not(.dismissed):focus-within [role="tooltip"] { visibility: visible; }
   .builder label[hidden] + .builder-help { display: none; }
-  .builder-linked-pair > label, .builder-leg > label { display: inline-flex; vertical-align: bottom; max-width: calc(100% - 36px); }
-  .builder-linked-pair > label select { max-width: 100%; }
-  .builder-linked-pair > .builder-help, .builder-leg > .builder-help { vertical-align: bottom; margin-inline: 4px 8px; }
+  .builder-leg > label { display: inline-flex; vertical-align: bottom; max-width: calc(100% - 36px); }
+  .builder-leg > .builder-help { vertical-align: bottom; margin-inline: 4px 8px; }
+  .builder-linked-pair { min-width: 0; }
+  .builder-linked-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px; }
+  .builder-linked-field, .builder-linked-cycle { display: flex; align-items: end; gap: 6px; min-width: 0; }
+  .builder-linked-field > label { flex: 1; min-width: 0; }
+  .builder-linked-field select { width: 100%; max-width: 100%; }
+  .builder-linked-cycle { margin-block: 14px 6px; align-items: center; }
+  .builder-linked-cycle > label { flex-direction: row-reverse; align-items: center; gap: 6px; }
+  .builder-linked-cycle > .builder-help { align-self: center; }
+  .builder-linked-notice { display: block; margin-block: 6px 12px; color: #555; }
+  .builder-linked-pair > [role="status"]:not(:empty) { display: block; margin-block: 6px; }
+  .builder-linked-field[hidden], .builder-linked-notice[hidden] { display: none; }
   #builder-fields { min-width: 0; border: 0; padding: 0; margin: 0; }
   .builder-summary-section { border: 1px solid #d5d4eb; border-radius: 8px; padding: 14px; margin-block: 12px; background: #fff; }
   .builder .builder-summary-section h4 { margin: 0 0 10px; color: #21145c; }
@@ -142,14 +152,31 @@
 
 
 .pv-layout { display: grid; grid-template-columns: minmax(260px, 340px) minmax(0, 1fr); gap: 16px; align-items: start; }
+.pv-heading { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+.pv-heading h4 { margin: 0; }
+.pv-date-control { position: relative; }
+#research-date-loading progress { display: block; width: 100%; margin: 8px 0; }
+#pv-date-calendar { top: 100%; left: 0; }
+#pv-date-calendar button[aria-pressed="true"] { outline: 2px solid #2f6f7a; }
+#pv-date-calendar button[aria-checked="true"],
+#pv-date-calendar button[aria-checked="mixed"] { outline: 2px solid #2f6f7a; }
 .pv-right { min-width: 0; }
-#pv-tab-pnl .download-table { overflow: auto; max-height: min(320px, 50vh); }
-#pv-pnl th:first-child, #pv-pnl td:first-child { position: sticky; left: 0; background: #fff; z-index: 1; }
-#pv-pnl th:first-child { background: #fafafa; z-index: 2; }
-#pv-pnl th:nth-child(7), #pv-pnl td:nth-child(7) { text-align: left; }
-#pv-pnl td:nth-child(7) { min-width: 180px; max-width: 320px; white-space: normal; overflow-wrap: anywhere; }
+#pv-tab-pnl .fixed-table-container { max-height: min(320px, 50vh); }
+#pv-pnl .pv-position { position: sticky; left: 0; background: #fff; z-index: 1; }
+#pv-pnl th.pv-position { background: #fafafa; z-index: 2; }
+#pv-pnl .pv-cause { text-align: left; }
+#pv-pnl td.pv-cause { min-width: 180px; max-width: 320px; white-space: normal; overflow-wrap: anywhere; }
 .pv-left { border: 1px solid #ddd; border-radius: 4px; padding: 10px; }
 .pv-left h5 { margin: 0 0 8px; font-size: 14px; }
+.pv-selection-controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 13px; line-height: 1.4; }
+.pv-left .pv-select-label, #pv-cycle-options label { flex-direction: row; align-items: center; gap: 6px; }
+.pv-left .pv-select-label { margin: 0; font-size: inherit; line-height: inherit; }
+.pv-left input[type="checkbox"] { flex: 0 0 auto; width: auto; margin: 0; padding: 0; }
+#pv-cycle-filter { position: relative; margin: 0; }
+#pv-cycle-options { position: absolute; z-index: 4; background: #fff; border: 1px solid #ddd; padding: 8px; min-width: 140px; max-height: 240px; overflow: auto; }
+#pv-cycle-options label { margin: 4px 0; }
+.pv-estimates { width: 100%; font-size: 11px; border-collapse: collapse; }
+.pv-estimates th, .pv-estimates td { padding: 4px; text-align: left; border-bottom: 1px solid #eee; }
 #pv-legs { list-style: none; margin: 8px 0; padding: 0; }
 .pv-leg { display: flex; gap: 6px; align-items: center; padding: 4px 0; border-bottom: 1px solid #eee; font-size: 12px; }
 .pv-side { padding: 0 6px; border-radius: 3px; font-weight: 600; }
