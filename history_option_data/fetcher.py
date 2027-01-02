@@ -74,22 +74,24 @@ class HistoryOptionDataFetcher:
         self._reference = reference
         self._on_save_check = on_save_check
 
-    def get_option_chain_data(self, config: HistoryOptionDataConfig) -> OptionChainDataResult:
+    def get_option_chain_data(self, config: HistoryOptionDataConfig, *,
+                              retry_targets: dict[str, set[str]] | None = None) -> OptionChainDataResult:
         store = OptionDataStore(config.output_dir)
         api = RateLimitedFyersClient(self._api, config, self._sleep)
         today = self._today()
         expiry_dates = ExpiryDatesStep(api, store, config, today, self._active_contracts)
         steps: list[tuple[DownloadStep, Sequence[str]]] = []
-        if config.fetch_underlying and self._underlying is not None:
+        if retry_targets is None and config.fetch_underlying and self._underlying is not None:
             steps.append((UnderlyingCandlesStep(self._underlying, config), config.symbols))
         fyers_symbols = [self._resolve(symbol) for symbol in config.symbols]
-        steps += [
-            (expiry_dates, fyers_symbols),
-            (ContractListStep(api, store, expiry_dates), fyers_symbols),
-        ]
+        if retry_targets is None:
+            steps += [
+                (expiry_dates, fyers_symbols),
+                (ContractListStep(api, store, expiry_dates), fyers_symbols),
+            ]
         candles = ContractCandlesStep(api, store, config, today, self._on_expiry_progress, self._on_expiry_plan,
                                       self._contract_executor, self._check, self._on_retry, self._reference,
-                                      self._on_step, self._on_save_check)
+                                      self._on_step, self._on_save_check, retry_targets)
 
         result = OptionChainDataResult()
         for number, (step, symbols) in enumerate(steps, 1):

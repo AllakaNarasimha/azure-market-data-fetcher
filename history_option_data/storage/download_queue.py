@@ -153,6 +153,7 @@ class DownloadQueue:
                 )""")
                 ensure_column(self._db, "jobs", "retry_missing_greeks", "INTEGER NOT NULL DEFAULT 0")
                 ensure_column(self._db, "jobs", "force_retry_missing_greeks", "INTEGER NOT NULL DEFAULT 0")
+                ensure_column(self._db, "jobs", "retry_parent_id", "INTEGER")
                 self._db.execute("""CREATE TABLE IF NOT EXISTS job_expiries (
                     job_id INTEGER NOT NULL, expiry TEXT NOT NULL, state TEXT NOT NULL,
                     processed INTEGER, total INTEGER, failed INTEGER,
@@ -166,6 +167,11 @@ class DownloadQueue:
                     job_id INTEGER NOT NULL, expiry TEXT NOT NULL, contract TEXT NOT NULL,
                     reason TEXT NOT NULL, fields TEXT NOT NULL, suspected INTEGER NOT NULL,
                     examples TEXT NOT NULL, reference TEXT NOT NULL, state TEXT NOT NULL,
+                    PRIMARY KEY (job_id, expiry, contract)
+                )""")
+                self._db.execute("""CREATE TABLE IF NOT EXISTS job_retry_targets (
+                    job_id INTEGER NOT NULL, expiry TEXT NOT NULL, contract TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'pending',
                     PRIMARY KEY (job_id, expiry, contract)
                 )""")
                 self._db.execute("""CREATE TABLE IF NOT EXISTS job_contract_events (
@@ -216,16 +222,49 @@ class DownloadQueue:
             for row in self._db.execute("SELECT job_id, day, calls FROM job_daily_calls ORDER BY day"):
                 item = dict(row)
                 daily_by_job.setdefault(item.pop("job_id"), []).append(item)
+            call_events = {row["job_id"]: row for row in self._db.execute(
+                """SELECT job_id, COUNT(*) AS recorded,
+                    SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed,
+                    SUM(CASE WHEN status='failed' AND contract!='' THEN 1 ELSE 0 END) AS contract_failed,
+                    SUM(CASE WHEN status IN ('interrupted', 'in progress') THEN 1 ELSE 0 END) AS unknown
+                   FROM job_contract_events WHERE action='call' GROUP BY job_id""")}
             jobs = []
             for row in self._db.execute("SELECT * FROM jobs ORDER BY id DESC"):
                 daily_calls = daily_by_job.get(row["id"], [])
                 unknown_calls = row["calls"] - sum(item["calls"] for item in daily_calls)
                 if unknown_calls < 0:
                     raise RuntimeError(f"Daily call counts exceed the total for job {row['id']}")
+                calls = call_events.get(row["id"])
+                unrecorded_calls = row["calls"] - (calls["recorded"] if calls else 0)
+                if unrecorded_calls < 0:
+                    raise RuntimeError(f"Recorded call events exceed the total for job {row['id']}")
                 jobs.append({**dict(row), "progress": self._progress.get(row["id"]),
                              "expiries": by_job.get(row["id"], []), "daily_calls": daily_calls,
-                             "unknown_date_calls": unknown_calls})
+                             "unknown_date_calls": unknown_calls,
+                             "failed_api_calls": calls["failed"] if calls else 0,
+                             "failed_contract_calls": calls["contract_failed"] if calls else 0,
+                             "unrecorded_option_calls": unrecorded_calls,
+                             "unknown_option_outcomes": calls["unknown"] if calls else 0,
+                             "unresolved_contracts": len(self._unresolved_targets(row))})
             return jobs
+
+    def _unresolved_targets(self, job: sqlite3.Row) -> list[tuple[str, str]]:
+        if job["retry_parent_id"] is not None:
+            rows = self._db.execute(
+                "SELECT expiry, contract FROM job_retry_targets WHERE job_id=? AND state!='resolved' ORDER BY expiry, contract",
+                (job["id"],),
+            )
+        else:
+            rows = self._db.execute("""SELECT d.expiry, d.contract FROM job_retry_details d
+                WHERE d.job_id=? AND (d.state='failed' OR (d.state='interrupted' AND (
+                    SELECT e.status FROM job_contract_events e
+                    WHERE e.job_id=d.job_id AND e.expiry=d.expiry AND e.contract=d.contract AND e.action='call'
+                    ORDER BY e.id DESC LIMIT 1)='failed')) AND NOT EXISTS (
+                    SELECT 1 FROM jobs child JOIN job_retry_targets t ON t.job_id=child.id
+                    WHERE child.retry_parent_id=d.job_id AND t.expiry=d.expiry AND t.contract=d.contract
+                    AND t.state='resolved')
+                ORDER BY d.expiry, d.contract""", (job["id"],))
+        return [(row["expiry"], row["contract"]) for row in rows]
 
     def retry_details(self, job_id: int, offset: int = 0, limit: int = 100, *,
                       sort: str = "expiry", order: str = "asc", selected: dict | None = None,
@@ -289,6 +328,7 @@ class DownloadQueue:
             duplicate = self._db.execute(
                 f"""SELECT * FROM jobs WHERE symbol=? AND start=? AND end=?
                    AND retry_missing_greeks=? AND force_retry_missing_greeks=?
+                   AND retry_parent_id IS NULL
                    AND state IN ({",".join("?" * len(_ACTIVE_STATES))}) ORDER BY id DESC LIMIT 1""",
                 (symbol, start, end, retry_missing_greeks, force_retry_missing_greeks, *_ACTIVE_STATES),
             ).fetchone()
@@ -299,6 +339,46 @@ class DownloadQueue:
                    VALUES (?,?,?,?,'queued','Waiting',?,?)""",
                 (symbol, start, end, str(self.underlying), retry_missing_greeks, force_retry_missing_greeks),
             )
+            job = dict(self._db.execute("SELECT * FROM jobs WHERE id=?", (cursor.lastrowid,)).fetchone())
+        self._wake.set()
+        return job
+
+    def retry_failed(self, job_id: int) -> dict:
+        with self._guard, self._db:
+            self._ensure_healthy()
+            parent = self._db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if parent is None:
+                raise ValueError("Unknown job")
+            if parent["state"] not in ("completed", "failed", "terminated"):
+                raise ValueError("Only finished jobs can be retried")
+            active = self._db.execute(f"""WITH RECURSIVE
+                ancestors(id, parent) AS (
+                    SELECT id, retry_parent_id FROM jobs WHERE id=?
+                    UNION ALL SELECT jobs.id, jobs.retry_parent_id FROM jobs
+                    JOIN ancestors ON jobs.id=ancestors.parent
+                ), family(id) AS (
+                    SELECT id FROM ancestors WHERE parent IS NULL
+                    UNION ALL SELECT jobs.id FROM jobs JOIN family ON jobs.retry_parent_id=family.id
+                )
+                SELECT * FROM jobs WHERE id IN (SELECT id FROM family) AND id!=?
+                    AND state IN ({','.join('?' * len(_ACTIVE_STATES))}) ORDER BY id DESC LIMIT 1""",
+                (job_id, job_id, *_ACTIVE_STATES)).fetchone()
+            if active is not None:
+                if active["retry_parent_id"] == job_id:
+                    return dict(active)
+                raise ValueError(f"Retry job {active['id']} is already active for this job history")
+            targets = self._unresolved_targets(parent)
+            if not targets:
+                raise ValueError("No unresolved failed contracts were recorded for this job")
+            cursor = self._db.execute(
+                """INSERT INTO jobs (symbol,start,end,underlying,state,phase,retry_missing_greeks,
+                                     force_retry_missing_greeks,retry_parent_id)
+                   VALUES (?,?,?,?,'queued','Waiting',?,?,?)""",
+                (parent["symbol"], parent["start"], parent["end"], parent["underlying"],
+                 parent["retry_missing_greeks"], parent["force_retry_missing_greeks"], job_id),
+            )
+            self._db.executemany("INSERT INTO job_retry_targets (job_id,expiry,contract) VALUES (?,?,?)",
+                                 [(cursor.lastrowid, expiry, contract) for expiry, contract in targets])
             job = dict(self._db.execute("SELECT * FROM jobs WHERE id=?", (cursor.lastrowid,)).fetchone())
         self._wake.set()
         return job
@@ -361,7 +441,8 @@ class DownloadQueue:
                 event = progress["contract_event_finish"]
                 save_check = "pending" if event["status"] == "success" else (
                     "no candles" if event["status"] == "no data" else "not checked")
-                cursor = self._db.execute("""UPDATE job_contract_events SET status=?, code=?, reason=?, save_check=?
+                cursor = self._db.execute("""UPDATE job_contract_events SET status=?, code=?, reason=?,
+                    save_check=CASE WHEN contract='' THEN 'not applicable' ELSE ? END
                     WHERE id=? AND job_id=? AND status='in progress'""",
                     (event["status"], event["code"], event["reason"], save_check, event["id"], job_id))
                 if cursor.rowcount != 1:
@@ -399,6 +480,19 @@ class DownloadQueue:
                     VALUES (?, ?, ?, ?, 'skip', '', '', '', 'skipped', '', ?, 'not applicable')""",
                     [(job_id, item["expiry"], item["contract"], item["skipped_at"], item["reason"])
                      for item in progress["retry_details"] if "skipped_at" in item])
+                for item in progress["retry_details"]:
+                    if item["state"] not in ("retried", "unchanged", "no data"):
+                        continue
+                    self._db.execute("""WITH RECURSIVE ancestors(id, parent) AS (
+                        SELECT id, retry_parent_id FROM jobs WHERE id=?
+                        UNION ALL SELECT jobs.id, jobs.retry_parent_id FROM jobs
+                        JOIN ancestors ON jobs.id=ancestors.parent
+                    ), family(id) AS (
+                        SELECT id FROM ancestors WHERE parent IS NULL
+                        UNION ALL SELECT jobs.id FROM jobs JOIN family ON jobs.retry_parent_id=family.id
+                    ) UPDATE job_retry_targets SET state='resolved'
+                        WHERE job_id IN (SELECT id FROM family) AND expiry=? AND contract=?""",
+                        (job_id, item["expiry"], item["contract"]))
             elif progress is not None and "contract_event_start" in progress:
                 pass
             elif progress is not None:
@@ -447,10 +541,20 @@ class DownloadQueue:
         try:
             error = ""
             try:
+                if job["retry_parent_id"] is not None:
+                    with self._guard:
+                        job["retry_targets"] = self._unresolved_targets(
+                            self._db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
                 self._runner(job, self.store, self.underlying,
                              lambda: self._check(job_id),
                              lambda phase, calls, progress=None, call_date=None:
                              self._report(job_id, phase, calls, progress, call_date))
+                if job["retry_parent_id"] is not None:
+                    with self._guard:
+                        remaining = self._unresolved_targets(
+                            self._db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
+                    if remaining:
+                        raise RuntimeError(f"{len(remaining)} retry target(s) were not completed")
                 outcome = "completed"
             except DownloadInterrupted:
                 outcome = "interrupted"

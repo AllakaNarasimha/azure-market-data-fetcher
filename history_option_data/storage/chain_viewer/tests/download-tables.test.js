@@ -73,6 +73,24 @@ test("filter popup stays within the viewport after values load and the viewport 
   }
 });
 
+test("job ID selects details and retry button targets that job", async () => {
+  const dom = setup('<table id="jobs-table"></table><table id="availability-table"></table><table id="broker-calls-table"></table>');
+  try {
+    const { createDownloadTables } = await import("../download-tables.js");
+    const calls = [], selections = [];
+    const tables = createDownloadTables((id, action) => calls.push([id, action]), id => selections.push(id));
+    tables.jobs([{ queueId: 51, queueSymbol: "NIFTY", queueState: "failed", actions: ["retry-failed"] }]);
+    document.querySelector('[aria-label="Show details for NIFTY job 51"]').click();
+    document.querySelector('[aria-label="Retry failed NIFTY job 51"]').click();
+    assert.deepEqual(selections, [51]);
+    assert.deepEqual(calls, [[51, "retry-failed"]]);
+  } finally {
+    dom.window.close();
+    delete globalThis.window;
+    delete globalThis.document;
+  }
+});
+
 test("header filters select distinct values independently and survive refresh and sorting", async () => {
   const dom = setup(`<table id="availability-table"></table><table id="jobs-table"></table>
     <table id="broker-calls-table"></table><table id="expiry-plan-table"></table>`);

@@ -616,6 +616,8 @@ def make_handler(api: ChainApi, calculation_service=None, general_api: ChainApi 
                                          body.get("retry_missing_greeks", defaults["retry_missing_greeks"]),
                                          body.get("force_retry_missing_greeks", defaults["force_retry_missing_greeks"]))
             if len(parts) == 4 and parts[:2] == ["api", "jobs"]:
+                if parts[3] == "retry-failed":
+                    return api.queue.retry_failed(int(parts[2]))
                 return api.queue.control(int(parts[2]), parts[3])
             return None
 

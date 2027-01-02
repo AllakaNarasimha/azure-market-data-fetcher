@@ -106,6 +106,160 @@ def test_retry_details_are_persisted_updated_and_paginated(tmp_path):
         reopened.close()
 
 
+def test_retry_failed_snapshots_only_unresolved_contracts_and_survives_restart(tmp_path):
+    root, underlying = tmp_path / "store", tmp_path / "underlying"
+    queue = DownloadQueue(root, underlying, lambda *args: None, start_worker=False)
+    expiry = "2020-01-02"
+    try:
+        parent = queue.enqueue("NIFTY", "2020-01-01", expiry, True, True)["id"]
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='running' WHERE id=?", (parent,))
+        details = [{"expiry": expiry, "contract": contract, "reason": "test", "fields": "",
+                    "suspected": 0, "examples": "", "reference": "not checked", "state": status}
+                   for contract, status in [("FAILED", "failed"), ("RECOVERED", "retried"), ("EMPTY", "no data")]]
+        queue._report(parent, "contract candles", 0, {"retry_details": details})
+        for count, (contract, status) in enumerate(
+                [("FAILED", "failed"), ("RECOVERED", "failed"), ("RECOVERED", "success")], 1):
+            event = {"expiry": expiry, "contract": contract, "event_time": "2026-01-02T09:00:00+05:30",
+                     "api": "history", "range_from": "2020-01-01", "range_to": expiry}
+            event_id = queue._report(parent, "contract candles", count, {"contract_event_start": event}, "2026-01-02")
+            queue._report(parent, "contract candles", count, {"contract_event_finish": {
+                "id": event_id, "status": status, "code": "", "reason": "",
+            }})
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='failed' WHERE id=?", (parent,))
+        assert state(queue, parent)["failed_contract_calls"] == 2
+        assert state(queue, parent)["unresolved_contracts"] == 1
+        child = queue.retry_failed(parent)
+        assert child["retry_parent_id"] == parent
+        assert queue.retry_failed(parent)["id"] == child["id"]
+        normal = queue.enqueue("NIFTY", "2020-01-01", expiry, True, True)
+        assert normal["id"] != child["id"]
+        queue.control(normal["id"], "terminate")
+    finally:
+        queue.close()
+
+    seen = []
+
+    def runner(job, _store, _underlying, check, report):
+        check()
+        seen.extend(job["retry_targets"])
+        report("contract candles", 0, {"retry_details": [{**details[0], "state": "retried"}]})
+
+    reopened = DownloadQueue(root, underlying, runner)
+    try:
+        wait_for(lambda: state(reopened, child["id"])["state"] == "completed")
+        assert seen == [(expiry, "FAILED")]
+        assert state(reopened, parent)["unresolved_contracts"] == 0
+        assert reopened.retry_details(parent)["rows"][1]["state"] == "failed"
+        with pytest.raises(ValueError, match="No unresolved failed contracts"):
+            reopened.retry_failed(parent)
+    finally:
+        reopened.close()
+
+
+def test_retry_failure_stays_retryable_and_success_propagates_through_lineage(tmp_path):
+    queue = DownloadQueue(tmp_path / "store", tmp_path / "underlying", lambda *args: None, start_worker=False)
+    try:
+        parent = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+        detail = {"expiry": "2020-01-02", "contract": "FAILED", "reason": "test", "fields": "",
+                  "suspected": 0, "examples": "", "reference": "not checked", "state": "failed"}
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='running' WHERE id=?", (parent,))
+        queue._report(parent, "contract candles", 0, {"retry_details": [detail]})
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='failed' WHERE id=?", (parent,))
+        child = queue.retry_failed(parent)["id"]
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='failed' WHERE id=?", (child,))
+        grandchild = queue.retry_failed(child)["id"]
+        with pytest.raises(ValueError, match="already active"):
+            queue.retry_failed(parent)
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='running' WHERE id=?", (grandchild,))
+        queue._report(grandchild, "contract candles", 0, {"retry_details": [{**detail, "state": "retried"}]})
+        assert state(queue, child)["unresolved_contracts"] == 0
+        assert state(queue, parent)["unresolved_contracts"] == 0
+        assert queue.retry_details(parent)["rows"][0]["state"] == "failed"
+    finally:
+        queue.close()
+
+
+def test_retry_includes_interrupted_contract_only_when_its_latest_call_failed(tmp_path):
+    queue = DownloadQueue(tmp_path / "store", tmp_path / "underlying", lambda *args: None, start_worker=False)
+    try:
+        parent = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+        details = [{"expiry": "2020-01-02", "contract": contract, "reason": "test", "fields": "",
+                    "suspected": 0, "examples": "", "reference": "not checked", "state": "interrupted"}
+                   for contract in ("FAILED", "RECOVERED", "UNKNOWN")]
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='running' WHERE id=?", (parent,))
+        queue._report(parent, "contract candles", 0, {"retry_details": details})
+        for count, (contract, status) in enumerate(
+                [("FAILED", "failed"), ("RECOVERED", "failed"), ("RECOVERED", "success")], 1):
+            event = {"expiry": "2020-01-02", "contract": contract, "event_time": "2026-01-02T09:00:00+05:30",
+                     "api": "history", "range_from": "2020-01-01", "range_to": "2020-01-02"}
+            event_id = queue._report(parent, "contract candles", count, {"contract_event_start": event}, "2026-01-02")
+            queue._report(parent, "contract candles", count, {"contract_event_finish": {
+                "id": event_id, "status": status, "code": "", "reason": "",
+            }})
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='failed' WHERE id=?", (parent,))
+        assert state(queue, parent)["unresolved_contracts"] == 1
+        child = queue.retry_failed(parent)
+        assert state(queue, child["id"])["unresolved_contracts"] == 1
+        with queue._guard:
+            assert queue._unresolved_targets(queue._db.execute(
+                "SELECT * FROM jobs WHERE id=?", (child["id"],)).fetchone()) == [("2020-01-02", "FAILED")]
+    finally:
+        queue.close()
+
+
+def test_retry_success_resolves_the_same_contract_in_a_previous_sibling_job(tmp_path):
+    queue = DownloadQueue(tmp_path / "store", tmp_path / "underlying", lambda *args: None, start_worker=False)
+    try:
+        parent = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+        detail = {"expiry": "2020-01-02", "contract": "FAILED", "reason": "test", "fields": "",
+                  "suspected": 0, "examples": "", "reference": "not checked", "state": "failed"}
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='running' WHERE id=?", (parent,))
+        queue._report(parent, "contract candles", 0, {"retry_details": [detail]})
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='failed' WHERE id=?", (parent,))
+        first = queue.retry_failed(parent)["id"]
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='failed' WHERE id=?", (first,))
+        second = queue.retry_failed(parent)["id"]
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='running' WHERE id=?", (second,))
+        queue._report(second, "contract candles", 0, {"retry_details": [{**detail, "state": "retried"}]})
+        assert state(queue, first)["unresolved_contracts"] == 0
+        assert state(queue, parent)["unresolved_contracts"] == 0
+    finally:
+        queue.close()
+
+
+def test_retry_job_cannot_complete_without_recording_its_targets(tmp_path):
+    queue = DownloadQueue(tmp_path / "store", tmp_path / "underlying", lambda *args: None, start_worker=False)
+    try:
+        parent = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='running' WHERE id=?", (parent,))
+        queue._report(parent, "contract candles", 0, {"retry_details": [
+            {"expiry": "2020-01-02", "contract": "FAILED", "reason": "test", "fields": "",
+             "suspected": 0, "examples": "", "reference": "not checked", "state": "failed"}]})
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='failed' WHERE id=?", (parent,))
+        child = queue.retry_failed(parent)
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='running' WHERE id=?", (child["id"],))
+        queue._run_job(child)
+        assert state(queue, child["id"])["state"] == "failed"
+        assert state(queue, child["id"])["unresolved_contracts"] == 1
+    finally:
+        queue.close()
+
+
 def test_contract_events_are_persisted_filtered_and_sorted_across_pages(tmp_path):
     root = tmp_path / "store"
     queue = DownloadQueue(root, tmp_path / "underlying", lambda *args: None, start_worker=False)
@@ -247,6 +401,33 @@ def test_local_download_passes_retry_option_to_fetcher(tmp_path, monkeypatch):
     assert configurations[0].contract_history_days == 42
     assert (configurations[0].parallel_calls, configurations[0].max_calls_per_second,
             configurations[0].max_calls_per_minute) == (20, 10, 500)
+
+
+def test_local_download_passes_persisted_retry_targets_to_fetcher(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from local_runner import option_download
+
+    seen = []
+
+    class Auth:
+        def get_fyers_client(self):
+            return SimpleNamespace()
+
+    class Fetcher:
+        def __init__(self, client, **kwargs):
+            pass
+
+        def get_option_chain_data(self, config, *, retry_targets):
+            seen.append(retry_targets)
+            return SimpleNamespace(ok=True)
+
+    _patch_local_download(monkeypatch, Auth, Fetcher)
+    option_download.run_download(
+        {"symbol": "NIFTY", "start": "2020-01-01", "end": "2020-01-02",
+         "retry_targets": [("2020-01-02", "FIRST"), ("2020-01-02", "SECOND"), ("2020-01-09", "THIRD")]},
+        tmp_path / "store", tmp_path / "underlying", lambda: None, lambda *args: None,
+    )
+    assert seen == [{"2020-01-02": {"FIRST", "SECOND"}, "2020-01-09": {"THIRD"}}]
 
 
 @pytest.mark.parametrize("symbol", ["INDIAVIX", "NSE:INDIAVIX-INDEX"])
@@ -423,6 +604,45 @@ def test_local_download_records_each_contract_attempt_and_skipped_data(tmp_path,
                    and event["range_to"] == "2020-01-02" and event["event_time"].endswith("+05:30")
                    for event in attempts)
         assert state(queue, job)["calls"] == 2
+    finally:
+        queue.close()
+
+
+def test_local_download_records_discovery_call_failures_and_recovery(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from local_runner import option_download
+
+    class Auth:
+        def get_fyers_client(self):
+            replies = iter([{"s": "error", "code": 502}, {"s": "ok", "data": {}}])
+            return SimpleNamespace(expiry_dates=lambda data: next(replies))
+
+    class Fetcher:
+        def __init__(self, client, **kwargs):
+            self.client = client
+
+        def get_option_chain_data(self, config):
+            self.client.expiry_dates({"range_from": "2020-01-01", "range_to": "2020-01-02"})
+            self.client.expiry_dates({"range_from": "2020-01-01", "range_to": "2020-01-02"})
+            return SimpleNamespace(ok=True)
+
+    _patch_local_download(monkeypatch, Auth, Fetcher)
+    queue = DownloadQueue(tmp_path / "store", tmp_path / "underlying", lambda *args: None, start_worker=False)
+    try:
+        job = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+        with queue._guard, queue._db:
+            queue._db.execute("UPDATE jobs SET state='running' WHERE id=?", (job,))
+        option_download.run_download(
+            {"symbol": "NIFTY", "start": "2020-01-01", "end": "2020-01-02"},
+            tmp_path / "store", tmp_path / "underlying", lambda: None,
+            lambda phase, calls, detail=None, call_date=None: queue._report(job, phase, calls, detail, call_date),
+        )
+        events = sorted(queue.contract_events(job)["rows"], key=lambda row: row["id"])
+        assert [(event["api"], event["status"], event["save_check"]) for event in events] == [
+            ("expiry_dates", "failed", "not applicable"), ("expiry_dates", "success", "not applicable")]
+        assert state(queue, job)["failed_api_calls"] == 1
+        assert state(queue, job)["failed_contract_calls"] == 0
+        assert state(queue, job)["unrecorded_option_calls"] == 0
     finally:
         queue.close()
 
@@ -644,11 +864,15 @@ def test_local_download_records_calls_only_after_shared_wait(tmp_path, monkeypat
     _patch_local_download(monkeypatch, Auth, Fetcher)
     monkeypatch.setattr(option_download, "_broker_call_date", lambda: "2026-01-02" if now[0] >= 1 else "2026-01-01")
 
+    def report(phase, calls, detail=None, call_date=None):
+        if call_date:
+            reports.append((calls, call_date))
+            return calls
+
     def run():
         option_download.run_download(
             {"symbol": "NIFTY", "start": "2020-01-01", "end": "2020-01-02", "calls": 3},
-            tmp_path / "store", tmp_path / "underlying", check,
-            lambda phase, calls, detail=None, call_date=None: reports.append((calls, call_date)),
+            tmp_path / "store", tmp_path / "underlying", check, report,
         )
 
     if cancel_wait:
@@ -705,10 +929,15 @@ def test_local_download_counts_parallel_failed_attempts_and_retries(tmp_path, mo
         monkeypatch, Auth, Fetcher, parallel_calls=4, max_calls_per_second=20, max_calls_per_minute=20,
     )
     monkeypatch.setattr(option_download, "_broker_call_date", lambda: "2026-01-02")
+
+    def report(phase, calls, detail=None, call_date=None):
+        if call_date:
+            reports.append((calls, call_date))
+            return calls
+
     option_download.run_download(
         {"symbol": "NIFTY", "start": "2020-01-01", "end": "2020-01-02"},
-        tmp_path / "store", tmp_path / "underlying", lambda: None,
-        lambda phase, calls, detail=None, call_date=None: reports.append((calls, call_date)),
+        tmp_path / "store", tmp_path / "underlying", lambda: None, report,
     )
     assert reports == [(count, "2026-01-02") for count in range(1, 10)]
     assert sorted(attempts) == [(0, False), (0, True)] + [(index, False) for index in range(1, 8)]
@@ -797,11 +1026,16 @@ def test_local_download_counts_failed_broker_attempts_on_their_execution_dates(t
     monkeypatch.setattr(run_local, "BrokerAuth", Auth)
     monkeypatch.setattr(option_download, "HistoryOptionDataFetcher", Fetcher)
     monkeypatch.setattr(option_download, "_broker_call_date", lambda: next(days))
+
+    def report(phase, calls, detail=None, call_date=None):
+        if call_date:
+            reports.append((calls, call_date))
+            return calls
+
     with pytest.raises(OSError, match="broker unavailable"):
         option_download.run_download(
             {"symbol": "NIFTY", "start": "2020-01-01", "end": "2020-01-02", "calls": 3},
-            tmp_path / "store", tmp_path / "underlying", lambda: None,
-            lambda phase, calls, detail=None, call_date=None: reports.append((calls, call_date)),
+            tmp_path / "store", tmp_path / "underlying", lambda: None, report,
         )
     assert reports == [(4, "2026-12-26"), (5, "2026-12-27")]
 

@@ -642,6 +642,15 @@ API, requested range, response status and reason. Filter and sort across all pag
 without recorded timestamps appear as `not recorded`; they cannot be reconstructed. **Missing-data details** retains
 the missing fields, suspected counts and examples, reference availability, and processing status. Its header filters
 and sorting also apply across all pages.
+
+The queue shows failed option API attempts, including attempts that succeeded on a later retry, and unresolved failed
+contracts separately. Select a job ID to view its details. For a finished job, **Retry failed** creates a linked job
+targeting only the unresolved contracts; it does not rerun discovery or underlying downloads. The original job's
+details remain unchanged. Targets and their progress survive pauses and restarts, and a successful retry removes the
+contract from the unresolved count for its earlier jobs. Discovery and underlying failures need a new download.
+Option API discovery outcomes are recorded for new attempts only. Counts with missing or interrupted outcomes are shown as a minimum;
+underlying and index-history API calls are not counted.
+
 **After download check** compares returned non-null candle values and timestamps with the saved file. For options, it
 also reports whether the saved rows for all returned timestamps have all, some, or none of the five Greek fields
 (implied volatility, delta, gamma, theta, and vega). Zero is a valid value. It includes values preserved from earlier
@@ -738,6 +747,24 @@ processed, total, and failed contract counts. Counts include futures and no-data
 running expiry show progress alongside the saved-data status. After an availability check, the table refreshes from
 local files during downloads and when jobs stop, without repeating expiry discovery. Queueing a download without an
 availability check starts a local-only check; use **Check availability** to discover missing expiries.
+
+Local HTTP diagnostics are appended to `logs/http_requests.log` under the local results directory.
+Each request has a `status=started` line and an outcome line with the same `request_id`.
+`admission_ms` measures shared Fyers slot admission, including rate/concurrency waits and call reporting;
+`ms` measures HTTP execution separately. `admission_ms=not-tracked` means the request has no shared Fyers slot.
+Outcome lines distinguish connect, read, TLS, proxy and connection failures by exception type. Responses record
+the HTTP status, broker `s/code/message`, response size, time to response headers, and numeric `Retry-After`.
+HTTP failures (status 400 or higher) and broker JSON errors (`s=error`, including HTTP 200) also save their full
+response body in `logs/http_responses/<request_id>.body`. The outcome line links the file with `response_file`
+and indicates whether credentials were redacted with `response_redacted`. Body bytes, including non-JSON errors,
+are preserved without truncation except for credential redaction; these are Requests-decoded bodies, not raw wire data.
+Successful candle responses are not duplicated. A timeout without a completed response has no body to save.
+Streaming requests are not consumed and report `response_file=not-captured` on HTTP failure.
+Save errors are reported in the application log and as `response_file=save-failed`, without changing the HTTP outcome.
+Request headers, request bodies and raw exception text are not logged.
+These measurements locate the failure stage, but cannot prove whether a read timeout originates
+at Fyers or along the network path. Existing logs are unchanged; restart after active work finishes to load this code.
+
 The queue also shows each job's calls by execution date and totals across all jobs, using Asia/Kolkata time.
 The dates are when calls were attempted, not the historical trading dates being downloaded. After a rate-limit slot
 is granted, calls are recorded immediately before the four option-history broker methods (`expiry_dates`,

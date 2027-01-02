@@ -14,6 +14,19 @@ test("actions depend on the job state", () => {
   assert.deepEqual(JobView.actions("completed"), []);
 });
 
+test("finished jobs expose recorded failures and retry only unresolved contracts", () => {
+  const row = JobView.queueRow(job({ state: "failed", failed_api_calls: 5, unresolved_contracts: 2,
+    retry_parent_id: 17 }));
+  assert.equal(row.failedCalls, "5");
+  assert.equal(row.unresolved, 2);
+  assert.equal(row.parentJob, 17);
+  assert.deepEqual(row.actions, ["retry-failed"]);
+  assert.deepEqual(JobView.queueRow(job({ state: "failed", unresolved_contracts: 0 })).actions, []);
+  assert.deepEqual(JobView.queueRow(job({ state: "running", unresolved_contracts: 2 })).actions, ["pause", "terminate"]);
+  assert.equal(JobView.queueRow(job({ failed_api_calls: 5, unrecorded_option_calls: 2 })).failedCalls, "At least 5");
+  assert.equal(JobView.queueRow(job({ failed_api_calls: 5, unknown_option_outcomes: 1 })).failedCalls, "At least 5");
+});
+
 test("queue submission reports existing job states without promising a new download", () => {
   assert.equal(JobView.queueMessage(job({ state: "queued" })), "Download queued.");
   assert.match(JobView.queueMessage(job({ state: "running" })), /already running/i);

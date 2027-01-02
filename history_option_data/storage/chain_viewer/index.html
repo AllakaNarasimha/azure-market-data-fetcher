@@ -98,6 +98,7 @@
     </section>
     <section class="download-section" aria-labelledby="download-queue-title">
     <h3 id="download-queue-title">Download queue</h3>
+    <p>Failed option API calls include attempts that later succeeded. Underlying and index history calls are not counted. Older jobs may have incomplete call details. Retry failed creates a linked job for unresolved contracts only; other failures require a new download.</p>
     <div id="jobs" class="download-table" role="region" aria-label="Download queue">
       <table id="jobs-table"></table>
     </div>
@@ -114,7 +115,7 @@
     </section>
     <section class="download-section" aria-labelledby="contract-details-title">
     <h3 id="contract-details-title">Contract download details</h3>
-    <p>Each row records a broker attempt or a skipped contract. Times are in India time. Earlier jobs may show details without a recorded call time.</p>
+    <p>Each row records an option API attempt or a skipped contract. Times are in India time. Earlier jobs may show details without a recorded call time; discovery failures may not have been recorded.</p>
     <label>Job <select id="retry-job" aria-label="Job for contract details"></select></label>
     <p id="contract-events-message" role="status" aria-live="polite"></p>
     <div class="download-table" role="region" aria-label="Contract activity">

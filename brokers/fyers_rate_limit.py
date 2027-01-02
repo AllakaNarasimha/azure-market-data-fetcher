@@ -19,6 +19,10 @@ from utils.sqlite_schema import ensure_column
 _local = threading.local()
 
 
+def request_diagnostics() -> dict:
+    return getattr(_local, "request_diagnostics", {})
+
+
 def rate_limit_directory() -> Path:
     root = Path(os.environ["LOCALAPPDATA"]) if os.name == "nt" and "LOCALAPPDATA" in os.environ else Path.home() / ".cache"
     return root / "azure-market-data-fetcher"
@@ -111,19 +115,26 @@ class SharedCallRateLimiter:
     def slot(self, before_call=None):
         self._directory.mkdir(parents=True, exist_ok=True)
         path = self._directory / "fyers-calls.sqlite3"
+        started = self._clock()
         while True:
             _check()
             wait, lease = self._try_reserve(path)
             if lease is not None:
                 break
             self._sleep(min(wait, self.BUSY_WAIT))
+        previous = request_diagnostics()
         try:
             _check()
             if before_call is not None:
                 before_call()
             self._start(path, lease)
+            _local.request_diagnostics = {
+                "request_id": lease.path.name,
+                "admission_ms": max(0, int((self._clock() - started) * 1000)),
+            }
             yield
         finally:
+            _local.request_diagnostics = previous
             self._finish(path, lease)
 
     def acquire(self, before_call=None) -> None:
@@ -230,11 +241,24 @@ class SharedFyersClient:
         self._limiter = limiter or SharedCallRateLimiter()
 
     def call_with_callback(self, name, data, before_call):
-        return self._invoke(getattr(self._client, name), (data,), {}, before_call)
+        return self._invoke(getattr(self._client, name), (data,), {}, before_call,
+                            capture_timeout=name == "fno_historical_data")
 
-    def _invoke(self, method, args, kwargs, before_call=None):
+    def _invoke(self, method, args, kwargs, before_call=None, *, capture_timeout=False):
         with self._limiter.slot(before_call=before_call):
-            return method(*args, **kwargs)
+            if not capture_timeout:
+                return method(*args, **kwargs)
+            # The SDK hides request timeouts behind a generic error.
+            previous = getattr(_local, "request_timeout", None)
+            _local.request_timeout = None
+            try:
+                response = method(*args, **kwargs)
+                timeout = _local.request_timeout
+            finally:
+                _local.request_timeout = previous
+            if timeout and isinstance(response, dict) and response.get("s") == "error":
+                return {**response, "message": f"Fyers request timeout ({timeout})", "_request_timeout": True}
+            return response
 
     def __getattr__(self, name):
         attribute = getattr(self._client, name)
@@ -243,7 +267,7 @@ class SharedFyersClient:
 
         @wraps(attribute)
         def limited(*args, **kwargs):
-            return self._invoke(attribute, args, kwargs)
+            return self._invoke(attribute, args, kwargs, capture_timeout=name == "fno_historical_data")
 
         return limited
 
@@ -253,7 +277,11 @@ class FyersTimeoutSession(requests.Session):
         if kwargs.get("timeout") is None:
             settings = load_download_settings()
             kwargs["timeout"] = (settings["connect_timeout_seconds"], settings["read_timeout_seconds"])
-        return super().request(method, url, **kwargs)
+        try:
+            return super().request(method, url, **kwargs)
+        except requests.Timeout as error:
+            _local.request_timeout = type(error).__name__
+            raise
 
 
 class SharedFyersSession(FyersTimeoutSession):

@@ -34,7 +34,7 @@ function actionButtons(row, onAction) {
   row.actions.forEach(action => {
     const button = document.createElement("button");
     button.type = "button";
-    button.textContent = action[0].toUpperCase() + action.slice(1);
+    button.textContent = action === "retry-failed" ? "Retry failed" : action[0].toUpperCase() + action.slice(1);
     button.setAttribute("aria-label", `${button.textContent} ${row.queueSymbol} job ${row.queueId}`);
     button.dataset.focusKey = `${row.queueId}:${action}`;
     button.onclick = () => onAction(row.queueId, action);
@@ -43,9 +43,18 @@ function actionButtons(row, onAction) {
   return actions;
 }
 
-function jobColumns(onAction) {
+function jobColumns(onAction, onSelect) {
   return [
-    column("queueId", "ID"),
+    column("queueId", "ID", { formatter: (value, row) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = String(value);
+      button.setAttribute("aria-label", `Show details for ${row.queueSymbol} job ${value}`);
+      button.dataset.focusKey = `${value}:details`;
+      button.onclick = () => onSelect(row.queueId);
+      return button;
+    } }),
+    column("parentJob", "Parent job"),
     column("queueSymbol", "Symbol"),
     column("dates", "Trading dates"),
     column("retry", "Retry missing data"),
@@ -55,16 +64,18 @@ function jobColumns(onAction) {
     column("progress", "Expiry progress"),
     column("calls", "Broker calls"),
     column("dailyCalls", "Calls by date (IST)"),
+    column("failedCalls", "Failed option API calls"),
+    column("unresolved", "Unresolved contracts"),
     column("error", "Error"),
     column("actionLabels", "Actions", { sortable: false, searchFormatter: false, formatter: (_, row) => actionButtons(row, onAction) }),
   ];
 }
 
 // Each returned function takes the rows to show. `onAction(jobId, action)` runs when a queue button is pressed.
-export function createDownloadTables(onAction) {
+export function createDownloadTables(onAction, onSelect = () => {}) {
   const tables = {
     availability: new DataTable({ id: "availability-table", columns: AVAILABILITY_COLUMNS }),
-    jobs: new DataTable({ id: "jobs-table", columns: jobColumns(onAction) }),
+    jobs: new DataTable({ id: "jobs-table", columns: jobColumns(onAction, onSelect) }),
     brokerCalls: new DataTable({ id: "broker-calls-table", columns: BROKER_CALL_COLUMNS, rowStyle: brokerCallRowStyle }),
   };
   return {

@@ -945,6 +945,109 @@ def test_expired_history_gateway_retry_wait_can_be_interrupted():
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize(
+    ("failure", "failures", "expected_attempts", "expected_status"),
+    [
+        ("timeout", 1, 2, "ok"),
+        ("timeout", 3, 3, "error"),
+        ("ssl", 1, 1, "error"),
+    ],
+)
+def test_expired_history_retries_only_identified_sdk_timeouts(
+    tmp_path, monkeypatch, failure, failures, expected_attempts, expected_status,
+):
+    import requests
+    from brokers.fyers_rate_limit import FyersTimeoutSession
+
+    settings(tmp_path, max_calls_per_second=100, max_calls_per_minute=100)
+    calls = []
+    clock = Clock()
+
+    def request(session, method, url, **kwargs):
+        calls.append(url)
+        if len(calls) <= failures:
+            if failure == "timeout":
+                raise requests.ReadTimeout("broker timed out")
+            raise requests.exceptions.SSLError("certificate error")
+        return object()
+
+    monkeypatch.setattr(requests.Session, "request", request)
+
+    class Broker:
+        def __init__(self):
+            self.session = FyersTimeoutSession()
+
+        def fno_historical_data(self, data):
+            try:
+                self.session.get("https://example.invalid/history")
+            except requests.RequestException:
+                return {"s": "error", "code": -99, "message": "Bad request"}
+            return {"s": "ok", "candles": [1]}
+
+    broker = Broker()
+    shared = SharedFyersClient(broker, SharedCallRateLimiter(tmp_path, clock.read, clock.sleep))
+    admissions = []
+    reported = SimpleNamespace(fno_historical_data=lambda data: shared.call_with_callback(
+        "fno_historical_data", data, lambda: admissions.append(True),
+    ))
+    config = HistoryOptionDataConfig(
+        symbols=("NIFTY",), max_calls_per_second=None, max_calls_per_minute=None, call_interval_seconds=0,
+    )
+    try:
+        result = RateLimitedFyersClient(reported, config, sleep=clock.sleep).fno_historical_data({"symbol": "TEST"})
+    finally:
+        broker.session.close()
+
+    assert result["s"] == expected_status
+    assert len(calls) == expected_attempts
+    assert len(admissions) == expected_attempts
+    assert clock.now == {1: 0, 2: 1, 3: 3}[expected_attempts]
+    if failure == "timeout" and expected_status == "error":
+        assert "timeout" in result["message"].lower()
+    with sqlite3.connect(tmp_path / "fyers-calls.sqlite3") as db:
+        assert db.execute("SELECT COUNT(*) FROM calls").fetchone()[0] == expected_attempts
+
+
+def test_sdk_timeout_classification_is_isolated_across_concurrent_calls(tmp_path, monkeypatch):
+    import requests
+    from brokers.fyers_rate_limit import FyersTimeoutSession
+
+    settings(tmp_path, max_calls_per_second=100, max_calls_per_minute=100)
+    barrier = threading.Barrier(2)
+
+    def request(session, method, url, **kwargs):
+        barrier.wait(timeout=5)
+        if url.endswith("/timeout"):
+            raise requests.ReadTimeout("broker timed out")
+        raise requests.exceptions.SSLError("certificate error")
+
+    monkeypatch.setattr(requests.Session, "request", request)
+
+    class Broker:
+        def __init__(self):
+            self.session = FyersTimeoutSession()
+
+        def fno_historical_data(self, data):
+            try:
+                self.session.get("https://example.invalid/" + data["kind"])
+            except requests.RequestException:
+                return {"s": "error", "code": -99, "message": "Bad request"}
+
+    broker = Broker()
+    shared = SharedFyersClient(broker, SharedCallRateLimiter(tmp_path))
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            timeout = pool.submit(shared.fno_historical_data, {"kind": "timeout"})
+            ssl = pool.submit(shared.fno_historical_data, {"kind": "ssl"})
+            timeout_result, ssl_result = timeout.result(timeout=10), ssl.result(timeout=10)
+    finally:
+        broker.session.close()
+
+    assert timeout_result["_request_timeout"] is True
+    assert "timeout" in timeout_result["message"].lower()
+    assert ssl_result == {"s": "error", "code": -99, "message": "Bad request"}
+
+
 def test_underlying_history_windows_use_shared_slots(tmp_path):
     from brokers.broker_data_manager import FyersDataManager
 

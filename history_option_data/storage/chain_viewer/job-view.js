@@ -46,13 +46,19 @@ export class JobView {
 
   static queueRow(job) {
     const historyOnly = isHistoryOnlySymbol(job.symbol);
+    const actions = [...JobView.actions(job.state)];
+    if (FINISHED_STATES.includes(job.state) && job.unresolved_contracts > 0) actions.push("retry-failed");
     return { queueId: job.id, queueSymbol: job.symbol, dates: JobView.#dates(job),
+      parentJob: job.retry_parent_id ?? "-",
       retry: historyOnly ? "Not applicable" : job.retry_missing_greeks ? "Yes" : "No",
       forceRetry: historyOnly ? "Not applicable" : job.force_retry_missing_greeks ? "Yes" : "No",
       queueState: job.state, phase: job.phase, progress: JobView.progress(job),
       calls: historyOnly ? "Not counted" : job.calls,
       dailyCalls: historyOnly ? "Not counted" : JobView.dailyCalls(job),
-      error: job.error || "-", actions: JobView.actions(job.state) };
+      failedCalls: historyOnly ? "Not recorded" : job.failed_api_calls == null ? "Unavailable; restart viewer"
+        : `${job.unrecorded_option_calls || job.unknown_option_outcomes ? "At least " : ""}${job.failed_api_calls}`,
+      unresolved: historyOnly ? "Not applicable" : job.unresolved_contracts ?? "Unavailable; restart viewer",
+      error: job.error || "-", actions };
   }
 
   // `available` is false when any job comes from a viewer that does not report calls by date.

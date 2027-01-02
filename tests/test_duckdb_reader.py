@@ -1297,6 +1297,43 @@ def test_retry_details_route_serves_only_requested_job_and_validates_pages(reade
         api.close()
 
 
+def test_retry_failed_route_creates_a_linked_job_and_rejects_empty_targets(reader, store, tmp_path):
+    api = ChainApi(reader, OptionChainView(reader), store)
+    queue = DownloadQueue(store.root, tmp_path / "queue-underlying", lambda *args: None, start_worker=False)
+    api.queue = queue
+    job = queue.enqueue("NIFTY", "2020-01-01", "2020-01-02")["id"]
+    with queue._guard, queue._db:
+        queue._db.execute("UPDATE jobs SET state='running' WHERE id=?", (job,))
+    queue._report(job, "contract candles", 0, {"retry_details": [{
+        "expiry": "2020-01-02", "contract": "TESTCE", "reason": "Failed", "fields": "",
+        "suspected": 0, "examples": "", "reference": "not checked", "state": "failed"}]})
+    with queue._guard, queue._db:
+        queue._db.execute("UPDATE jobs SET state='failed' WHERE id=?", (job,))
+    server = HTTPServer(("127.0.0.1", 0), make_handler(api))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    try:
+        def retry(job_id):
+            return urllib.request.Request(f"{base}/api/jobs/{job_id}/retry-failed", data=b"{}",
+                                          headers={"Content-Type": "application/json", "Origin": base})
+
+        with urllib.request.urlopen(retry(job), timeout=2) as response:
+            child = json.load(response)
+        assert child["retry_parent_id"] == job
+        with urllib.request.urlopen(retry(job), timeout=2) as response:
+            assert json.load(response)["id"] == child["id"]
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(retry(999999), timeout=2)
+        assert error.value.code == 400
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+        queue.close()
+        api.close()
+
+
 def test_queue_changes_refresh_cached_candles_and_discover_new_symbols(reader, store, tmp_path):
     api = ChainApi(reader, OptionChainView(reader), store)
     queue = DownloadQueue(store.root, tmp_path / "queue-underlying", lambda *args: None, start_worker=False)

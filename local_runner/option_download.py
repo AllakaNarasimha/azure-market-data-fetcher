@@ -30,6 +30,8 @@ def run_download(job: dict, store: Path, underlying: Path, check: Callable, repo
     from history_option_data.storage.lot_size import index_spot_to_underlying
 
     check()
+    if "retry_targets" in job and not job["retry_targets"]:
+        return
     with _environment_lock:
         run_local._init_local_env(change_directory=False)
     check()
@@ -101,19 +103,19 @@ def run_download(job: dict, store: Path, underlying: Path, check: Callable, repo
 
             def before_call():
                 nonlocal event_id
-                event = None
+                expiry = ""
                 if contract:
                     with guard:
                         expiry = contract_expiries.get(contract)
                     if expiry is None:
                         raise RuntimeError(f"No expiry recorded for contract {contract}")
-                    event = {"expiry": expiry, "contract": contract, "api": name,
-                             "event_time": datetime.now(INDIA_TIME).isoformat(timespec="seconds"),
-                             "range_from": str(data.get("range_from", "")),
-                             "range_to": str(data.get("range_to", ""))}
+                event = {"expiry": expiry, "contract": contract or "", "api": name,
+                         "event_time": datetime.now(INDIA_TIME).isoformat(timespec="seconds"),
+                         "range_from": str(data.get("range_from", "")),
+                         "range_to": str(data.get("range_to", ""))}
                 event_id = record_attempt(event)
-                if event is not None and event_id is None:
-                    raise RuntimeError("Contract attempt was not recorded")
+                if event_id is None:
+                    raise RuntimeError("Broker attempt was not recorded")
 
             def finish(status, code="", reason=""):
                 if event_id is not None:
@@ -133,7 +135,8 @@ def run_download(job: dict, store: Path, underlying: Path, check: Callable, repo
                 except Exception as error:
                     finish("failed", reason=type(error).__name__)
                     raise
-                finish("success" if status == "ok" and response.get("candles") else
+                finish("success" if status == "ok" and (name not in ("history", "fno_historical_data")
+                                                         or response.get("candles")) else
                        "no data" if status in ("no_data", "ok") else "failed",
                        str(response.get("code", "")), str(response.get("message", ""))[:256])
                 return response
@@ -184,7 +187,13 @@ def run_download(job: dict, store: Path, underlying: Path, check: Callable, repo
         on_retry=set_retry_details, on_save_check=set_save_check,
         reference=lambda symbol, first, last: underlying_timestamps(underlying, symbol, first, last),
     )
-    result = fetcher.get_option_chain_data(config)
+    if "retry_targets" in job:
+        targets: dict[str, set[str]] = {}
+        for expiry, contract in job["retry_targets"]:
+            targets.setdefault(expiry, set()).add(contract)
+        result = fetcher.get_option_chain_data(config, retry_targets=targets)
+    else:
+        result = fetcher.get_option_chain_data(config)
     check()
     if not result.ok:
         raise RuntimeError(f"Download stages failed: {result.summary()}")

@@ -124,6 +124,71 @@ def test_trading_range_fetches_expiries_after_the_selected_day_and_reuses_histor
     assert len(api.calls) == before
 
 
+def test_targeted_retry_calls_only_saved_failed_contracts_without_discovery(tmp_path):
+    store = OptionDataStore(tmp_path)
+    store.save_contracts(SYMBOL, "2026-12-08", {"futures": [], "options": ["NSE:A", "NSE:B"]})
+    store.save_contracts(SYMBOL, "2026-12-09", {"futures": [], "options": ["NSE:OTHER"]})
+    api = FakeFyers()
+    details = []
+    fetcher = HistoryOptionDataFetcher(api, sleep=lambda _: None, today=lambda: TODAY,
+                                       on_retry=lambda _, entries: details.extend(entries))
+    config = make_config(tmp_path, trading_from="2026-12-01", trading_to="2026-12-02",
+                         retry_missing_greeks=True, force_retry_missing_greeks=True)
+    result = fetcher.get_option_chain_data(config, retry_targets={"2026-12-08": {"NSE:A"}})
+    assert result.ok
+    assert api.calls == [("candles", "NSE:A")]
+    assert {item["contract"] for item in details} == {"NSE:A"}
+    assert details[-1]["state"] == "retried"
+
+
+@pytest.mark.parametrize("targets", [
+    {"2026-12-08": {"NSE:MISSING"}},
+    {"2026-12-09": {"NSE:A"}},
+])
+def test_targeted_retry_fails_when_saved_contract_list_or_target_is_missing(tmp_path, targets):
+    store = OptionDataStore(tmp_path)
+    store.save_contracts(SYMBOL, "2026-12-08", {"futures": [], "options": ["NSE:A"]})
+    api = FakeFyers()
+    config = make_config(tmp_path, trading_from="2026-12-01", trading_to="2026-12-02")
+    assert not make_fetcher(api).get_option_chain_data(config, retry_targets=targets).ok
+    assert api.calls == []
+
+
+@pytest.mark.parametrize("retry_greeks", [False, True])
+def test_targeted_retry_active_contract_preserves_greek_retry_setting(tmp_path, retry_greeks):
+    expiry, contract = "2026-12-20", "NSE:TESTCE"
+    store = OptionDataStore(tmp_path)
+    store.save_contracts(SYMBOL, expiry, {"futures": [], "options": [contract, "NSE:OTHERCE"]})
+    columns = CANDLES["columns"] + ["implied_volatility", "delta", "gamma", "theta", "vega"]
+    store.save_candles(SYMBOL, expiry, contract, {
+        "columns": columns, "candles": [row + [None] * 5 for row in CANDLES["candles"]],
+    })
+    saved = store.expiry_manifest(SYMBOL, expiry, "2026-12-01", "2026-12-01")
+    saved.record(contract, manifest.OK)
+    saved.save()
+    calls = []
+
+    class Source:
+        def history(self, request):
+            calls.append(("history", request["symbol"]))
+            return CANDLES
+
+        def fno_historical_data(self, request):
+            calls.append(("fno", request["symbol"]))
+            return {"s": "ok", "columns": columns,
+                    "candles": [row + [14, 0.5, 0.01, -1, 2] for row in CANDLES["candles"]]}
+
+    config = make_config(tmp_path, trading_from="2026-12-01", trading_to="2026-12-01",
+                         retry_missing_greeks=retry_greeks, force_retry_missing_greeks=retry_greeks,
+                         enable_non_expired_expiries=False)
+    fetcher = HistoryOptionDataFetcher(Source(), sleep=lambda _: None, today=lambda: TODAY)
+    assert fetcher.get_option_chain_data(config, retry_targets={expiry: {contract}}).ok
+    assert calls and all(symbol == contract for _, symbol in calls)
+    assert calls[-1] == ("fno" if retry_greeks else "history", contract)
+    frame = pd.read_parquet(store.history_folder(SYMBOL, expiry) / layout.candle_file_name(contract))
+    assert frame["delta"].notna().all() == retry_greeks
+
+
 @pytest.mark.parametrize("stale_active_list", [False, True])
 def test_disabled_active_expiries_produce_an_empty_successful_plan(tmp_path, stale_active_list):
     class NoExpired(FakeFyers):

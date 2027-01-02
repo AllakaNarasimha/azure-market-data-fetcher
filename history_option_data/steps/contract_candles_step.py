@@ -47,6 +47,7 @@ class ContractCandlesStep(PerSymbolStep):
         reference: ReferenceCallback = lambda *_: None,
         on_phase: Callable[[str], None] = lambda _: None,
         on_save_check: SaveCheckCallback = lambda *_: None,
+        retry_targets: dict[str, set[str]] | None = None,
     ):
         self._api, self._store, self._config = api, store, config
         self._today = today or date.today()
@@ -59,6 +60,7 @@ class ContractCandlesStep(PerSymbolStep):
         self._reference = reference
         self._on_phase = on_phase
         self._on_save_check = on_save_check
+        self._retry_targets = retry_targets
         self._planned: set[str] = set()
         self._attempted: set[tuple[str, str]] = set()  # so a batch loop never revisits an expiry (e.g. when no_data is retried)
         self._greek_retries: dict[tuple[str, str], set[str]] = {}
@@ -79,6 +81,11 @@ class ContractCandlesStep(PerSymbolStep):
 
     def _expiries_in_scope(self, symbol: str) -> list[str]:
         expiries = self._store.expiries_with_contracts(symbol)
+        if self._retry_targets is not None:
+            missing = set(self._retry_targets) - set(expiries)
+            if missing:
+                raise RuntimeError(f"Contract lists missing for retry expiries: {', '.join(sorted(missing))}")
+            return sorted(self._retry_targets)
         discovery = self._store.load_expiry_dates(symbol)
         if not expiries:
             if discovery is None:
@@ -97,7 +104,7 @@ class ContractCandlesStep(PerSymbolStep):
         pending, plan = [], []
         for expiry in self._expiries_in_scope(symbol):
             start, end = self._history_range(expiry)
-            names = self._store.load_contract_names(symbol, expiry)
+            names = self._contract_names(symbol, expiry)
             manifest = self._manifest(symbol, expiry, start, end)
             contracts = self._select_contracts(symbol, expiry, names, manifest, start, end)
             processed = len(names) - len(contracts)
@@ -119,6 +126,16 @@ class ContractCandlesStep(PerSymbolStep):
     def _manifest(self, symbol: str, expiry: str, start: str, end: str) -> ExpiryManifest:
         return self._store.expiry_manifest(
             symbol, expiry, start, end, self._config.retry_no_data or self._config.force_retry_missing_greeks)
+
+    def _contract_names(self, symbol: str, expiry: str) -> list[str]:
+        names = self._store.load_contract_names(symbol, expiry)
+        if self._retry_targets is None:
+            return names
+        targets = self._retry_targets[expiry]
+        missing = targets - set(names)
+        if missing:
+            raise RuntimeError(f"Retry contracts missing from {expiry}: {', '.join(sorted(missing))}")
+        return [name for name in names if name in targets]
 
     def _retry_window(self, expiry: str, start: str, end: str) -> tuple[str, str]:
         if self._config.trading_range is None:
@@ -154,7 +171,7 @@ class ContractCandlesStep(PerSymbolStep):
         for name in names:
             self._check()
             entry = manifest.contracts.get(name)
-            if entry and entry["status"] == NO_DATA and manifest.is_done(name):
+            if self._retry_targets is None and entry and entry["status"] == NO_DATA and manifest.is_done(name):
                 details.append({"expiry": expiry, "contract": name, "reason": "Broker previously returned no data",
                                 "fields": "", "suspected": 0, "examples": "", "reference": "not checked",
                                 "state": "skipped", "skipped_at": datetime.now(INDIA_TIME).isoformat(timespec="seconds")})
@@ -172,7 +189,9 @@ class ContractCandlesStep(PerSymbolStep):
                 if all(mask & ~GREEK_BITS == 0 for mask in gaps.values()):
                     unchanged = greek and manifest.greek_retry_fingerprint(name, first, last) == greek
             done = manifest.is_done(name)
-            if self._config.retry_missing_greeks:
+            if self._retry_targets is not None:
+                selected = True
+            elif self._config.retry_missing_greeks:
                 needs_retry = bool((gaps and (self._config.force_retry_missing_greeks or not unchanged)) or
                                    (no_rows and self._config.force_retry_missing_greeks))
                 selected = not done or needs_retry
@@ -180,7 +199,8 @@ class ContractCandlesStep(PerSymbolStep):
                 selected = not done
             if selected:
                 pending.add(name)
-            if selected and done and entry and entry["status"] == OK and file_exists and (gaps or no_rows):
+            if selected and done and entry and entry["status"] == OK and file_exists and (
+                    gaps or no_rows or self._retry_targets is not None):
                 retries.add(name)
             mask = 0
             for value in gaps.values():
@@ -212,7 +232,7 @@ class ContractCandlesStep(PerSymbolStep):
 
     def _download_expiry(self, symbol: str, expiry: str) -> int:
         """Download pending contracts of one expiry and return the number that failed."""
-        names = self._store.load_contract_names(symbol, expiry)
+        names = self._contract_names(symbol, expiry)
         start, end = self._history_range(expiry)
         self._attempted.add((symbol, expiry))
         manifest = self._manifest(symbol, expiry, start, end)
@@ -290,14 +310,15 @@ class ContractCandlesStep(PerSymbolStep):
         option = contract.endswith(OPTION_SUFFIXES)
         greek_before = self._store.greek_gap_masks(symbol, expiry, contract, first, last) if retry and option else {}
         active = expiry >= self._today.isoformat()
-        retry_active = active and bool(greek_before)
+        retry_active = active and self._config.retry_missing_greeks and bool(greek_before)
         history_first = active and retry and option and (
-            not before or any(mask & ~GREEK_BITS for mask in before.values()))
+            not self._config.retry_missing_greeks or not before or any(mask & ~GREEK_BITS for mask in before.values()))
         if history_first:
             contract, outcome, response = self._download_and_check(symbol, expiry, contract, start, end)
             if outcome is None:
                 return contract, None, None, None
-            retry_active = bool(self._store.greek_gap_masks(symbol, expiry, contract, first, last))
+            retry_active = self._config.retry_missing_greeks and bool(
+                self._store.greek_gap_masks(symbol, expiry, contract, first, last))
         if not history_first or retry_active:
             contract, outcome, response = self._download_and_check(
                 symbol, expiry, contract, start, end, retry_active=retry_active)

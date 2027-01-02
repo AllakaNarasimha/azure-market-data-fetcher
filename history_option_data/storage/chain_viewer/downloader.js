@@ -51,8 +51,20 @@ async function syncDownloadSettings() {
   }
 }
 function availabilityError(error) { $("availability-message").textContent = error.message; }
-const downloadTables = createDownloadTables((id, action) =>
-  post(`jobs/${id}/${action}`).then(refreshJobs).catch(downloadError));
+const downloadTables = createDownloadTables(async (id, action) => {
+  try {
+    const job = await post(`jobs/${id}/${action}`);
+    if (action === "retry-failed") {
+      preferredRetryJob = String(job.id);
+      $("download-message").textContent = `Retry job ${job.id} linked to job ${id}: ${job.state}.`;
+    }
+    await refreshJobs();
+  } catch (error) { downloadError(error); }
+}, id => {
+  $("retry-job").value = String(id);
+  contractEvents(String(id));
+  missingDataDetails(String(id));
+});
 const contractEvents = createContractEvents(params => post("contract-events", params),
   message => { $("contract-events-message").textContent = message; });
 const missingDataDetails = createMissingDataDetails(params => post("retry-details", params),

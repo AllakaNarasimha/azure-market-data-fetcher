@@ -17,9 +17,13 @@ const mocks = {
   "/static/chain.js": "export const loadSymbols = async () => {};",
   "/static/expiry-plan.js": "export const updateExpiryPlan = () => {};",
   "/static/download-tables.js": `
-    export const createDownloadTables = () => ({
-      jobs() {}, availability(rows) { globalThis.downloaderTest.availabilityRows = rows; }, brokerCalls() {},
-    });
+    export const createDownloadTables = (action, select) => {
+      globalThis.downloaderTest.action = action;
+      globalThis.downloaderTest.select = select;
+      return {
+        jobs() {}, availability(rows) { globalThis.downloaderTest.availabilityRows = rows; }, brokerCalls() {},
+      };
+    };
     export const createContractEvents = () => () => {};
     export const createMissingDataDetails = () => job => globalThis.downloaderTest.missingJobs?.push(job);
   `,
@@ -445,6 +449,44 @@ test("missing-data details follow the selected job", async () => {
     select.value = "9";
     select.dispatchEvent(new dom.window.Event("change"));
     assert.equal(missingJobs.at(-1), "9");
+  } finally {
+    delete globalThis.downloaderTest;
+    delete globalThis.document;
+    dom.window.close();
+  }
+});
+
+test("retry action posts the selected job, shows the linked job, and reports errors", async () => {
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  const dom = new JSDOM(html, { url: "http://localhost" });
+  globalThis.document = dom.window.document;
+  const jobs = [{ id: 8, symbol: "NIFTY", state: "failed", start: "2020-01-01", end: "2020-01-02",
+    expiries: [], daily_calls: [], calls: 0, unresolved_contracts: 1 }];
+  const requests = [], missingJobs = [];
+  globalThis.downloaderTest = {
+    missingJobs,
+    api: async path => path === "jobs" ? jobs : path === "download-settings" ? { settings: defaultSettings } : [],
+    post: async path => {
+      requests.push(path);
+      if (requests.length > 1) throw new Error("Cannot retry");
+      jobs.unshift({ ...jobs[0], id: 9, state: "queued", retry_parent_id: 8 });
+      return { id: 9, state: "queued", retry_parent_id: 8 };
+    },
+  };
+  try {
+    let source = readFileSync(new URL("../downloader.js", import.meta.url), "utf8");
+    for (const [path, mock] of Object.entries(mocks)) source = source.replace(`"${path}"`, `"${moduleUrl(mock)}"`);
+    source = source.replace('"/static/job-view.js"', `"${new URL("../job-view.js", import.meta.url).href}"`);
+    const { refreshJobs } = await import(`${moduleUrl(source)}#retry-action`);
+    await refreshJobs();
+    globalThis.downloaderTest.select(8);
+    assert.equal(missingJobs.at(-1), "8");
+    await globalThis.downloaderTest.action(8, "retry-failed");
+    assert.deepEqual(requests, ["jobs/8/retry-failed"]);
+    assert.equal(document.getElementById("retry-job").value, "9");
+    assert.match(document.getElementById("download-message").textContent, /job 9 linked to job 8/i);
+    await globalThis.downloaderTest.action(8, "retry-failed");
+    assert.match(document.getElementById("download-message").textContent, /Cannot retry/);
   } finally {
     delete globalThis.downloaderTest;
     delete globalThis.document;

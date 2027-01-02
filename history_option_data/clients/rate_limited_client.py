@@ -27,10 +27,11 @@ class RateLimitedFyersClient:
     def fno_historical_data(self, data: dict) -> dict:
         response = self._call(self._client.fno_historical_data, data)
         for delay in (1, 2):
-            if response.get("code") != 502:
+            if response.get("code") != 502 and response.get("_request_timeout") is not True:
                 return response
-            log.warning("Fyers expired history returned 502 for %s; retrying in %s seconds",
-                        data.get("symbol"), delay)
+            reason = "timeout" if response.get("_request_timeout") is True else "502"
+            log.warning("Fyers expired history returned %s for %s; retrying in %s seconds",
+                        reason, data.get("symbol"), delay)
             self._sleep(delay)
             response = self._call(self._client.fno_historical_data, data)
         return response
